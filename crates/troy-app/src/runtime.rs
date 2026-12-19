@@ -262,6 +262,14 @@ impl AppRuntime {
     #[must_use]
     pub fn new(config: &AppConfig) -> Self {
         let mut runtime = Self::from_services(build_os_services(), config);
+        if !config.theme_explicit {
+            if let Some(saved_theme) = crate::preferences::load_theme_preference() {
+                runtime.ui.state.theme_mode = saved_theme;
+            }
+        }
+        runtime.ui.on_theme_change = Some(Box::new(|mode| {
+            let _ = crate::preferences::save_theme_preference(mode);
+        }));
         runtime.ui.pick_folder = Some(Box::new(|| rfd::FileDialog::new().pick_folder()));
         if let Some(path) = &config.scan_path {
             let label = path

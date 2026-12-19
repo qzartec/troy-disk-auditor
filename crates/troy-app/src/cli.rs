@@ -9,6 +9,7 @@ use troy_model::{MotionPreset, SizeUnit, ThemeMode};
 pub struct AppConfig {
     pub scan_path: Option<PathBuf>,
     pub theme: ThemeMode,
+    pub theme_explicit: bool,
     pub size_unit: SizeUnit,
     pub motion: Option<MotionPreset>,
     pub admin: bool,
@@ -21,6 +22,7 @@ impl Default for AppConfig {
         Self {
             scan_path: None,
             theme: ThemeMode::System,
+            theme_explicit: false,
             size_unit: SizeUnit::Si,
             motion: None,
             admin: false,
@@ -135,6 +137,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliAction, 
             "--theme" => {
                 let raw = next_value("--theme", &mut iter)?;
                 cfg.theme = parse_theme(&raw)?;
+                cfg.theme_explicit = true;
             }
             "--units" => {
                 let raw = next_value("--units", &mut iter)?;

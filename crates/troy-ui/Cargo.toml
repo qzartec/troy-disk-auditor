@@ -16,7 +16,6 @@ troy-platform.workspace = true
 egui.workspace = true
 eframe.workspace = true
 
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 
 [dev-dependencies]

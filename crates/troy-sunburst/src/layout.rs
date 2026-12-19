@@ -301,7 +301,12 @@ impl SunburstLayout {
                     (SectorKind::File, color.h, color)
                 };
 
-                let (inner_color, outer_color, rim_color) = gradient_colors(base_oklch);
+                let (inner_color, outer_color, rim_color) = match kind {
+                    SectorKind::Folder | SectorKind::File => flat_sector_colors(base_oklch),
+                    SectorKind::HiddenSpace | SectorKind::SmallerObjects { .. } => {
+                        gradient_colors(base_oklch)
+                    }
+                };
                 let share_of_root = (node.allocated_bytes as f64 / total_bytes as f64) as f32;
 
                 sectors.push(SunburstSector {
@@ -485,7 +490,19 @@ fn compute_ring_radii(
     radii
 }
 
-/// Produces soft inner/outer vertex gradient stops and a luminescent rim highlight.
+/// Crisp uniform flat fill for folder and file wedges (folders are visually
+/// distinguished by a fine 45° cross-hatch pattern in the renderer).
+fn flat_sector_colors(base: OklchColor) -> (Rgba8, Rgba8, Rgba8) {
+    let flat = base.to_srgba8();
+    let rim = base
+        .with_lightness((base.l + 0.16).min(0.96))
+        .with_alpha((base.a + 0.25).min(1.0))
+        .to_srgba8();
+    (flat, flat, rim)
+}
+
+/// Produces soft inner/outer vertex gradient stops and a luminescent rim highlight
+/// for special consolidated sectors (`SmallerObjects`, `HiddenSpace`).
 fn gradient_colors(base: OklchColor) -> (Rgba8, Rgba8, Rgba8) {
     let inner = base.with_hue_shift(-5.0).with_lightness(base.l + 0.055).to_srgba8();
     let outer = base.with_hue_shift(5.0).with_lightness(base.l - 0.035).to_srgba8();

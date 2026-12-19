@@ -3,7 +3,6 @@
 pub mod app;
 pub mod chrome;
 pub mod collector;
-mod details;
 mod map_key;
 pub mod overview;
 pub mod scanning;

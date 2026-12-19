@@ -1,4 +1,4 @@
-//! Smooth radial folder gradients and clean flat file fills distinguish object types even when staged.
+//! Fine 45° cross-hatching for folders and crisp flat fills for files distinguish object types even when staged.
 use crate::theme::{scale_alpha, to_color32};
 use crate::widgets::{hover, icon, title, Icon};
 use egui::{vec2, Align2, Color32, FontId, Painter, Pos2, Rect, Shape, TextureHandle, Ui};
@@ -6,32 +6,37 @@ use troy_model::{FileCategory, NodeId, ThemePalette};
 use troy_state::AppState;
 use troy_sunburst::{SectorKind, SunburstSector};
 
-const FOLDER_TEX_WIDTH: usize = 64;
-const FOLDER_GRADIENT_START_PX: usize = 4;
+const FOLDER_HATCH_TEX_RES: usize = 32;
+/// Logical pixel period of the seamless repeating 45° cross-hatch tile for folders.
+/// Parallel ±45° lines are spaced `FOLDER_HATCH_TILE_PX / √2 ≈ 5.66 px` apart.
+pub const FOLDER_HATCH_TILE_PX: f32 = 8.0;
 
-/// Start U coordinate of the smooth folder gradient inside [`folder_texture`]
-/// (strictly separated from `u = 0.0`, which stays pure white for files and overlays).
-pub const FOLDER_GRADIENT_U_START: f32 = (FOLDER_GRADIENT_START_PX as f32 + 0.5) / FOLDER_TEX_WIDTH as f32;
-/// End U coordinate of the smooth folder gradient inside [`folder_texture`].
-pub const FOLDER_GRADIENT_U_END: f32 = (FOLDER_TEX_WIDTH as f32 - 0.5) / FOLDER_TEX_WIDTH as f32;
-
-/// Smooth 1D radial shading gradient for folder wedges:
-/// - `u = 0.0` (texels `0..4`) stays pure white so files, overlays, and edges are untouched.
-/// - `u ∈ [FOLDER_GRADIENT_U_START, FOLDER_GRADIENT_U_END]` glides smoothly from a bright
-///   luminous inner lip (`255`) down to a deep shaded outer edge (`148`), giving nested
-///   folder rings clear dimensional depth without repeating stripes.
+/// Builds a seamless repeating 32×32 anti-aliased ±45° cross-hatch tile for folder wedges:
+/// - The diagonals pass through `(u + v) mod 1 = 0.5` and `(u - v) mod 1 = 0.5`, leaving a
+///   wide pure-white diamond centered at `(0, 0)` so all files and overlays sampling `uv = (0, 0)`
+///   remain 100% pure flat color.
 pub fn folder_texture(ui: &Ui) -> TextureHandle {
-    let mut tile = egui::ColorImage::filled([FOLDER_TEX_WIDTH, 1], Color32::WHITE);
-    let span = (FOLDER_TEX_WIDTH - 1 - FOLDER_GRADIENT_START_PX) as f32;
-    for x in FOLDER_GRADIENT_START_PX..FOLDER_TEX_WIDTH {
-        let t = (x - FOLDER_GRADIENT_START_PX) as f32 / span;
-        let smooth = t * t * (3.0 - 2.0 * t);
-        let ease = 0.45 * t + 0.55 * smooth;
-        let gray = (255.0 - 107.0 * ease).round() as u8;
-        tile[(x, 0)] = Color32::from_gray(gray);
+    let mut tile =
+        egui::ColorImage::filled([FOLDER_HATCH_TEX_RES, FOLDER_HATCH_TEX_RES], Color32::WHITE);
+    let diag_scale = FOLDER_HATCH_TILE_PX * std::f32::consts::FRAC_1_SQRT_2;
+    for y in 0..FOLDER_HATCH_TEX_RES {
+        let v = (y as f32 + 0.5) / FOLDER_HATCH_TEX_RES as f32;
+        for x in 0..FOLDER_HATCH_TEX_RES {
+            let u = (x as f32 + 0.5) / FOLDER_HATCH_TEX_RES as f32;
+            let d1 = ((u + v).rem_euclid(1.0) - 0.5).abs() * diag_scale;
+            let d2 = ((u - v).rem_euclid(1.0) - 0.5).abs() * diag_scale;
+            let dist_px = d1.min(d2);
+            let t = ((dist_px - 0.35) / 0.50).clamp(0.0, 1.0);
+            let smooth = t * t * (3.0 - 2.0 * t);
+            let gray = (144.0 + 111.0 * smooth).round().clamp(144.0, 255.0) as u8;
+            tile[(x, y)] = Color32::from_gray(gray);
+        }
     }
-    ui.ctx()
-        .load_texture("folder-gradient", tile, egui::TextureOptions::LINEAR)
+    ui.ctx().load_texture(
+        "folder-crosshatch",
+        tile,
+        egui::TextureOptions::LINEAR_REPEAT,
+    )
 }
 
 struct Symbol {
@@ -59,26 +64,30 @@ impl Group {
     }
 }
 
+const ALL_FILE_CATEGORIES: &[FileCategory] = &[
+    FileCategory::Video,
+    FileCategory::Image,
+    FileCategory::Audio,
+    FileCategory::Archive,
+    FileCategory::Document,
+    FileCategory::Code,
+    FileCategory::Application,
+    FileCategory::Other,
+];
+
 #[derive(Default)]
 pub struct MapKey {
     symbols: Vec<Symbol>,
-    categories: Vec<FileCategory>,
     highlights: Vec<(Group, f32)>,
 }
 
 impl MapKey {
     pub fn clear(&mut self) {
         self.symbols.clear();
-        self.categories.clear();
         self.highlights.clear();
     }
 
     pub fn record(&mut self, sector: &SunburstSector) {
-        if let Some(category) = sector.file_category {
-            if !self.categories.contains(&category) {
-                self.categories.push(category);
-            }
-        }
         let radius = sector.mid_radius();
         // An upright icon must fit within the sector even at diagonal angles.
         if sector.outer_radius - sector.inner_radius < 28. || radius * sector.angular_span() < 37. {
@@ -129,6 +138,7 @@ impl MapKey {
             .fold(0., f32::max)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn paint_legend(
         &mut self,
         ui: &Ui,
@@ -137,19 +147,42 @@ impl MapKey {
         pal: &ThemePalette,
         texture: &TextureHandle,
         compact: bool,
+        hovered_sector: Option<(SectorKind, Option<FileCategory>)>,
     ) {
         let text = to_color32(pal.text_primary);
         let muted = to_color32(pal.text_secondary);
         let origin = area.min + vec2(20., if compact { 13. } else { 25. });
         self.highlights.clear();
-        let mut highlight = |group: Group, hit: Rect, color: Color32| {
-            let over = ui.rect_contains_pointer(hit) && !ui.input(|i| i.pointer.any_down());
-            let k = hover(ui, ui.make_persistent_id(("map-legend", group)), over);
-            if k > 0.001 {
-                self.highlights.push((group, k));
-                p.rect_filled(hit, 6, scale_alpha(color, 0.16 * k));
+
+        let sector_matches = |group: Group| -> bool {
+            let Some((kind, cat)) = hovered_sector else {
+                return false;
+            };
+            match group {
+                Group::Folders => kind == SectorKind::Folder,
+                // Hovering a file sector scales only the specific file category, not "Files".
+                Group::Files => false,
+                Group::Type(c) => cat == Some(c),
             }
         };
+
+        // Direct legend hover highlights the legend item and dims unrelated sunburst wedges;
+        // sunburst sector hover smoothly scales only "Folders" (text) or the matching file type.
+        let mut interact_group = |group: Group, hit: Rect, color: Color32| -> f32 {
+            let over_legend =
+                ui.rect_contains_pointer(hit) && !ui.input(|i| i.pointer.any_down());
+            let legend_k = hover(ui, ui.make_persistent_id(("map-legend", group)), over_legend);
+            if legend_k > 0.001 {
+                self.highlights.push((group, legend_k));
+                p.rect_filled(hit, 6, scale_alpha(color, 0.16 * legend_k));
+            }
+            hover(
+                ui,
+                ui.make_persistent_id(("map-legend-sync", group)),
+                sector_matches(group),
+            )
+        };
+
         let mut label = |at: Pos2, name: &str, group: Group| {
             let swatch = Rect::from_center_size(at, vec2(26., 22.));
             let tint = if pal.is_dark {
@@ -165,17 +198,22 @@ impl MapKey {
                     vec2(126., 45.)
                 },
             );
-            highlight(group, hit, tint);
+            let sync_k = interact_group(group, hit, tint);
             if matches!(group, Group::Folders) {
                 paint_folder_swatch(p, swatch, texture, tint);
             } else {
                 p.rect_filled(swatch, 2, tint);
             }
+            let text_size = if matches!(group, Group::Folders) {
+                13. + 4.5 * sync_k
+            } else {
+                13.
+            };
             p.text(
                 at + vec2(21., 0.),
                 Align2::LEFT_CENTER,
                 name,
-                title(ui, 13.),
+                title(ui, text_size),
                 text,
             );
         };
@@ -188,15 +226,15 @@ impl MapKey {
             };
         label(files, "Files", Group::Files);
         if compact {
-            for (index, &category) in self.categories.iter().enumerate() {
+            for (index, &category) in ALL_FILE_CATEGORIES.iter().enumerate() {
                 let at = files + vec2(98. + index as f32 * 24., 0.);
                 if at.x + 12. > area.right() {
                     break;
                 }
                 let color = to_color32(pal.map_file_color(category, 0, 0).to_srgba8());
                 let hit = Rect::from_center_size(at, vec2(23., 24.));
-                highlight(Group::Type(category), hit, color);
-                p.circle_filled(at, 5., color);
+                let sync_k = interact_group(Group::Type(category), hit, color);
+                p.circle_filled(at, 5.0 + 3.0 * sync_k, color);
                 ui.interact(
                     hit,
                     ui.make_persistent_id(("type-dot", category)),
@@ -215,23 +253,28 @@ impl MapKey {
                 muted,
             );
         }
-        for (index, &category) in self.categories.iter().enumerate() {
+        for (index, &category) in ALL_FILE_CATEGORIES.iter().enumerate() {
             let at = files + vec2(0., 49. + index as f32 * 23.);
             if at.y + 10. > area.bottom() {
                 break;
             }
             let color = to_color32(pal.map_file_color(category, 0, 0).to_srgba8());
-            let hit = Rect::from_min_size(at - vec2(12., 11.), vec2(124., 22.));
-            highlight(Group::Type(category), hit, color);
-            p.circle_filled(at, 4.5, color);
+            let hit = Rect::from_min_size(at - vec2(12., 11.), vec2(132., 22.));
+            let sync_k = interact_group(Group::Type(category), hit, color);
+            p.circle_filled(at, 4.5 + 2.5 * sync_k, color);
+            let font = if sync_k > 0.15 {
+                title(ui, 12. + 4.0 * sync_k)
+            } else {
+                FontId::proportional(12. + 4.0 * sync_k)
+            };
             p.text(
-                at + vec2(13., 0.),
+                at + vec2(13. + 2.5 * sync_k, 0.),
                 Align2::LEFT_CENTER,
                 match category {
                     FileCategory::Archive => "Archive / ISO",
                     _ => category.label(),
                 },
-                FontId::proportional(12.),
+                font,
                 text,
             );
         }
@@ -240,29 +283,28 @@ impl MapKey {
 
 fn paint_folder_swatch(p: &Painter, swatch: Rect, texture: &TextureHandle, tint: Color32) {
     let mut mesh = egui::epaint::Mesh::with_texture(texture.id());
-    let u0 = FOLDER_GRADIENT_U_START;
-    let u1 = FOLDER_GRADIENT_U_END;
-    // Bright luminous inner edge (bottom) smoothly deepening toward the outer edge (top),
-    // matching the radial gradient on folder sectors in the sunburst.
+    let u1 = swatch.width() / FOLDER_HATCH_TILE_PX;
+    let v1 = swatch.height() / FOLDER_HATCH_TILE_PX;
+    // Fine 45° cross-hatching over flat folder color, matching folder wedges on the sunburst.
     mesh.vertices.extend_from_slice(&[
         egui::epaint::Vertex {
-            pos: swatch.left_bottom(),
-            uv: Pos2::new(u0, 0.5),
-            color: tint,
-        },
-        egui::epaint::Vertex {
-            pos: swatch.right_bottom(),
-            uv: Pos2::new(u0, 0.5),
-            color: tint,
-        },
-        egui::epaint::Vertex {
             pos: swatch.left_top(),
-            uv: Pos2::new(u1, 0.5),
+            uv: Pos2::new(0.0, 0.0),
             color: tint,
         },
         egui::epaint::Vertex {
             pos: swatch.right_top(),
-            uv: Pos2::new(u1, 0.5),
+            uv: Pos2::new(u1, 0.0),
+            color: tint,
+        },
+        egui::epaint::Vertex {
+            pos: swatch.left_bottom(),
+            uv: Pos2::new(0.0, v1),
+            color: tint,
+        },
+        egui::epaint::Vertex {
+            pos: swatch.right_bottom(),
+            uv: Pos2::new(u1, v1),
             color: tint,
         },
     ]);

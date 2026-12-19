@@ -280,14 +280,28 @@ impl FileCategory {
 
     const fn hue(self) -> f32 {
         match self {
-            Self::Image => 169.0,
-            Self::Video => 351.0,
-            Self::Audio => 126.0,
-            Self::Document => 237.0,
-            Self::Archive => 96.0,
-            Self::Code => 199.0,
-            Self::Application => 271.0,
-            Self::Other => 327.0,
+            // Standard UI/UX disk-analyzer semantic file colors:
+            // Green images, Red video, Violet audio, Blue documents,
+            // Gold/ochre archives, Cyan code, Slate apps/libs, Neutral gray other.
+            Self::Image => 152.0,
+            Self::Video => 22.0,
+            Self::Audio => 278.0,
+            Self::Document => 248.0,
+            Self::Archive => 86.0,
+            Self::Code => 198.0,
+            Self::Application => 235.0,
+            Self::Other => 255.0,
+        }
+    }
+
+    const fn chroma(self) -> f32 {
+        match self {
+            Self::Video => 0.165,
+            Self::Image | Self::Audio | Self::Archive => 0.145,
+            Self::Document => 0.140,
+            Self::Code => 0.135,
+            Self::Application => 0.045,
+            Self::Other => 0.022,
         }
     }
 }
@@ -345,8 +359,19 @@ impl ThemePalette {
     #[must_use]
     pub fn map_file_color(&self, category: FileCategory, depth: usize, index: usize) -> OklchColor {
         let base = file_color(depth, self.is_dark);
-        let variation = [0.0, -0.085, 0.055, -0.045][index % 4];
-        OklchColor::new(base.l + variation, base.c, category.hue(), 1.0)
+        let variation = [0.0, -0.075, 0.050, -0.040][index % 4];
+        let l_bias = match category {
+            FileCategory::Other => if self.is_dark { -0.14 } else { -0.04 },
+            FileCategory::Application => if self.is_dark { -0.08 } else { -0.02 },
+            FileCategory::Video => if self.is_dark { -0.05 } else { -0.04 },
+            _ => 0.0,
+        };
+        OklchColor::new(
+            base.l + l_bias + variation,
+            category.chroma(),
+            category.hue(),
+            1.0,
+        )
     }
 
     /// Merge tiny entries into a translucent band in their branch's hue.

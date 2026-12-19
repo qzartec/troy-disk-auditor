@@ -20,6 +20,12 @@
   <url type="bugtracker">https://github.com/qzartec/troy-disk-auditor/issues</url>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.2.0" date="2026-12-19">
+      <url type="details">https://github.com/qzartec/troy-disk-auditor/releases/tag/v0.2.0-1.fc45</url>
+      <description>
+        <p>Fine 45-degree cross-hatched folders, standard semantic file-type colors, complete interactive legend with synchronized hover scaling, a single full-path readout bar under the sunburst, and persistent per-user theme storage.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-19">
       <url type="details">https://github.com/qzartec/troy-disk-auditor/releases/tag/v0.1.0-1.fc45</url>
       <description>

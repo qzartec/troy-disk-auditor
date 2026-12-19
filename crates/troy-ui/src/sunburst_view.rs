@@ -2,8 +2,8 @@
 //! hover lift/spotlight overlay, and all "Zero-Waste Motion" animations.
 
 use crate::selection;
-use crate::widgets::title;
-use egui::{vec2, Rect};
+use crate::widgets::{icon, line, title, Icon};
+use egui::{pos2, vec2, FontId, Rect, StrokeKind};
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use egui::epaint::{Mesh, Vertex};
@@ -56,7 +56,6 @@ pub struct SunburstRenderer {
     sweep: Option<Sweep>,
     last_focus: Option<NodeId>,
     staged: Vec<NodeId>,
-    details: crate::details::Details,
 }
 
 impl Default for SunburstRenderer {
@@ -86,7 +85,6 @@ impl SunburstRenderer {
             sweep: None,
             last_focus: None,
             staged: Vec::new(),
-            details: Default::default(),
         }
     }
 
@@ -121,11 +119,14 @@ impl SunburstRenderer {
     ) -> Vec<SunburstAction> {
         let mut actions = Vec::new();
         let avail = ui.available_size();
-        let details_h = if avail.x < 635. { 148. } else { 108. };
-        let diagram_h = (avail.y - details_h - 8.).max(1.);
+        let hover_bar_h = 42.;
+        let diagram_h = (avail.y - hover_bar_h - 8.).max(1.);
         let (area, response) =
             ui.allocate_exact_size(vec2(avail.x, diagram_h), Sense::click_and_drag());
-        let info = Rect::from_min_size(area.left_bottom() + vec2(0., 8.), vec2(avail.x, details_h));
+        let hover_rect = Rect::from_min_size(
+            area.left_bottom() + vec2(0., 8.),
+            vec2(avail.x, hover_bar_h),
+        );
         let compact = area.width() - area.height() < 244. || area.height() < 327.;
         let mut rect = area;
         if compact {
@@ -274,8 +275,39 @@ impl SunburstRenderer {
         }
 
         if !layout.sectors.is_empty() {
-            self.map_key
-                .paint_legend(ui, &painter, area, palette, folder_texture, compact);
+            let hovered_legend = response
+                .hover_pos()
+                .and_then(|pos| match layout.hit_test(Point2::new(pos.x, pos.y)) {
+                    HitResult::Sector(idx) => layout
+                        .sectors
+                        .get(idx)
+                        .map(|s| (s.kind, s.file_category)),
+                    _ => None,
+                })
+                .or_else(|| {
+                    state.hovered_node.and_then(|id| {
+                        let node = tree.node(id)?;
+                        if node.flags.is_hidden_space() {
+                            Some((SectorKind::HiddenSpace, None))
+                        } else if node.flags.is_dir() {
+                            Some((SectorKind::Folder, None))
+                        } else {
+                            Some((
+                                SectorKind::File,
+                                Some(troy_model::FileCategory::from_name(tree.name(id))),
+                            ))
+                        }
+                    })
+                });
+            self.map_key.paint_legend(
+                ui,
+                &painter,
+                area,
+                palette,
+                folder_texture,
+                compact,
+                hovered_legend,
+            );
         }
 
         // 4. Lightweight overlay mesh: Lineage Spotlight dimming, hover lift, rim, collapse, ghosts.
@@ -475,7 +507,7 @@ impl SunburstRenderer {
                     r_out,
                     color,
                     color,
-                    (0.0, 0.0),
+                    None,
                 );
             }
         }
@@ -504,8 +536,27 @@ impl SunburstRenderer {
             self.map_key.paint_symbols(&painter, center_pos, state);
         }
 
-        // The hub shows size and share. Keep paths and dates outside the rings.
-        self.details.paint(ui, info, state, palette, policy);
+        // Compute live pointer hit before painting the under-donut readout bar
+        // so the explicit folder/file & name label updates on the exact same frame.
+        let pointer_pos = response
+            .hover_pos()
+            .or_else(|| response.interact_pointer_pos());
+        let live_hit = pointer_pos.map(|pos| {
+            let mut hit = layout.hit_test(Point2::new(pos.x, pos.y));
+            if hit == HitResult::Outside {
+                if let Some((focus_idx, mag_sec, lift)) = active_magnified_focus {
+                    if point_in_lifted_sector(pos, center_pos, &mag_sec, lift) {
+                        hit = HitResult::Sector(focus_idx);
+                    }
+                }
+            }
+            hit
+        });
+
+        let readout = resolve_hover_readout(live_hit, layout, state, tree, palette, policy);
+        paint_hover_readout(ui, hover_rect, &readout, palette);
+
+        // The hub shows size and share. Keep the full path directly beneath the rings.
         paint_center_hub(
             ui,
             &painter,
@@ -612,7 +663,7 @@ impl SunburstRenderer {
                         actions.push(SunburstAction::SetMarks(ids, sweep.mark));
                     }
                 }
-            } else if released && pos.y > info.bottom() + 10. && sweep.mark {
+            } else if released && pos.y > hover_rect.bottom() + 10. && sweep.mark {
                 let start = Point2::new(center_pos.x, center_pos.y);
                 let end = Point2::new(pos.x, pos.y);
                 let ctrl = Point2::new(0.5 * (start.x + end.x), start.y - 40.);
@@ -631,19 +682,7 @@ impl SunburstRenderer {
         }
 
         // 6. Interactive hit-testing (hover, click, right-click, drag).
-        let pointer_pos = response
-            .hover_pos()
-            .or_else(|| response.interact_pointer_pos());
-        if let Some(pos) = pointer_pos {
-            let mut hit = layout.hit_test(Point2::new(pos.x, pos.y));
-            // Keep pointer locked onto a popped-out magnified outer cap when moving onto it.
-            if hit == HitResult::Outside {
-                if let Some((focus_idx, mag_sec, lift)) = active_magnified_focus {
-                    if point_in_lifted_sector(pos, center_pos, &mag_sec, lift) {
-                        hit = HitResult::Sector(focus_idx);
-                    }
-                }
-            }
+        if let (Some(pos), Some(hit)) = (pointer_pos, live_hit) {
             match hit {
                 HitResult::Sector(idx) => {
                     let sec = &layout.sectors[idx];
@@ -773,30 +812,25 @@ fn marked_sector(mut sector: SunburstSector, state: &AppState, tree: &ScanTree) 
     let id = sector.node_id.unwrap_or(sector.parent_id);
     if state.collector.covering_node(tree, id).is_some() {
         let depth = sector.ring.min(6);
-        sector.inner_color = troy_model::Rgba8::rgb(255, 173 - depth * 6, 70);
-        sector.outer_color = troy_model::Rgba8::rgb(248 - depth * 6, 108 - depth * 5, 20);
-        sector.rim_color = troy_model::Rgba8::rgb(255, 209, 128);
+        let flat = troy_model::Rgba8::rgb(248 - depth * 4, 134 - depth * 4, 38);
+        sector.inner_color = flat;
+        sector.outer_color = flat;
+        sector.rim_color = troy_model::Rgba8::rgb(255, 218, 140);
     }
     sector
 }
 
 enum SectorFill {
-    Surface { uv_range: (f32, f32) },
+    Surface { crosshatch: bool },
     Overlay(Color32),
 }
 
 impl SectorFill {
-    /// Folders use a smooth radial gradient across the wedge; files stay a clean flat fill.
+    /// Folders use fine 45° cross-hatching over flat color; files stay a clean flat fill.
     fn from_sector(sector: &SunburstSector) -> Self {
-        let uv_range = if sector.kind == SectorKind::Folder {
-            (
-                crate::map_key::FOLDER_GRADIENT_U_START,
-                crate::map_key::FOLDER_GRADIENT_U_END,
-            )
-        } else {
-            (0.0, 0.0)
-        };
-        Self::Surface { uv_range }
+        Self::Surface {
+            crosshatch: sector.kind == SectorKind::Folder,
+        }
     }
 }
 
@@ -827,16 +861,28 @@ fn tessellate_sector(
         return;
     }
 
-    let (inner_c, outer_c, uv_range) = match fill {
-        SectorFill::Overlay(color) => (color, color, (0.0, 0.0)),
-        SectorFill::Surface { uv_range } => (
-            scale_alpha(to_color32(sector.inner_color), alpha_mul),
-            scale_alpha(to_color32(sector.outer_color), alpha_mul),
-            uv_range,
-        ),
+    let (inner_c, outer_c, hatch_origin) = match fill {
+        SectorFill::Overlay(color) => (color, color, None),
+        SectorFill::Surface { crosshatch } => {
+            let origin = crosshatch
+                .then(|| center + egui::Vec2::angled(sector.mid_angle()) * lift_px);
+            (
+                scale_alpha(to_color32(sector.inner_color), alpha_mul),
+                scale_alpha(to_color32(sector.outer_color), alpha_mul),
+                origin,
+            )
+        }
     };
     tessellate_arc_strip(
-        mesh, center, a0, a1, r_inner, r_outer, inner_c, outer_c, uv_range,
+        mesh,
+        center,
+        a0,
+        a1,
+        r_inner,
+        r_outer,
+        inner_c,
+        outer_c,
+        hatch_origin,
     );
 }
 
@@ -850,7 +896,7 @@ fn tessellate_arc_strip(
     outer_r: f32,
     inner_color: Color32,
     outer_color: Color32,
-    (inner_u, outer_u): (f32, f32),
+    hatch_origin: Option<Pos2>,
 ) {
     let span = (end_angle - start_angle).max(0.0);
     if span <= 1e-5 || outer_r <= inner_r {
@@ -862,6 +908,7 @@ fn tessellate_arc_strip(
     // A transparent fringe blends the circular and radial edges into the canvas.
     let aa = 0.55_f32.min((outer_r - inner_r) * 0.45);
     let da = (aa / ((inner_r + outer_r) * 0.5)).min(span * 0.24);
+    let tile = crate::map_key::FOLDER_HATCH_TILE_PX;
     mesh.vertices.reserve((segs + 3) * 4);
     for i in 0..=segs + 2 {
         let edge = i == 0 || i == segs + 2;
@@ -873,17 +920,22 @@ fn tessellate_arc_strip(
             start_angle + da + (i - 1) as f32 / segs as f32 * (span - 2. * da)
         };
         let dir = egui::Vec2::angled(angle);
-        // Folders glide smoothly from inner_u to outer_u across the 1D gradient texture;
-        // files and overlays keep u = 0.0 (identity white texel).
-        for (radius, uv_x, color) in [
-            (inner_r - aa, inner_u, Color32::TRANSPARENT),
-            (inner_r + aa, inner_u, inner_color),
-            (outer_r - aa, outer_u, outer_color),
-            (outer_r + aa, outer_u, Color32::TRANSPARENT),
+        // Folders map screen-space coordinates onto the seamless 45° cross-hatch tile;
+        // files and overlays sample uv = (0, 0) (pure white diamond center).
+        for (radius, color) in [
+            (inner_r - aa, Color32::TRANSPARENT),
+            (inner_r + aa, inner_color),
+            (outer_r - aa, outer_color),
+            (outer_r + aa, Color32::TRANSPARENT),
         ] {
+            let pos = center + dir * radius;
+            let uv = match hatch_origin {
+                Some(origin) => Pos2::new((pos.x - origin.x) / tile, (pos.y - origin.y) / tile),
+                None => Pos2::ZERO,
+            };
             mesh.vertices.push(Vertex {
-                pos: center + dir * radius,
-                uv: Pos2::new(uv_x, 0.5),
+                pos,
+                uv,
                 color: if edge { Color32::TRANSPARENT } else { color },
             });
         }
@@ -1118,6 +1170,427 @@ fn point_in_lifted_sector(pos: Pos2, center: Pos2, sector: &SunburstSector, lift
     let theta = d.y.atan2(d.x);
     let delta = (theta - sector.start_angle).rem_euclid(TAU);
     delta <= span + 1e-4
+}
+
+/// Explicit live readout displayed directly underneath the sunburst donut so the user
+/// always sees whether the pointer targets a folder, file, or special sector, plus its full path.
+#[derive(Clone)]
+struct HoverReadout {
+    badge: String,
+    full_path: String,
+    meta: String,
+    icon: Icon,
+    accent: Color32,
+    active_hover: bool,
+    is_folder: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn readout_for_node(
+    id: NodeId,
+    tree: &ScanTree,
+    state: &AppState,
+    pal: &ThemePalette,
+    policy: Option<&dyn troy_platform::SystemPathsPolicy>,
+    sector_accent: Option<Color32>,
+    active_hover: bool,
+    prefix: Option<&str>,
+) -> HoverReadout {
+    let staged = state.collector.covering_node(tree, id);
+    let root_bytes = tree
+        .node(state.current_root)
+        .map_or(0, |n| n.allocated_bytes);
+    let Some(node) = tree.node(id) else {
+        return HoverReadout {
+            badge: "FOLDER".to_owned(),
+            full_path: tree.full_path(state.current_root).to_string_lossy().into_owned(),
+            meta: String::new(),
+            icon: Icon::Folder,
+            accent: to_color32(pal.accent_primary),
+            active_hover: false,
+            is_folder: true,
+        };
+    };
+
+    let path_buf = tree.full_path(id);
+    let is_folder = node.flags.is_dir() && !node.flags.is_hidden_space();
+    let is_protected = node.flags.is_protected()
+        || (!node.flags.is_hidden_space()
+            && policy.is_some_and(|p| p.check(&path_buf).is_err()));
+
+    let base_badge = if node.flags.is_hidden_space() {
+        "HIDDEN SPACE"
+    } else if staged.is_some() {
+        if is_folder {
+            "FOLDER · MARKED"
+        } else {
+            "FILE · MARKED"
+        }
+    } else if is_protected {
+        if is_folder {
+            "FOLDER · PROTECTED"
+        } else {
+            "FILE · PROTECTED"
+        }
+    } else if node.flags.is_restricted() {
+        if is_folder {
+            "FOLDER · RESTRICTED"
+        } else {
+            "FILE · RESTRICTED"
+        }
+    } else if is_folder {
+        "FOLDER"
+    } else {
+        "FILE"
+    };
+    let badge = match prefix {
+        Some(p) => format!("{p} · {base_badge}"),
+        None => base_badge.to_owned(),
+    };
+
+    let glyph = if node.flags.is_hidden_space() || node.flags.is_restricted() || is_protected {
+        Icon::Lock
+    } else if is_folder {
+        Icon::Folder
+    } else {
+        Icon::File
+    };
+
+    let default_accent = if staged.is_some() {
+        crate::theme::staged_color(pal)
+    } else if is_folder {
+        to_color32(pal.accent_primary)
+    } else {
+        let cat = troy_model::FileCategory::from_name(tree.name(id));
+        to_color32(pal.map_file_color(cat, 0, 0).to_srgba8())
+    };
+    let accent = if staged.is_some() {
+        crate::theme::staged_color(pal)
+    } else {
+        sector_accent.unwrap_or(default_accent)
+    };
+
+    let full_path = if node.flags.is_hidden_space() {
+        format!("{} — Unaccounted space on this volume", tree.name(id))
+    } else {
+        path_buf.to_string_lossy().into_owned()
+    };
+
+    let size = format_size(node.allocated_bytes, state.size_unit);
+    let pct = format_percent(node.allocated_bytes, root_bytes);
+    let meta = if node.flags.is_hidden_space() {
+        format!("{size}  ·  {pct}")
+    } else if is_folder {
+        format!(
+            "{size}  ·  {pct}  ·  {} files, {} dirs",
+            node.file_count, node.dir_count
+        )
+    } else {
+        let cat = troy_model::FileCategory::from_name(tree.name(id)).label();
+        format!("{cat}  ·  {size}  ·  {pct}")
+    };
+
+    HoverReadout {
+        badge,
+        full_path,
+        meta,
+        icon: glyph,
+        accent,
+        active_hover,
+        is_folder,
+    }
+}
+
+fn resolve_hover_readout(
+    live_hit: Option<HitResult>,
+    layout: &SunburstLayout,
+    state: &AppState,
+    tree: &ScanTree,
+    pal: &ThemePalette,
+    policy: Option<&dyn troy_platform::SystemPathsPolicy>,
+) -> HoverReadout {
+    let root_bytes = tree
+        .node(state.current_root)
+        .map_or(0, |n| n.allocated_bytes);
+
+    if let Some(hit) = live_hit {
+        match hit {
+            HitResult::Sector(idx) => {
+                if let Some(sec) = layout.sectors.get(idx) {
+                    let sec_accent = to_color32(sec.inner_color);
+                    match sec.kind {
+                        SectorKind::SmallerObjects { count, parent_id } => {
+                            let parent_path = tree.full_path(parent_id);
+                            let size = format_size(sec.bytes, state.size_unit);
+                            let pct = format_percent(sec.bytes, root_bytes);
+                            return HoverReadout {
+                                badge: "GROUP".to_owned(),
+                                full_path: format!(
+                                    "{} ({count} smaller items)",
+                                    parent_path.to_string_lossy()
+                                ),
+                                meta: format!("{size}  ·  {pct}  ·  Click to expand"),
+                                icon: Icon::More,
+                                accent: to_color32(pal.text_secondary),
+                                active_hover: true,
+                                is_folder: false,
+                            };
+                        }
+                        SectorKind::HiddenSpace => {
+                            if let Some(id) = sec.node_id {
+                                return readout_for_node(
+                                    id,
+                                    tree,
+                                    state,
+                                    pal,
+                                    policy,
+                                    Some(sec_accent),
+                                    true,
+                                    None,
+                                );
+                            }
+                            let size = format_size(sec.bytes, state.size_unit);
+                            let pct = format_percent(sec.bytes, root_bytes);
+                            return HoverReadout {
+                                badge: "HIDDEN SPACE".to_owned(),
+                                full_path: "Unaccounted volume space".to_owned(),
+                                meta: format!("{size}  ·  {pct}"),
+                                icon: Icon::Lock,
+                                accent: sec_accent,
+                                active_hover: true,
+                                is_folder: false,
+                            };
+                        }
+                        SectorKind::Folder | SectorKind::File => {
+                            if let Some(id) = sec.node_id {
+                                return readout_for_node(
+                                    id,
+                                    tree,
+                                    state,
+                                    pal,
+                                    policy,
+                                    Some(sec_accent),
+                                    true,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            HitResult::CenterHub => {
+                let mut r = readout_for_node(
+                    state.current_root,
+                    tree,
+                    state,
+                    pal,
+                    policy,
+                    Some(to_color32(pal.accent_primary)),
+                    true,
+                    Some("CENTER"),
+                );
+                if state.current_root != NodeId::ROOT {
+                    r.meta = format!(
+                        "{}  ·  Click to go up",
+                        format_size(root_bytes, state.size_unit)
+                    );
+                }
+                return r;
+            }
+            HitResult::Outside => {}
+        }
+    }
+
+    if let Some(hovered_id) = state.hovered_node.filter(|&id| tree.node(id).is_some()) {
+        let sec_accent = layout
+            .sectors
+            .iter()
+            .find(|s| s.node_id == Some(hovered_id))
+            .map(|s| to_color32(s.inner_color));
+        return readout_for_node(hovered_id, tree, state, pal, policy, sec_accent, true, None);
+    }
+
+    if let Some(sel_id) = state
+        .selected_node
+        .filter(|&id| tree.node(id).is_some_and(|n| !n.flags.is_removed()))
+    {
+        return readout_for_node(sel_id, tree, state, pal, policy, None, false, None);
+    }
+
+    let mut root_readout = readout_for_node(
+        state.current_root,
+        tree,
+        state,
+        pal,
+        policy,
+        Some(to_color32(pal.accent_primary)),
+        false,
+        None,
+    );
+    root_readout.meta = format!(
+        "{}  ·  Hover a slice to inspect",
+        format_size(root_bytes, state.size_unit)
+    );
+    root_readout
+}
+
+/// Fits a full filesystem path into `max_width` using middle-ellipsis so both the
+/// root/drive prefix and the final folder or file name remain legible.
+fn fit_middle_path(p: &Painter, path: &str, font: &FontId, color: Color32, max_width: f32) -> String {
+    if p.layout_no_wrap(path.to_owned(), font.clone(), color).size().x <= max_width {
+        return path.to_owned();
+    }
+    let sep = if path.contains('\\') { '\\' } else { '/' };
+    let chars: Vec<char> = path.chars().collect();
+    if chars.len() <= 5 {
+        return path.to_owned();
+    }
+    // Preserve a short root prefix (e.g. `C:\` or `/`) and keep as much of the
+    // trailing path (including the complete leaf filename) as fits.
+    let prefix_len = path
+        .find(sep)
+        .map_or(0, |idx| path[..=idx].chars().count().min(12));
+    let prefix: String = chars[..prefix_len].iter().collect();
+
+    let mut lo = 0usize;
+    let mut hi = chars.len().saturating_sub(prefix_len);
+    let mut best: Option<String> = None;
+    while lo <= hi {
+        let take_tail = (lo + hi) / 2;
+        if take_tail == 0 {
+            lo = 1;
+            continue;
+        }
+        let tail_start = chars.len() - take_tail;
+        let tail: String = chars[tail_start..].iter().collect();
+        let candidate = if prefix.is_empty() {
+            format!("…{tail}")
+        } else {
+            format!("{prefix}…{sep}{}", tail.trim_start_matches(sep))
+        };
+        if p.layout_no_wrap(candidate.clone(), font.clone(), color).size().x <= max_width {
+            best = Some(candidate);
+            lo = take_tail + 1;
+        } else {
+            if take_tail == 1 {
+                break;
+            }
+            hi = take_tail - 1;
+        }
+    }
+    best.unwrap_or_else(|| {
+        let leaf = path.rsplit(sep).next().unwrap_or(path);
+        leaf.to_owned()
+    })
+}
+
+fn paint_hover_readout(ui: &Ui, rect: Rect, readout: &HoverReadout, pal: &ThemePalette) {
+    let p = ui.painter_at(rect);
+    let surface = to_color32(pal.surface);
+    let fg = to_color32(pal.text_primary);
+    let muted = to_color32(pal.text_secondary);
+
+    let bg = if readout.active_hover {
+        surface.lerp_to_gamma(readout.accent, if pal.is_dark { 0.14 } else { 0.09 })
+    } else {
+        surface
+    };
+    let border = if readout.active_hover {
+        scale_alpha(readout.accent, 0.72)
+    } else {
+        to_color32(pal.specular_rim)
+    };
+    p.rect(
+        rect,
+        10,
+        bg,
+        Stroke::new(if readout.active_hover { 1.4 } else { 1.0 }, border),
+        StrokeKind::Inside,
+    );
+
+    let cy = rect.center().y;
+    let badge_font = title(ui, 11.5);
+    let badge_text_w = p
+        .layout_no_wrap(readout.badge.clone(), badge_font.clone(), fg)
+        .size()
+        .x;
+    let badge_h = 26.0;
+    let badge_w = (badge_text_w + 34.0).min((rect.width() * 0.36).max(88.0));
+    let badge_rect = Rect::from_min_size(
+        pos2(rect.left() + 8.0, cy - badge_h * 0.5),
+        vec2(badge_w, badge_h),
+    );
+    let pill_fill = scale_alpha(
+        readout.accent,
+        if readout.active_hover {
+            if pal.is_dark { 0.30 } else { 0.22 }
+        } else if pal.is_dark {
+            0.18
+        } else {
+            0.14
+        },
+    );
+    let pill_stroke = scale_alpha(readout.accent, if readout.active_hover { 0.85 } else { 0.45 });
+    p.rect(
+        badge_rect,
+        7,
+        pill_fill,
+        Stroke::new(1.0, pill_stroke),
+        StrokeKind::Inside,
+    );
+
+    let badge_ink = if readout.is_folder && pal.is_dark {
+        readout.accent.lerp_to_gamma(Color32::WHITE, 0.45)
+    } else if pal.is_dark {
+        readout.accent.lerp_to_gamma(Color32::WHITE, 0.35)
+    } else {
+        readout.accent.lerp_to_gamma(Color32::from_rgb(12, 24, 42), 0.38)
+    };
+    icon(&p, pos2(badge_rect.left() + 13.0, cy), readout.icon, badge_ink);
+    p.text(
+        pos2(badge_rect.left() + 25.0, cy),
+        Align2::LEFT_CENTER,
+        &readout.badge,
+        badge_font,
+        badge_ink,
+    );
+
+    let right_pad = rect.right() - 12.0;
+    let path_left = badge_rect.right() + 12.0;
+    let meta_font = FontId::proportional(12.5);
+    let meta_w = if !readout.meta.is_empty() && rect.width() >= 460.0 {
+        let measured = p
+            .layout_no_wrap(readout.meta.clone(), meta_font.clone(), muted)
+            .size()
+            .x;
+        let max_meta_w = (rect.width() * 0.34).max(110.0);
+        if measured <= max_meta_w {
+            p.text(
+                pos2(right_pad, cy),
+                Align2::RIGHT_CENTER,
+                &readout.meta,
+                meta_font,
+                if readout.active_hover { fg } else { muted },
+            );
+            measured + 14.0
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    let path_avail = (right_pad - meta_w - path_left).max(24.0);
+    let path_font = title(ui, 14.0);
+    let fitted = fit_middle_path(&p, &readout.full_path, &path_font, fg, path_avail);
+    line(&p, pos2(path_left, cy), path_avail, &fitted, path_font, fg);
+
+    ui.interact(
+        rect,
+        ui.make_persistent_id("sunburst_hover_readout"),
+        Sense::hover(),
+    )
+    .on_hover_text(&readout.full_path);
 }
 
 

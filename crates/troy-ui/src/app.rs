@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use egui::{Context, InputState, Key};
-use troy_model::MotionPreset;
+use troy_model::{MotionPreset, ThemeMode};
 use troy_platform::{
     DeleteMode, DeletionService, FileManagerBridge, MotionPreferencesProvider, PreviewProvider,
     SystemPathsPolicy, TrashProvider, VolumeMonitor,
@@ -47,6 +47,7 @@ pub struct TroyUiApp {
     pub system_dark: bool,
     pub on_scan_request: Option<ScanRequestCallback>,
     pub pick_folder: Option<Box<dyn FnMut() -> Option<PathBuf>>>,
+    pub on_theme_change: Option<Box<dyn FnMut(ThemeMode)>>,
     overview_progress: f32,
 }
 
@@ -66,6 +67,7 @@ impl TroyUiApp {
             system_dark: true,
             on_scan_request: None,
             pick_folder: None,
+            on_theme_change: None,
             overview_progress: 0.0,
         }
     }
@@ -322,7 +324,12 @@ impl TroyUiApp {
                     self.state.jump_to_breadcrumb(id);
                 }
                 ChromeAction::RescanCurrent => self.handle_shortcut(ShortcutAction::RescanCurrent),
-                ChromeAction::SetTheme(mode) => self.state.theme_mode = mode,
+                ChromeAction::SetTheme(mode) => {
+                    self.state.theme_mode = mode;
+                    if let Some(cb) = &mut self.on_theme_change {
+                        cb(mode);
+                    }
+                }
                 ChromeAction::SetSizeUnit(unit) => self.state.size_unit = unit,
                 ChromeAction::SetMotionPreset(preset) => self.state.clock.set_preset(preset),
                 ChromeAction::CloseQuickLook => self.state.close_quick_look(),

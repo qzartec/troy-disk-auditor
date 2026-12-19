@@ -1,11 +1,43 @@
 # Troy Disk Auditor — Release Notes
 
+## 0.2.0.1
+
+Refined Windows x64 visual design and usability with 45-degree cross-hatched folders, standard semantic file-type colors, a complete interactive legend, a single full-path readout bar beneath the sunburst, and persistent per-user theme preferences.
+
+### New Features
+- **Persistent theme preference**: Selecting Dark, Light, or System in the toolbar now saves your choice outside the application folder (`%APPDATA%\Qzartec\TroyDiskAuditor\preferences.json`) and restores it automatically on next launch unless overridden with `--theme`.
+- **Live full-path readout bar below the sunburst**: A single clean bar directly underneath the disk map displays an explicit `FOLDER` / `FILE` / `GROUP` / `HIDDEN SPACE` badge, the complete path with item name (using smart middle-ellipsis for long paths), size, and percentage share without duplicating details in a second card.
+
+### Interface & Design
+- **Fine 45° cross-hatched folders**: Folder wedges now use crisp, anti-aliased ±45° diagonal cross-hatching over flat branch colors while files remain pure flat fills, making folders immediately distinguishable at a glance.
+- **Standard semantic file-category colors**: Video in crimson red, Images in emerald green, Audio in violet, Archives in amber-gold, Documents in classic blue, Code in cyan, Apps/libraries in muted cool slate, and Other files in calm neutral gray.
+- **Complete legend with synchronized hover scaling**: All eight file categories are always visible in the map legend; hovering a folder sector smoothly enlarges the `Folders` label, and hovering a file sector enlarges its matching file category.
+- **Larger sunburst canvas**: Removing the redundant lower details card gives the sunburst diagram more vertical breathing room.
+
+- Synchronized with Fedora `0.2.0-1.fc45` from the same source tree.
+
+## 0.2.0-1.fc45
+
+Refined Fedora Linux x86_64 visual design and usability with 45-degree cross-hatched folders, standard semantic file-type colors, a complete interactive legend, a single full-path readout bar beneath the sunburst, and persistent per-user theme preferences.
+
+### New Features
+- **Persistent theme preference**: Selecting Dark, Light, or System in the toolbar now saves your choice outside the application directory (`$XDG_CONFIG_HOME/troy-disk-auditor/preferences.json` or `~/.config/troy-disk-auditor/preferences.json`) and restores it automatically on next launch unless overridden with `--theme`.
+- **Live full-path readout bar below the sunburst**: A single clean bar directly underneath the disk map displays an explicit `FOLDER` / `FILE` / `GROUP` / `HIDDEN SPACE` badge, the complete path with item name (using smart middle-ellipsis for long paths), size, and percentage share without duplicating details in a second card.
+
+### Interface & Design
+- **Fine 45° cross-hatched folders**: Folder wedges now use crisp, anti-aliased ±45° diagonal cross-hatching over flat branch colors while files remain pure flat fills, making folders immediately distinguishable at a glance.
+- **Standard semantic file-category colors**: Video in crimson red, Images in emerald green, Audio in violet, Archives in amber-gold, Documents in classic blue, Code in cyan, Apps/libraries in muted cool slate, and Other files in calm neutral gray.
+- **Complete legend with synchronized hover scaling**: All eight file categories are always visible in the map legend; hovering a folder sector smoothly enlarges the `Folders` label, and hovering a file sector enlarges its matching file category.
+- **Larger sunburst canvas**: Removing the redundant lower details card gives the sunburst diagram more vertical breathing room.
+
+- Synchronized with Windows `0.2.0.1` from the same source tree.
+
 ## 0.1.0.1
 
 Initial Windows x64 release of Troy Disk Auditor as a single standalone native Rust executable with high-speed `NtQueryDirectoryFile` scanning, interactive sunburst navigation, and safe deletion staging.
 
 ### New Features
-- **Interactive sunburst disk map**: Explore volumes and folders with smooth radial gradient folder rings, flat category-colored file wedges, synchronized sidebar, quick preview, and breadcrumb navigation.
+- **Interactive sunburst disk map**: Explore volumes and folders with concentric folder rings, flat category-colored file wedges, synchronized sidebar, quick preview, and breadcrumb navigation.
 - **Dock-style narrow sector magnification**: Hovering or selecting thin wedges smoothly magnifies them ~2x with a gentle neighbor wave so tiny files and folders remain easy to inspect and click.
 - **Safe Collector staging & deletion**: Stage items for removal with protected system-path guards, ancestor deduplication, and a cancellable 5-second countdown before permanent or Recycle Bin deletion.
 
@@ -24,7 +56,7 @@ Initial Windows x64 release of Troy Disk Auditor as a single standalone native R
 Initial Fedora Linux x86_64 release of Troy Disk Auditor with high-speed parallel scanning, interactive sunburst navigation, and safe deletion staging.
 
 ### New Features
-- **Interactive sunburst disk map**: Explore volumes and folders with smooth radial gradient folder rings, flat category-colored file wedges, synchronized sidebar, quick preview, and breadcrumb navigation.
+- **Interactive sunburst disk map**: Explore volumes and folders with concentric folder rings, flat category-colored file wedges, synchronized sidebar, quick preview, and breadcrumb navigation.
 - **Dock-style narrow sector magnification**: Hovering or selecting thin wedges smoothly magnifies them ~2x with a gentle neighbor wave so tiny files and folders remain easy to inspect and click.
 - **Safe Collector staging & deletion**: Stage items for removal with protected system-path guards, ancestor deduplication, and a cancellable 5-second countdown before permanent or trash deletion.
 

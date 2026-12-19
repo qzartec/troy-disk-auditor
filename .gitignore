@@ -1,0 +1,8 @@
+/target
+/releases
+**/*.rs.bk
+*.profraw
+*.profdata
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,19 @@
+[package]
+name = "troy-helper"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "troy-disk-helper"
+path = "src/main.rs"
+
+[dependencies]
+troy-model.workspace = true
+troy-scanner.workspace = true
+postcard.workspace = true
+serde.workspace = true
+crossbeam-channel.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

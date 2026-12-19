@@ -1,0 +1,466 @@
+//! Unix / Fedora Linux filesystem backend, device probe, and portable sysfs/mountinfo parsers.
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use troy_model::DriveMediaType;
+
+/// Parsed entry from Linux `/proc/self/mountinfo`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountEntry {
+    pub mount_id: u64,
+    pub parent_id: u64,
+    pub major: u32,
+    pub minor: u32,
+    pub mount_point: String,
+    pub fs_type: String,
+    pub source: String,
+}
+
+fn unescape_mountinfo_field(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            if let Ok(code_str) = std::str::from_utf8(&bytes[i + 1..i + 4]) {
+                if let Ok(val) = u8::from_str_radix(code_str, 8) {
+                    out.push(val);
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parses Linux `/proc/self/mountinfo` text into structured [`MountEntry`] items.
+#[must_use]
+pub fn parse_mountinfo(content: &str) -> Vec<MountEntry> {
+    let mut entries = Vec::new();
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let left_fields: Vec<&str> = left.split_whitespace().collect();
+        let right_fields: Vec<&str> = right.split_whitespace().collect();
+        if left_fields.len() < 5 || right_fields.len() < 2 {
+            continue;
+        }
+        let Ok(mount_id) = left_fields[0].parse::<u64>() else {
+            continue;
+        };
+        let Ok(parent_id) = left_fields[1].parse::<u64>() else {
+            continue;
+        };
+        let Some((maj_s, min_s)) = left_fields[2].split_once(':') else {
+            continue;
+        };
+        let (Ok(major), Ok(minor)) = (maj_s.parse::<u32>(), min_s.parse::<u32>()) else {
+            continue;
+        };
+
+        entries.push(MountEntry {
+            mount_id,
+            parent_id,
+            major,
+            minor,
+            mount_point: unescape_mountinfo_field(left_fields[4]),
+            fs_type: right_fields[0].to_string(),
+            source: unescape_mountinfo_field(right_fields[1]),
+        });
+    }
+    entries
+}
+
+/// Returns `true` if `path` or `fs_type` corresponds to a Linux virtual/special filesystem
+/// that should be skipped by default when scanning local volumes.
+#[must_use]
+pub fn is_linux_virtual_fs(path: &Path, fs_type: Option<&str>) -> bool {
+    if let Some(fst) = fs_type {
+        let lower = fst.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "proc"
+                | "sysfs"
+                | "devtmpfs"
+                | "tmpfs"
+                | "devpts"
+                | "cgroup"
+                | "cgroup2"
+                | "debugfs"
+                | "tracefs"
+                | "securityfs"
+                | "pstore"
+                | "efivarfs"
+                | "fusectl"
+                | "configfs"
+                | "mqueue"
+                | "hugetlbfs"
+                | "autofs"
+                | "binfmt_misc"
+                | "bpf"
+                | "nsfs"
+                | "fuse"
+                | "ramfs"
+                | "rpc_pipefs"
+        ) || lower.starts_with("fuse.")
+        {
+            return true;
+        }
+    }
+
+    let raw = path.to_string_lossy();
+    let norm: std::borrow::Cow<'_, str> = if raw.contains('\\') {
+        std::borrow::Cow::Owned(raw.replace('\\', "/"))
+    } else {
+        raw
+    };
+    let bytes = norm.as_bytes();
+    ["/proc", "/sys", "/dev", "/run"].iter().any(|prefix| {
+        let p = prefix.as_bytes();
+        bytes.starts_with(p) && (bytes.len() == p.len() || bytes.get(p.len()) == Some(&b'/'))
+    })
+}
+
+/// Converts the contents of `/sys/block/<dev>/queue/rotational` into a [`DriveMediaType`].
+#[must_use]
+pub fn parse_sysfs_rotational(content: &str) -> DriveMediaType {
+    match content.trim() {
+        "0" => DriveMediaType::Ssd,
+        "1" => DriveMediaType::Hdd,
+        _ => DriveMediaType::Unknown,
+    }
+}
+
+/// Strips a partition suffix from a Linux block device name to find its parent disk.
+///
+/// Examples: `nvme0n1p3` → `nvme0n1`, `sda1` → `sda`, `mmcblk0p2` → `mmcblk0`,
+/// `dm-0` → `dm-0`.
+#[must_use]
+pub fn strip_partition_suffix(dev: &str) -> String {
+    if dev.starts_with("dm-") || dev.starts_with("md") {
+        return dev.to_string();
+    }
+    if (dev.starts_with("nvme") || dev.starts_with("mmcblk")) && dev.contains('p') {
+        if let Some((base, suffix)) = dev.rsplit_once('p') {
+            if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+                return base.to_string();
+            }
+        }
+    }
+    let trimmed = dev.trim_end_matches(|c: char| c.is_ascii_digit());
+    if trimmed.is_empty() {
+        dev.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Recursively resolves device-mapper (`dm-*` LUKS/LVM) slaves down to physical block devices.
+///
+/// Guards against cycles using a visited set.
+pub fn resolve_dm_slaves(device_name: &str, read_slaves: &dyn Fn(&str) -> Vec<String>) -> Vec<String> {
+    let mut visited = HashSet::new();
+    let mut physical = Vec::new();
+    let mut stack = vec![device_name.to_string()];
+
+    while let Some(dev) = stack.pop() {
+        if !visited.insert(dev.clone()) {
+            continue;
+        }
+        let slaves = read_slaves(&dev);
+        if slaves.is_empty() {
+            let parent = strip_partition_suffix(&dev);
+            if !physical.contains(&parent) {
+                physical.push(parent);
+            }
+        } else {
+            for slave in slaves {
+                stack.push(slave);
+            }
+        }
+    }
+
+    physical.sort();
+    physical
+}
+
+/// Converts POSIX `st_blocks` (always measured in 512-byte units) to allocated bytes.
+#[must_use]
+pub const fn blocks_to_allocated_bytes(st_blocks: u64) -> u64 {
+    st_blocks.saturating_mul(512)
+}
+
+#[cfg(unix)]
+mod imp {
+    use std::cell::RefCell;
+    use std::ffi::CStr;
+    use std::fs;
+    use std::mem::MaybeUninit;
+    use std::path::Path;
+
+    use rustix::fs::{open, statat, statvfs, AtFlags, Mode, OFlags, RawDir};
+    use troy_model::DriveMediaType;
+
+    use super::{
+        blocks_to_allocated_bytes, is_linux_virtual_fs, parse_sysfs_rotational, resolve_dm_slaves,
+        strip_partition_suffix,
+    };
+    use crate::traits::{
+        CompactDirEntry, DeviceProbe, DirEntryMeta, DirListingBatch, FileIdentity, FsBackend,
+        ScanError, VolumeStats,
+    };
+
+    const S_IFMT: u32 = 0o170_000;
+    const S_IFDIR: u32 = 0o040_000;
+    const S_IFLNK: u32 = 0o120_000;
+    const GETDENTS_BUF_LEN: usize = 64 * 1024;
+
+    thread_local! {
+        static RAW_DIR_BUF: RefCell<Vec<MaybeUninit<u8>>> =
+            RefCell::new(vec![MaybeUninit::uninit(); GETDENTS_BUF_LEN]);
+    }
+
+    fn map_io_err(path: &Path, err: rustix::io::Errno) -> ScanError {
+        if err == rustix::io::Errno::ACCESS || err == rustix::io::Errno::PERM {
+            ScanError::AccessDenied {
+                path: path.to_path_buf(),
+            }
+        } else if err == rustix::io::Errno::NOENT {
+            ScanError::NotFound {
+                path: path.to_path_buf(),
+            }
+        } else {
+            ScanError::Io {
+                path: path.to_path_buf(),
+                message: err.to_string(),
+            }
+        }
+    }
+
+    /// Real Unix/Linux [`FsBackend`] implemented with `rustix` (`AT_SYMLINK_NOFOLLOW`).
+    #[derive(Debug, Default, Clone, Copy)]
+    pub struct UnixFsBackend;
+
+    impl UnixFsBackend {
+        #[must_use]
+        pub const fn new() -> Self {
+            Self
+        }
+    }
+
+    impl FsBackend for UnixFsBackend {
+        fn read_dir(&self, path: &Path) -> Result<Vec<DirEntryMeta>, ScanError> {
+            self.read_dir_batch(path)
+                .map(|batch| batch.into_dir_entries(path))
+        }
+
+        fn read_dir_batch(&self, path: &Path) -> Result<DirListingBatch, ScanError> {
+            let dir_fd = open(
+                path,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| map_io_err(path, e))?;
+
+            RAW_DIR_BUF.with(|buf_cell| {
+                let mut buf = buf_cell.borrow_mut();
+                let mut batch = DirListingBatch::new();
+                let mut raw_dir = RawDir::new(&dir_fd, buf.as_mut_slice());
+                while let Some(item) = raw_dir.next() {
+                    let entry = item.map_err(|e| map_io_err(path, e))?;
+                    let raw_name: &CStr = entry.file_name();
+                    let bytes = raw_name.to_bytes();
+                    if bytes == b"." || bytes == b".." {
+                        continue;
+                    }
+                    let name = String::from_utf8_lossy(bytes);
+
+                    let st = match statat(&dir_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW) {
+                        Ok(st) => st,
+                        Err(err)
+                            if err == rustix::io::Errno::ACCESS
+                                || err == rustix::io::Errno::PERM =>
+                        {
+                            let (name_offset, name_len) = batch.push_name(&name);
+                            batch.entries.push(CompactDirEntry {
+                                name_offset,
+                                name_len,
+                                is_dir: true,
+                                is_symlink: false,
+                                is_reparse_point: false,
+                                is_cloud_only: false,
+                                access_denied: true,
+                                allocated_bytes: 0,
+                                logical_bytes: 0,
+                                file_id: None,
+                                dev_id: None,
+                                nlink: 1,
+                            });
+                            continue;
+                        }
+                        Err(_) => continue,
+                    };
+
+                    let mode_type = (st.st_mode as u32) & S_IFMT;
+                    let is_dir = mode_type == S_IFDIR;
+                    let is_symlink = mode_type == S_IFLNK;
+                    let logical = st.st_size.max(0) as u64;
+                    let allocated = if is_symlink {
+                        0
+                    } else {
+                        blocks_to_allocated_bytes(st.st_blocks.max(0) as u64)
+                    };
+                    let dev = st.st_dev as u64;
+                    let ino = st.st_ino as u128;
+                    let (name_offset, name_len) = batch.push_name(&name);
+
+                    batch.entries.push(CompactDirEntry {
+                        name_offset,
+                        name_len,
+                        is_dir,
+                        is_symlink,
+                        is_reparse_point: false,
+                        is_cloud_only: false,
+                        access_denied: false,
+                        allocated_bytes: allocated,
+                        logical_bytes: logical,
+                        file_id: Some(FileIdentity::new(dev, ino)),
+                        dev_id: Some(dev),
+                        nlink: st.st_nlink as u32,
+                    });
+                }
+
+                Ok(batch)
+            })
+        }
+
+        fn stat_root(&self, path: &Path) -> Result<DirEntryMeta, ScanError> {
+            let st = statat(rustix::fs::CWD, path, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|e| map_io_err(path, e))?;
+            let mode_type = (st.st_mode as u32) & S_IFMT;
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("/")
+                .to_string();
+            Ok(DirEntryMeta {
+                name,
+                path: path.to_path_buf(),
+                is_dir: mode_type == S_IFDIR,
+                is_symlink: mode_type == S_IFLNK,
+                is_reparse_point: false,
+                is_cloud_only: false,
+                allocated_bytes: blocks_to_allocated_bytes(st.st_blocks.max(0) as u64),
+                logical_bytes: st.st_size.max(0) as u64,
+                file_id: Some(FileIdentity::new(st.st_dev as u64, st.st_ino as u128)),
+                dev_id: Some(st.st_dev as u64),
+                nlink: st.st_nlink as u32,
+                access_denied: false,
+            })
+        }
+
+        fn volume_stats(&self, path: &Path) -> Result<VolumeStats, ScanError> {
+            let vfs = statvfs(path).map_err(|e| map_io_err(path, e))?;
+            let frsize = vfs.f_frsize as u64;
+            let total_bytes = (vfs.f_blocks as u64).saturating_mul(frsize);
+            let free_bytes = (vfs.f_bfree as u64).saturating_mul(frsize);
+            let used_bytes = total_bytes.saturating_sub(free_bytes);
+            Ok(VolumeStats {
+                total_bytes,
+                free_bytes,
+                used_bytes,
+                purgeable_bytes: 0,
+                other_volumes_bytes: 0,
+            })
+        }
+
+        fn is_virtual_fs_path(&self, path: &Path) -> bool {
+            is_linux_virtual_fs(path, None)
+        }
+    }
+
+    /// Real Linux [`DeviceProbe`] inspecting `/sys/dev/block` and `dm-*/slaves/`.
+    #[derive(Debug, Default, Clone, Copy)]
+    pub struct UnixDeviceProbe;
+
+    impl UnixDeviceProbe {
+        #[must_use]
+        pub const fn new() -> Self {
+            Self
+        }
+
+        fn block_name_for_path(path: &Path) -> Option<String> {
+            let st = statat(rustix::fs::CWD, path, AtFlags::empty()).ok()?;
+            let major = rustix::fs::major(st.st_dev);
+            let minor = rustix::fs::minor(st.st_dev);
+            let sys_link = format!("/sys/dev/block/{major}:{minor}");
+            let target = fs::read_link(sys_link).ok()?;
+            target.file_name().map(|s| s.to_string_lossy().into_owned())
+        }
+
+        fn physical_disks_for(path: &Path) -> Vec<String> {
+            let Some(dev) = Self::block_name_for_path(path) else {
+                return Vec::new();
+            };
+            let base = strip_partition_suffix(&dev);
+            resolve_dm_slaves(&base, &|name| {
+                let slaves_dir = format!("/sys/block/{name}/slaves");
+                fs::read_dir(slaves_dir)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+        }
+    }
+
+    impl DeviceProbe for UnixDeviceProbe {
+        fn probe_media_type(&self, path: &Path) -> DriveMediaType {
+            let disks = Self::physical_disks_for(path);
+            if disks.is_empty() {
+                return DriveMediaType::Unknown;
+            }
+            let mut saw_ssd = false;
+            for disk in disks {
+                let rot_path = format!("/sys/block/{disk}/queue/rotational");
+                if let Ok(content) = fs::read_to_string(rot_path) {
+                    match parse_sysfs_rotational(&content) {
+                        DriveMediaType::Hdd => return DriveMediaType::Hdd,
+                        DriveMediaType::Ssd => saw_ssd = true,
+                        _ => {}
+                    }
+                }
+            }
+            if saw_ssd {
+                DriveMediaType::Ssd
+            } else {
+                DriveMediaType::Unknown
+            }
+        }
+
+        fn physical_disk_id(&self, path: &Path) -> String {
+            let disks = Self::physical_disks_for(path);
+            disks
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "unknown".to_string())
+        }
+    }
+}
+
+#[cfg(unix)]
+pub use imp::{UnixDeviceProbe, UnixFsBackend};
+
+

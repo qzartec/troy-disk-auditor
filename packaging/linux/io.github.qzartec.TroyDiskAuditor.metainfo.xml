@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.qzartec.TroyDiskAuditor</id>
+  <name>Troy Disk Auditor</name>
+  <summary>Fast native Rust disk space analyzer with an interactive sunburst map</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <developer id="io.github.qzartec">
+    <name>Qzartec</name>
+  </developer>
+  <description>
+    <p>
+      Troy Disk Auditor is a fast, open-source native Rust disk space analyzer for Linux and Windows.
+      It scans SSD and NVMe volumes in parallel while serializing rotational HDDs per physical spindle,
+      deduplicates hard links accurately, and visualizes disk usage in an interactive sunburst map.
+    </p>
+  </description>
+  <launchable type="desktop-id">troy-disk-auditor.desktop</launchable>
+  <url type="homepage">https://github.com/qzartec/troy-disk-auditor</url>
+  <url type="bugtracker">https://github.com/qzartec/troy-disk-auditor/issues</url>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.0" date="2026-12-19">
+      <url type="details">https://github.com/qzartec/troy-disk-auditor/releases/tag/v0.1.0-1.fc45</url>
+      <description>
+        <p>Initial Fedora Linux release with work-stealing parallel disk scanning, interactive sunburst map, and safe deletion staging.</p>
+      </description>
+    </release>
+  </releases>
+</component>

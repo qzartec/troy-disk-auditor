@@ -1,0 +1,23 @@
+[package]
+name = "troy-ui"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+wgpu = ["eframe/wgpu"]
+
+[dependencies]
+troy-model.workspace = true
+troy-sunburst.workspace = true
+troy-state.workspace = true
+troy-platform.workspace = true
+egui.workspace = true
+eframe.workspace = true
+
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+
+[dev-dependencies]
+egui_kittest.workspace = true

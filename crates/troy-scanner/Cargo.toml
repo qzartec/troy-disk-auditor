@@ -1,0 +1,20 @@
+[package]
+name = "troy-scanner"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+troy-model.workspace = true
+rayon.workspace = true
+crossbeam-channel.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

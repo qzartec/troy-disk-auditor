@@ -1,0 +1,9 @@
+[package]
+name = "troy-sunburst"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+# Pure std/math crate — depends only on troy-model (zero other external crates).
+[dependencies]
+troy-model.workspace = true

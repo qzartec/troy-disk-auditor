@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: GitHub Discussions
+    url: https://github.com/qzartec/troy-disk-auditor/discussions
+    about: Ask questions, share ideas, and discuss Troy Disk Auditor with the community.
+  - name: Security Vulnerability Report
+    url: https://github.com/qzartec/troy-disk-auditor/security/advisories/new
+    about: Report a security issue privately instead of opening a public issue.

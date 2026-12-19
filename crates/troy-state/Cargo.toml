@@ -1,0 +1,10 @@
+[package]
+name = "troy-state"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+troy-model.workspace = true
+troy-sunburst.workspace = true
+troy-platform.workspace = true

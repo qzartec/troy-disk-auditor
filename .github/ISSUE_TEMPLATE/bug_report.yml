@@ -1,0 +1,41 @@
+name: Bug Report
+description: Report a bug in Troy Disk Auditor
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Troy Disk Auditor Version
+      placeholder: e.g. 0.1.0.1 or 0.1.0-1.fc45
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11 (x64)
+        - Windows 10 (x64)
+        - Fedora Linux (Wayland)
+        - Fedora Linux (X11)
+        - Other Linux (Wayland)
+        - Other Linux (X11)
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Scan ...
+        2. Click ...
+        3. See error
+    validations:
+      required: true

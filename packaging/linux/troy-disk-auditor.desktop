@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Troy Disk Auditor
+GenericName=Disk Usage Analyzer
+Comment=Fast native Rust disk space analyzer with an interactive sunburst map
+Exec=troy-disk-auditor %f
+Icon=troy-disk-auditor
+Terminal=false
+Categories=System;Filesystem;
+Keywords=disk;storage;space;sunburst;analyzer;cleanup;
+StartupNotify=true
+StartupWMClass=troy-disk-auditor

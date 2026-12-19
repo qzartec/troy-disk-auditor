@@ -1,0 +1,35 @@
+[package]
+name = "troy-app"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "troy-disk-auditor"
+path = "src/main.rs"
+
+[features]
+default = []
+cloud = ["dep:troy-cloud"]
+wgpu = ["troy-ui/wgpu"]
+
+[dependencies]
+troy-model.workspace = true
+troy-scanner.workspace = true
+troy-platform.workspace = true
+troy-sunburst.workspace = true
+troy-state.workspace = true
+troy-ui.workspace = true
+troy-cloud = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+crossbeam-channel.workspace = true
+eframe.workspace = true
+egui.workspace = true
+rfd = "0.17.2"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

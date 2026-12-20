@@ -29,10 +29,35 @@ Download the latest release from [GitHub Releases](https://github.com/qzartec/tr
 - **Windows x64:**
   - Single-file executable: download `troy-disk-auditor.exe` and run directly (zero external DLLs required).
   - Full portable archive: download `TroyDiskAuditor-<version>-win64.zip` (includes `troy-disk-auditor.exe`, SHA-256 `manifest.json`, CycloneDX SBOM, and licenses).
-- **Fedora Linux x86_64:**
-  Download `troy-disk-auditor-<version>.x86_64.rpm` and install:
+- **Fedora Linux (COPR — automatic updates):**
   ```bash
-  sudo dnf install ./troy-disk-auditor-*.x86_64.rpm
+  sudo dnf copr enable qzartec/troy-disk-auditor
+  sudo dnf install troy-disk-auditor
+  ```
+- **Fedora Linux x86_64 (direct RPM):**
+  Download `troy-disk-auditor-0.4.0-1.fc45.x86_64.rpm` from [GitHub Releases](https://github.com/qzartec/troy-disk-auditor/releases) and install:
+  ```bash
+  sudo dnf install ./troy-disk-auditor-0.4.0-1.fc45.x86_64.rpm
+  ```
+- **Debian / Ubuntu (amd64 `.deb`):**
+  Download `troy-disk-auditor_0.4.0_amd64.deb` from [GitHub Releases](https://github.com/qzartec/troy-disk-auditor/releases) and install:
+  ```bash
+  sudo apt install ./troy-disk-auditor_0.4.0_amd64.deb
+  ```
+- **Universal Linux (`AppImage` x86_64):**
+  Download `Troy-Disk-Auditor-0.4.0-x86_64.AppImage` from [GitHub Releases](https://github.com/qzartec/troy-disk-auditor/releases):
+  ```bash
+  chmod +x Troy-Disk-Auditor-0.4.0-x86_64.AppImage
+  ./Troy-Disk-Auditor-0.4.0-x86_64.AppImage
+  ```
+- **Linux Homebrew Tap:**
+  ```bash
+  brew tap qzartec/tap
+  brew install troy-disk-auditor
+  ```
+- **Nix / NixOS:**
+  ```bash
+  nix run github:qzartec/troy-disk-auditor
   ```
 
 ### Build from Source

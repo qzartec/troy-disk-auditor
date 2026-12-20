@@ -16,7 +16,7 @@ Built for speed and clarity — single standalone native executable, high-throug
 
 - **High-speed parallel scanning:** uses native `NtQueryDirectoryFile` batches on Windows and `rustix` (`getdents64`) on Linux with a work-stealing I/O pool for SSD/NVMe drives and strict FIFO serialization per physical HDD spindle.
 - **Accurate disk accounting:** measures real on-disk allocated footprint, deduplicates hard links accurately, safely skips symlinks/reparse points and external mount boundaries, and reports hidden volume space.
-- **Interactive sunburst map:** smooth radial gradient folder rings, flat category-colored file wedges, dock-style ~2× narrow-sector magnification on hover/selection, synchronized sidebar, quick preview, and breadcrumb navigation.
+- **Interactive sunburst map:** smooth radial gradient folder rings, flat category-colored file wedges, lens-style ~2× narrow-sector magnification on hover/selection, synchronized sidebar, quick preview, and breadcrumb navigation.
 - **Safe deletion Collector:** stage files and folders for cleanup with ancestor deduplication, protected system path guards, and a cancellable 5-second countdown before moving to Trash/Recycle Bin or deleting permanently.
 - **Single standalone binary, zero telemetry:** no background helper service, no VC++ Redistributable requirement on Windows (statically linked CRT), no account, and no network tracking.
 
@@ -64,5 +64,7 @@ troy-disk-auditor --scan /path/to/folder --theme dark --units iec
 ## License & Attribution
 
 Troy Disk Auditor is licensed under the **Apache License, Version 2.0** — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+This software is provided on an **"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND**, either express or implied. In no event shall the authors or contributors be liable for any damages arising from the use of or inability to use this software (see Sections 7 and 8 of the Apache License 2.0).
 
 Copyright © 2026 Andrey Filatov, Egor Filatov.

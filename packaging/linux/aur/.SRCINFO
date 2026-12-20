@@ -17,6 +17,6 @@ pkgbase = troy-disk-auditor-bin
 	conflicts = troy-disk-auditor
 	options = !strip
 	source_x86_64 = Troy-Disk-Auditor-0.4.0-x86_64.AppImage::https://github.com/qzartec/troy-disk-auditor/releases/download/v0.4.0-1.fc45/Troy-Disk-Auditor-0.4.0-x86_64.AppImage
-	sha256sums_x86_64 = 0000000000000000000000000000000000000000000000000000000000000000
+	sha256sums_x86_64 = 566202cbea3dc4493d09584a186b559d5797da3f24ca338925c48516c451521b
 
 pkgname = troy-disk-auditor-bin

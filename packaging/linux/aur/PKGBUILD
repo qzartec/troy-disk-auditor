@@ -27,7 +27,7 @@ source_x86_64=(
   "Troy-Disk-Auditor-${pkgver}-x86_64.AppImage::https://github.com/qzartec/troy-disk-auditor/releases/download/${_release_tag}/Troy-Disk-Auditor-${pkgver}-x86_64.AppImage"
 )
 sha256sums_x86_64=(
-  '0000000000000000000000000000000000000000000000000000000000000000'
+  '566202cbea3dc4493d09584a186b559d5797da3f24ca338925c48516c451521b'
 )
 
 prepare() {

@@ -8,7 +8,7 @@ class TroyDiskAuditor < Formula
     on_intel do
       url "https://github.com/qzartec/troy-disk-auditor/releases/download/v0.4.0-1.fc45/Troy-Disk-Auditor-0.4.0-x86_64.AppImage",
           using: :nounzip
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+      sha256 "566202cbea3dc4493d09584a186b559d5797da3f24ca338925c48516c451521b"
     end
   end
 

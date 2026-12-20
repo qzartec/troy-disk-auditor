@@ -81,7 +81,7 @@ pub struct SidebarItem {
 pub enum ShortcutEffect {
     None,
     Handled,
-    NeedsQuickLook,
+    NeedsQuickPreview,
     NeedsReveal,
     NeedsStageSelected,
     NeedsRescanCurrent,
@@ -177,7 +177,7 @@ impl AppState {
             return UiStateKind::PostDeleteRefresh;
         }
         if self.preview.is_some() {
-            return UiStateKind::QuickLookOpen;
+            return UiStateKind::QuickPreviewOpen;
         }
         if self.collector.last_rejected_reason().is_some() {
             return UiStateKind::CollectorRejectedDrop;
@@ -633,8 +633,8 @@ impl AppState {
         report
     }
 
-    /// Opens Quick Look preview for `node_id` using `provider`.
-    pub fn open_quick_look(
+    /// Opens quick preview for `node_id` using `provider`.
+    pub fn open_quick_preview(
         &mut self,
         node_id: NodeId,
         provider: &dyn PreviewProvider,
@@ -656,8 +656,8 @@ impl AppState {
         }
     }
 
-    /// Closes the Quick Look preview popover.
-    pub fn close_quick_look(&mut self) {
+    /// Closes the quick preview popover.
+    pub fn close_quick_preview(&mut self) {
         self.preview = None;
     }
 
@@ -710,12 +710,12 @@ impl AppState {
             ShortcutAction::SidebarPageDown => self.move_selection(10),
             ShortcutAction::SidebarHome => self.select_edge(true),
             ShortcutAction::SidebarEnd => self.select_edge(false),
-            ShortcutAction::ToggleQuickLook => {
+            ShortcutAction::ToggleQuickPreview => {
                 if self.preview.is_some() {
-                    self.close_quick_look();
+                    self.close_quick_preview();
                     ShortcutEffect::Handled
                 } else if self.selected_node.is_some() {
-                    ShortcutEffect::NeedsQuickLook
+                    ShortcutEffect::NeedsQuickPreview
                 } else {
                     ShortcutEffect::None
                 }
@@ -744,7 +744,7 @@ impl AppState {
                     self.set_toast(ToastMessage::info("Deletion cancelled"));
                     ShortcutEffect::Handled
                 } else if self.preview.is_some() {
-                    self.close_quick_look();
+                    self.close_quick_preview();
                     ShortcutEffect::Handled
                 } else if self.smaller_objects_parent.is_some() {
                     self.close_smaller_objects();

@@ -15,7 +15,7 @@ use crate::widgets::{icon, title, Icon};
 pub enum CollectorAction {
     ToggleExpanded,
     Unstage(NodeId),
-    QuickLook(NodeId),
+    QuickPreview(NodeId),
     Clear,
     StartDelete,
     CancelDelete,
@@ -95,7 +95,7 @@ pub fn show_collector(
                                     actions.push(CollectorAction::Unstage(node_id));
                                 }
                                 if ui.small_button("Preview").clicked() {
-                                    actions.push(CollectorAction::QuickLook(node_id));
+                                    actions.push(CollectorAction::QuickPreview(node_id));
                                 }
                             }
                             ui.label(

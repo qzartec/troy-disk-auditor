@@ -20,7 +20,7 @@ pub enum SidebarAction {
     CloseSmallerObjects,
     StageToCollector(NodeId),
     Unstage(NodeId),
-    QuickLook(NodeId),
+    QuickPreview(NodeId),
     RevealInFileManager(NodeId),
     RescanFolder(NodeId),
 }
@@ -466,8 +466,8 @@ fn render_sidebar_row(
                 actions.push(toggle);
                 ui.close();
             }
-            if !item.flags.is_hidden_space() && ui.button("Quick Look").clicked() {
-                actions.push(SidebarAction::QuickLook(node_id));
+            if !item.flags.is_hidden_space() && ui.button("Quick Preview").clicked() {
+                actions.push(SidebarAction::QuickPreview(node_id));
                 ui.close();
             }
             if !item.flags.is_hidden_space() && ui.button("Reveal in File Manager").clicked() {

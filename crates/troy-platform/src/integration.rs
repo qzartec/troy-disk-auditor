@@ -136,7 +136,7 @@ impl FileManagerBridge for MockFileManagerBridge {
     }
 }
 
-/// Lightweight preview payload displayed in the Inspector / Quick Look panel.
+/// Lightweight preview payload displayed in the Inspector / Quick Preview panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewKind {
     TextSnippet(String),

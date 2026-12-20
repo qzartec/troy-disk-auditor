@@ -1,5 +1,31 @@
 # Troy Disk Auditor — Release Notes
 
+## 0.3.0.1
+
+Expanded license and disclaimer notices across releases and unified all interface terminology under clean, neutral naming.
+
+### Interface & Design
+- **Unified Quick Preview naming**: Renamed the inline file preview button and modal header to `Quick Preview` for consistent, platform-neutral terminology across Windows and Linux.
+- **Refined narrow-sector lens magnification**: Updated documentation and internal descriptions to reflect the radial-lens narrow-sector magnification behavior consistently.
+
+### Updates & Platform
+- **Explicit Apache 2.0 license and warranty disclaimer**: Included the full Apache License 2.0 (`LICENSE.txt`), attribution `NOTICE`, and explicit AS-IS warranty and liability disclaimer across repository documentation, portable archives, and release publications.
+
+- Synchronized with Fedora `0.3.0-1.fc45` from the same source tree.
+
+## 0.3.0-1.fc45
+
+Expanded license and disclaimer notices across releases and unified all interface terminology under clean, neutral naming.
+
+### Interface & Design
+- **Unified Quick Preview naming**: Renamed the inline file preview button and modal header to `Quick Preview` for consistent, platform-neutral terminology across Linux and Windows.
+- **Refined narrow-sector lens magnification**: Updated documentation and internal descriptions to reflect the radial-lens narrow-sector magnification behavior consistently.
+
+### Updates & Platform
+- **Explicit Apache 2.0 license and warranty disclaimer**: Included the full Apache License 2.0 (`LICENSE`, `LICENSE.txt`), attribution `NOTICE`, and explicit AS-IS warranty and liability disclaimer across the RPM package, repository documentation, and release publications.
+
+- Synchronized with Windows `0.3.0.1` from the same source tree.
+
 ## 0.2.0.1
 
 Refined Windows x64 visual design and usability with 45-degree cross-hatched folders, standard semantic file-type colors, a complete interactive legend, a single full-path readout bar beneath the sunburst, and persistent per-user theme preferences.
@@ -38,7 +64,7 @@ Initial Windows x64 release of Troy Disk Auditor as a single standalone native R
 
 ### New Features
 - **Interactive sunburst disk map**: Explore volumes and folders with concentric folder rings, flat category-colored file wedges, synchronized sidebar, quick preview, and breadcrumb navigation.
-- **Dock-style narrow sector magnification**: Hovering or selecting thin wedges smoothly magnifies them ~2x with a gentle neighbor wave so tiny files and folders remain easy to inspect and click.
+- **Lens-style narrow sector magnification**: Hovering or selecting thin wedges smoothly magnifies them ~2x with a gentle neighbor wave so tiny files and folders remain easy to inspect and click.
 - **Safe Collector staging & deletion**: Stage items for removal with protected system-path guards, ancestor deduplication, and a cancellable 5-second countdown before permanent or Recycle Bin deletion.
 
 ### Performance
@@ -57,7 +83,7 @@ Initial Fedora Linux x86_64 release of Troy Disk Auditor with high-speed paralle
 
 ### New Features
 - **Interactive sunburst disk map**: Explore volumes and folders with concentric folder rings, flat category-colored file wedges, synchronized sidebar, quick preview, and breadcrumb navigation.
-- **Dock-style narrow sector magnification**: Hovering or selecting thin wedges smoothly magnifies them ~2x with a gentle neighbor wave so tiny files and folders remain easy to inspect and click.
+- **Lens-style narrow sector magnification**: Hovering or selecting thin wedges smoothly magnifies them ~2x with a gentle neighbor wave so tiny files and folders remain easy to inspect and click.
 - **Safe Collector staging & deletion**: Stage items for removal with protected system-path guards, ancestor deduplication, and a cancellable 5-second countdown before permanent or trash deletion.
 
 ### Performance

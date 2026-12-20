@@ -14,7 +14,7 @@ use troy_state::{
     ToastMessage,
 };
 
-use crate::chrome::{show_quick_look, show_toast_and_error, show_toolbar, ChromeAction};
+use crate::chrome::{show_quick_preview, show_toast_and_error, show_toolbar, ChromeAction};
 use crate::collector::{show_collector, CollectorAction};
 use crate::overview::{overview_with_intro, OverviewAction};
 use crate::scanning::{show_scanning, ScanningAction};
@@ -214,7 +214,7 @@ impl TroyUiApp {
                 }
             });
 
-        chrome_actions.extend(show_quick_look(&ctx, &self.state, &palette));
+        chrome_actions.extend(show_quick_preview(&ctx, &self.state, &palette));
 
         if !(chrome_actions.is_empty()
             && overview_actions.is_empty()
@@ -264,11 +264,11 @@ impl TroyUiApp {
     fn handle_shortcut(&mut self, action: ShortcutAction) {
         let effect = self.state.apply_shortcut(action);
         match effect {
-            ShortcutEffect::NeedsQuickLook => {
+            ShortcutEffect::NeedsQuickPreview => {
                 if let Some(id) = self.state.selected_node {
                     let _ = self
                         .state
-                        .open_quick_look(id, self.services.preview.as_ref());
+                        .open_quick_preview(id, self.services.preview.as_ref());
                 }
             }
             ShortcutEffect::NeedsReveal => {
@@ -332,7 +332,7 @@ impl TroyUiApp {
                 }
                 ChromeAction::SetSizeUnit(unit) => self.state.size_unit = unit,
                 ChromeAction::SetMotionPreset(preset) => self.state.clock.set_preset(preset),
-                ChromeAction::CloseQuickLook => self.state.close_quick_look(),
+                ChromeAction::CloseQuickPreview => self.state.close_quick_preview(),
                 ChromeAction::RevealPath(path) => {
                     if let Err(err) = self.services.file_manager.reveal_in_file_manager(&path) {
                         self.state.set_toast(ToastMessage::error(err));
@@ -517,10 +517,10 @@ impl TroyUiApp {
                         self.state
                             .stage_node_to_collector(id, self.services.policy.as_ref(), None);
                 }
-                SidebarAction::QuickLook(id) => {
+                SidebarAction::QuickPreview(id) => {
                     let _ = self
                         .state
-                        .open_quick_look(id, self.services.preview.as_ref());
+                        .open_quick_preview(id, self.services.preview.as_ref());
                 }
                 SidebarAction::RevealInFileManager(id) => {
                     if let Some(tree) = &self.state.tree {
@@ -555,10 +555,10 @@ impl TroyUiApp {
                         );
                     }
                 }
-                CollectorAction::QuickLook(id) => {
+                CollectorAction::QuickPreview(id) => {
                     let _ = self
                         .state
-                        .open_quick_look(id, self.services.preview.as_ref());
+                        .open_quick_preview(id, self.services.preview.as_ref());
                 }
                 CollectorAction::Clear => {
                     self.state.collector.clear();

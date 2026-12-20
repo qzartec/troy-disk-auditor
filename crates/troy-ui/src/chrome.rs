@@ -1,5 +1,5 @@
 //! Top toolbar (Overview, Back/Forward, pill-breadcrumbs, Rescan, toggles, Admin badge),
-//! Quick Look modal, Toast notifications, and ErrorBanner.
+//! Quick Preview modal, Toast notifications, and ErrorBanner.
 
 use std::path::PathBuf;
 
@@ -12,7 +12,7 @@ use crate::theme::{scale_alpha, to_color32};
 use crate::widgets::{button, line, title, Icon, Kind};
 use egui::{pos2, vec2, Rect, Sense};
 
-/// User action emitted by toolbar, Quick Look, toast, or error banner.
+/// User action emitted by toolbar, Quick Preview, toast, or error banner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChromeAction {
     ReturnToOverview,
@@ -23,7 +23,7 @@ pub enum ChromeAction {
     SetTheme(ThemeMode),
     SetSizeUnit(SizeUnit),
     SetMotionPreset(MotionPreset),
-    CloseQuickLook,
+    CloseQuickPreview,
     RevealPath(PathBuf),
     DismissError,
 }
@@ -279,8 +279,8 @@ pub fn show_toast_and_error(
     actions
 }
 
-/// Renders the modal Quick Look preview popover when `state.preview` is present.
-pub fn show_quick_look(
+/// Renders the modal Quick Preview popover when `state.preview` is present.
+pub fn show_quick_preview(
     ctx: &Context,
     state: &AppState,
     palette: &ThemePalette,
@@ -290,7 +290,7 @@ pub fn show_quick_look(
         return actions;
     };
 
-    Window::new(format!("Quick Look — {}", preview.title))
+    Window::new(format!("Quick Preview — {}", preview.title))
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -351,7 +351,7 @@ pub fn show_quick_look(
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Close (Esc)").clicked() {
-                        actions.push(ChromeAction::CloseQuickLook);
+                        actions.push(ChromeAction::CloseQuickPreview);
                     }
                 });
             });

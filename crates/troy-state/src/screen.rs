@@ -23,7 +23,7 @@ pub enum UiStateKind {
     DeleteCancelled,
     DeletingInProgress,
     PostDeleteRefresh,
-    QuickLookOpen,
+    QuickPreviewOpen,
     ErrorBanner,
 }
 
@@ -48,7 +48,7 @@ impl UiStateKind {
             Self::DeleteCancelled,
             Self::DeletingInProgress,
             Self::PostDeleteRefresh,
-            Self::QuickLookOpen,
+            Self::QuickPreviewOpen,
             Self::ErrorBanner,
         ]
     }

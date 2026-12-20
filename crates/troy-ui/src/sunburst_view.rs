@@ -329,7 +329,7 @@ impl SunburstRenderer {
                 || self.map_key.is_highlighting())
         {
             // Outgoing sectors lose height at the same time the incoming one grows.
-            // Narrow sectors magnify ~2x angularly + radially like the macOS Dock,
+            // Narrow sectors magnify ~2x angularly + radially with a smooth lens wave,
             // while immediate neighbors on the same ring gently ripple and slide aside.
             let mut sources: Vec<(usize, &SunburstSector, f32, bool)> = motion
                 .sector_lifts()
@@ -445,7 +445,7 @@ impl SunburstRenderer {
             }
 
             // Draw neighbors first and the primary magnified sector last on top
-            // so the expanded wedge cleanly overlaps neighbors like the macOS Dock.
+            // so the expanded wedge cleanly overlaps neighbors.
             lifted.sort_by(|a, b| a.4.cmp(&b.4).then_with(|| a.3.total_cmp(&b.3)));
 
             let shadow_alpha_base = if palette.is_dark { 0.30 } else { 0.16 };
@@ -1052,13 +1052,13 @@ const DOCK_MIN_ARC_PX: f32 = 14.0;
 const DOCK_FULL_MAG_ARC_PX: f32 = 40.0;
 /// Sectors at or above this resting arc length (px) keep their original angular span.
 const DOCK_TAPER_END_ARC_PX: f32 = 96.0;
-/// Target angular magnification factor for narrow sectors (~2x, macOS Dock feel).
+/// Target angular magnification factor for narrow sectors (~2x radial lens feel).
 const DOCK_ANGULAR_SCALE: f32 = 2.0;
 /// Additional outward radial growth (px) for narrow sectors (fits inside the 18 px viewport margin).
 const DOCK_NARROW_RADIAL_BOOST_PX: f32 = 9.0;
 /// Subtle inward radial expansion (px) so narrow wedges swell cleanly in both directions.
 const DOCK_NARROW_INNER_PULL_PX: f32 = 2.5;
-/// Arc distance (px along the ring) over which the macOS Dock neighbor wave decays.
+/// Arc distance (px along the ring) over which the radial lens neighbor wave decays.
 const DOCK_NEIGHBOR_RADIUS_PX: f32 = 72.0;
 
 /// Returns a smooth `[0.0, 1.0]` weight indicating how narrow `sector` is:
@@ -1101,7 +1101,7 @@ fn signed_angle_delta(from: f32, to: f32) -> f32 {
     (to - from + std::f32::consts::PI).rem_euclid(TAU) - std::f32::consts::PI
 }
 
-/// C¹ raised-cosine macOS Dock bell curve over `distance_px ∈ [0, DOCK_NEIGHBOR_RADIUS_PX]`.
+/// C¹ raised-cosine radial lens bell curve over `distance_px ∈ [0, DOCK_NEIGHBOR_RADIUS_PX]`.
 fn dock_bell_influence(distance_px: f32) -> f32 {
     if distance_px >= DOCK_NEIGHBOR_RADIUS_PX {
         return 0.0;
@@ -1110,7 +1110,7 @@ fn dock_bell_influence(distance_px: f32) -> f32 {
     0.5 - 0.5 * (u * std::f32::consts::PI).cos()
 }
 
-/// Computes the macOS-Dock-style magnified geometry `(sector, lift_px)` for a focused sector.
+/// Computes the radial-lens magnified geometry `(sector, lift_px)` for a focused sector.
 fn dock_magnify_sector(
     mut sector: SunburstSector,
     hub_inner_radius: f32,
@@ -1130,7 +1130,7 @@ fn dock_magnify_sector(
     (sector, lift)
 }
 
-/// Computes the gentle macOS-Dock neighbor wave geometry (sliding aside + subtle swell).
+/// Computes the gentle radial-lens neighbor wave geometry (sliding aside + subtle swell).
 fn dock_magnify_neighbor(
     mut sector: SunburstSector,
     hub_inner_radius: f32,

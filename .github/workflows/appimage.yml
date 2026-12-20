@@ -1,0 +1,89 @@
+name: Build Linux AppImage
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional GitHub release tag to attach the AppImage to (e.g. v0.4.0-1.fc45)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  appimage:
+    name: Build Universal Linux AppImage (x86_64)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libgtk-3-dev libxcb1-dev libwayland-dev libxkbcommon-dev libdbus-1-dev \
+            file fuse libfuse2 desktop-file-utils appstream
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build Troy Disk Auditor (release)
+        run: cargo build --release -p troy-app --bin troy-disk-auditor --locked
+
+      - name: Assemble AppDir & build AppImage
+        run: |
+          set -euo pipefail
+          version=$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n1)
+          appdir="$PWD/dist/AppDir"
+          rm -rf "$appdir" dist/*.AppImage dist/*.sha256
+          mkdir -p "$appdir/usr/bin" \
+                   "$appdir/usr/share/applications" \
+                   "$appdir/usr/share/icons/hicolor/256x256/apps" \
+                   "$appdir/usr/share/metainfo" \
+                   "$appdir/usr/share/licenses/troy-disk-auditor"
+
+          cp target/release/troy-disk-auditor "$appdir/usr/bin/troy-disk-auditor"
+          chmod 0755 "$appdir/usr/bin/troy-disk-auditor"
+          cp LICENSE LICENSE.txt NOTICE "$appdir/usr/share/licenses/troy-disk-auditor/"
+          cp packaging/linux/troy-disk-auditor-256.png "$appdir/usr/share/icons/hicolor/256x256/apps/troy-disk-auditor.png"
+          cp packaging/linux/troy-disk-auditor-256.png "$appdir/troy-disk-auditor.png"
+          cp packaging/linux/troy-disk-auditor.desktop "$appdir/usr/share/applications/io.github.qzartec.TroyDiskAuditor.desktop"
+          cp packaging/linux/troy-disk-auditor.desktop "$appdir/io.github.qzartec.TroyDiskAuditor.desktop"
+          cp packaging/linux/io.github.qzartec.TroyDiskAuditor.metainfo.xml "$appdir/usr/share/metainfo/io.github.qzartec.TroyDiskAuditor.metainfo.xml"
+
+          cat > "$appdir/AppRun" <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/troy-disk-auditor" "$@"
+          EOF
+          chmod 0755 "$appdir/AppRun"
+
+          curl -fsSL -o /tmp/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+
+          out="dist/Troy-Disk-Auditor-${version}-x86_64.AppImage"
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 /tmp/appimagetool "$appdir" "$out"
+          chmod +x "$out"
+          (cd dist && sha256sum "Troy-Disk-Auditor-${version}-x86_64.AppImage" > "Troy-Disk-Auditor-${version}-x86_64.AppImage.sha256")
+          ls -lh dist/
+          cat "dist/Troy-Disk-Auditor-${version}-x86_64.AppImage.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-appimage-x86_64
+          path: |
+            dist/Troy-Disk-Auditor-*-x86_64.AppImage
+            dist/Troy-Disk-Auditor-*-x86_64.AppImage.sha256
+
+      - name: Attach AppImage to GitHub Release (if release_tag specified)
+        if: ${{ inputs.release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          gh release upload "$TAG" dist/Troy-Disk-Auditor-*-x86_64.AppImage dist/Troy-Disk-Auditor-*-x86_64.AppImage.sha256 --clobber

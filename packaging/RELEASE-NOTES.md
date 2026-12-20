@@ -1,5 +1,25 @@
 # Troy Disk Auditor — Release Notes
 
+## 0.4.0.1
+
+Expanded Linux distribution packaging with universal AppImage, Debian/Ubuntu `.deb`, Fedora COPR, Homebrew Tap, Nix flake, and Arch AUR manifests synchronized from the same source tree.
+
+### Updates & Platform
+- **Multi-distribution Linux packaging**: Added automated GitHub Actions builds for universal Linux `AppImage` (`x86_64`) and Debian/Ubuntu `.deb` (`amd64`) packages alongside the native Fedora RPM.
+- **Linux package repository manifests**: Added Fedora COPR SCM spec, Homebrew Tap formula, Arch Linux AUR `PKGBUILD`/`.SRCINFO`, Flathub manifest, and updated Nix flake metadata for `0.4.0`.
+
+- Synchronized with Fedora `0.4.0-1.fc45` from the same source tree.
+
+## 0.4.0-1.fc45
+
+Expanded Linux distribution packaging with universal AppImage, Debian/Ubuntu `.deb`, Fedora COPR, Homebrew Tap, Nix flake, and Arch AUR manifests synchronized from the same source tree.
+
+### Updates & Platform
+- **Universal AppImage and Debian/Ubuntu `.deb` builds**: Added GitHub Actions workflows that build and attach `Troy-Disk-Auditor-0.4.0-x86_64.AppImage` and `troy-disk-auditor_0.4.0_amd64.deb` with SHA-256 checksums to each Linux GitHub Release.
+- **Fedora COPR, Homebrew Tap, Nix, and AUR support**: Added Fedora COPR SCM packaging (`qzartec/troy-disk-auditor`), Linux Homebrew Tap formula (`qzartec/tap`), Nix `flake.nix` (`0.4.0`), and Arch AUR manifests (`troy-disk-auditor-bin`).
+
+- Synchronized with Windows `0.4.0.1` from the same source tree.
+
 ## 0.3.0.1
 
 Expanded license and disclaimer notices across releases and unified all interface terminology under clean, neutral naming.

@@ -1,0 +1,34 @@
+app-id: io.github.qzartec.TroyDiskAuditor
+runtime: org.gnome.Platform
+runtime-version: '47'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: troy-disk-auditor
+finish-args:
+  - --share=ipc
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --device=dri
+  - --filesystem=host
+modules:
+  - name: troy-disk-auditor
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      env:
+        CARGO_HOME: /run/build/troy-disk-auditor/cargo
+    build-commands:
+      - cargo --offline build --release -p troy-app --bin troy-disk-auditor --locked
+      - install -Dm755 target/release/troy-disk-auditor /app/bin/troy-disk-auditor
+      - install -Dm644 packaging/linux/troy-disk-auditor-256.png /app/share/icons/hicolor/256x256/apps/io.github.qzartec.TroyDiskAuditor.png
+      - sed 's/^Icon=.*/Icon=io.github.qzartec.TroyDiskAuditor/' packaging/linux/troy-disk-auditor.desktop > /tmp/io.github.qzartec.TroyDiskAuditor.desktop
+      - install -Dm644 /tmp/io.github.qzartec.TroyDiskAuditor.desktop /app/share/applications/io.github.qzartec.TroyDiskAuditor.desktop
+      - install -Dm644 packaging/linux/io.github.qzartec.TroyDiskAuditor.metainfo.xml /app/share/metainfo/io.github.qzartec.TroyDiskAuditor.metainfo.xml
+      - install -Dm644 LICENSE /app/share/licenses/io.github.qzartec.TroyDiskAuditor/LICENSE
+      - install -Dm644 NOTICE /app/share/licenses/io.github.qzartec.TroyDiskAuditor/NOTICE
+    sources:
+      - type: git
+        url: https://github.com/qzartec/troy-disk-auditor.git
+        branch: main
+      - cargo-sources.json

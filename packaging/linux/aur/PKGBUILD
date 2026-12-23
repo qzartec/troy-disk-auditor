@@ -1,9 +1,9 @@
 # Maintainer: Andrey Filatov <druid123@users.noreply.github.com>
 
 pkgname=troy-disk-auditor-bin
-pkgver=0.5.0
+pkgver=0.6.0
 pkgrel=1
-_release_tag="v0.5.0-1.fc45"
+_release_tag="v0.6.0-1.fc45"
 pkgdesc="Fast native Rust disk space analyzer with an interactive sunburst map"
 arch=('x86_64')
 url="https://github.com/qzartec/troy-disk-auditor"
@@ -27,7 +27,7 @@ source_x86_64=(
   "Troy-Disk-Auditor-${pkgver}-x86_64.AppImage::https://github.com/qzartec/troy-disk-auditor/releases/download/${_release_tag}/Troy-Disk-Auditor-${pkgver}-x86_64.AppImage"
 )
 sha256sums_x86_64=(
-  'e46ae44b9ff28e5d0d8a892d729c48336359cc14caed1ab1bdabb38c4c880abb'
+  'a6e025514456e36332ece460a04519c1b78203b34116d1a812fe0f512894fada'
 )
 
 prepare() {

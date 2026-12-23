@@ -2,17 +2,20 @@
 //! hover free↔used cross-fade, Alt purgeable slice, Starred Folders, Cloud Drives,
 //! and OS drag-and-drop folder ingestion.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 use crate::theme::paint_ambient_glow;
 use crate::widgets::{button, hover, icon, line, sweep, title, Icon, Kind};
 use egui::{
-    pos2, vec2, Align2, Color32, FontId, Painter, Pos2, Rect, ScrollArea, Sense, Shape, Stroke,
-    StrokeKind, Ui, Vec2,
+    pos2, vec2, Align, Align2, Color32, Context, CornerRadius, FontId, Key, Layout, Painter, Pos2,
+    Rect, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, Window,
 };
 use std::f32::consts::{FRAC_PI_2, TAU};
 use troy_model::{format_size, DiskInfo, DriveMediaType, SourceKind, ThemePalette};
 use troy_model::{GaugeLevel, MotionPreset};
+use troy_platform::NetworkConnectResult;
 use troy_state::AppState;
 
 use crate::theme::{gauge_color, paint_card_frame, scale_alpha, to_color32};
@@ -32,9 +35,355 @@ pub enum OverviewAction {
         is_admin: bool,
     },
     ScanFolder,
+    OpenNetworkFolderDialog,
     RevealPath(PathBuf),
     UnstarFolder(PathBuf),
     DropPaths(Vec<PathBuf>),
+}
+
+/// Thread-safe callback verifying/authenticating a local or UNC network folder path.
+pub type NetworkFolderConnectFn =
+    Arc<dyn Fn(&Path, Option<&str>, Option<&str>) -> NetworkConnectResult + Send + Sync>;
+
+type PendingConnectSlot = Arc<Mutex<Option<(PathBuf, NetworkConnectResult)>>>;
+
+/// Interactive state for the "Scan Local or Network Folder" dialog opened from Storage overview.
+#[derive(Debug, Clone, Default)]
+pub struct NetworkFolderDialogState {
+    pub path_input: String,
+    pub use_credentials: bool,
+    pub username: String,
+    pub password: String,
+    pub show_password: bool,
+    pub error: Option<String>,
+    pending_connect: Option<PendingConnectSlot>,
+}
+
+impl NetworkFolderDialogState {
+    /// Creates a new dialog pre-filled with the given folder or UNC share path.
+    #[must_use]
+    pub fn with_path(path_input: String) -> Self {
+        Self {
+            path_input,
+            ..Self::default()
+        }
+    }
+
+    /// Returns `true` while a background SMB authentication/probe call is in flight.
+    #[must_use]
+    pub fn is_connecting(&self) -> bool {
+        self.pending_connect.is_some()
+    }
+}
+
+/// Outcome emitted by [`show_network_folder_dialog`] each frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetworkFolderDialogOutcome {
+    KeepOpen,
+    Cancelled,
+    Confirmed(PathBuf),
+}
+
+/// Normalizes and validates a user-entered local or UNC network folder path.
+///
+/// Trims whitespace and surrounding quotes, normalizes forward slashes in UNC paths
+/// (`//server/share` -> `\\server\share`), and verifies that UNC paths include both
+/// a server host and a share name.
+pub fn normalize_scan_folder_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return Err("Enter a folder or network share path, or click Browse…".to_string());
+    }
+
+    let is_unc_like = trimmed.starts_with("\\\\") || trimmed.starts_with("//");
+    if is_unc_like {
+        let normalized = trimmed.replace('/', "\\");
+        let after_prefix = if let Some(rest) = normalized.strip_prefix("\\\\?\\") {
+            if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("unc\\") {
+                &rest[4..]
+            } else {
+                return Ok(PathBuf::from(normalized));
+            }
+        } else if normalized.starts_with("\\\\.\\") {
+            return Err("Device namespace paths cannot be scanned directly.".to_string());
+        } else {
+            normalized.trim_start_matches('\\')
+        };
+
+        let mut parts = after_prefix.split('\\').filter(|s| !s.is_empty());
+        let server = parts.next();
+        let share = parts.next();
+        if server.is_none() || share.is_none() {
+            return Err(
+                "Include both server and share name (for example: \\\\server\\share)."
+                    .to_string(),
+            );
+        }
+        return Ok(PathBuf::from(normalized));
+    }
+
+    #[cfg(windows)]
+    {
+        Ok(PathBuf::from(trimmed.replace('/', "\\")))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(PathBuf::from(trimmed))
+    }
+}
+
+/// Renders the modal dialog allowing the user to browse for a local/network folder,
+/// enter a UNC share path (`\\server\share\folder`), and authenticate with username/password
+/// when required by the remote server.
+pub fn show_network_folder_dialog(
+    ctx: &Context,
+    dialog: &mut NetworkFolderDialogState,
+    palette: &ThemePalette,
+    pick_folder: &mut Option<Box<dyn FnMut() -> Option<PathBuf>>>,
+    connector: Option<&NetworkFolderConnectFn>,
+) -> NetworkFolderDialogOutcome {
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        dialog.password.clear();
+        return NetworkFolderDialogOutcome::Cancelled;
+    }
+
+    // Poll any in-flight background SMB authentication/reachability check.
+    if let Some(slot) = &dialog.pending_connect {
+        let finished = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((path, res)) = finished {
+            dialog.pending_connect = None;
+            match res {
+                NetworkConnectResult::Ready => {
+                    dialog.password.clear();
+                    return NetworkFolderDialogOutcome::Confirmed(path);
+                }
+                NetworkConnectResult::AuthRequired(msg) => {
+                    dialog.use_credentials = true;
+                    dialog.error = Some(msg);
+                }
+                NetworkConnectResult::Failed(msg) => {
+                    dialog.error = Some(msg);
+                }
+            }
+        }
+    }
+
+    let mut outcome = NetworkFolderDialogOutcome::KeepOpen;
+    let mut is_open = true;
+    let connecting = dialog.is_connecting();
+    let primary = to_color32(palette.text_primary);
+    let muted = to_color32(palette.text_secondary);
+    let accent = to_color32(palette.accent_primary);
+    let err_col = to_color32(palette.critical);
+
+    let dialog_h = if dialog.use_credentials { 320.0 } else { 236.0 };
+
+    Window::new("Scan Local or Network Folder")
+        .open(&mut is_open)
+        .collapsible(false)
+        .resizable(false)
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .min_size([520.0, dialog_h])
+        .max_width(520.0)
+        .frame(
+            egui::Frame::NONE
+                .fill(to_color32(palette.surface))
+                .stroke(Stroke::new(1.0, to_color32(palette.specular_rim)))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::same(16)),
+        )
+        .show(ctx, |ui| {
+            ui.label(
+                RichText::new("Enter a local folder, mapped drive, or UNC network share:")
+                    .strong()
+                    .color(primary),
+            );
+            ui.add_space(8.0);
+            let mut submit = false;
+            ui.horizontal(|ui| {
+                let edit = ui.add_enabled(
+                    !connecting,
+                    egui::TextEdit::singleline(&mut dialog.path_input)
+                        .desired_width(ui.available_width() - 108.0)
+                        .hint_text(r"\\server\share\folder or D:\Data"),
+                );
+                if edit.changed() {
+                    dialog.error = None;
+                }
+                if !connecting && edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    submit = true;
+                }
+                if ui
+                    .add_enabled(
+                        !connecting,
+                        egui::Button::new("Browse…").min_size(Vec2::new(100.0, 28.0)),
+                    )
+                    .on_hover_text("Open system folder picker (supports local and network folders)")
+                    .clicked()
+                {
+                    if let Some(picker) = pick_folder.as_mut() {
+                        if let Some(dir) = picker() {
+                            dialog.path_input = dir.to_string_lossy().into_owned();
+                            dialog.error = None;
+                        }
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.add_enabled(
+                !connecting,
+                egui::Checkbox::new(
+                    &mut dialog.use_credentials,
+                    RichText::new("Requires username & password").color(primary),
+                ),
+            );
+
+            if dialog.use_credentials {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [82.0, 26.0],
+                        egui::Label::new(RichText::new("Username:").small().color(muted)),
+                    );
+                    let u_edit = ui.add_enabled(
+                        !connecting,
+                        egui::TextEdit::singleline(&mut dialog.username)
+                            .desired_width(ui.available_width())
+                            .hint_text(r"DOMAIN\user or username"),
+                    );
+                    if u_edit.changed() {
+                        dialog.error = None;
+                    }
+                    if !connecting && u_edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+                    {
+                        submit = true;
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [82.0, 26.0],
+                        egui::Label::new(RichText::new("Password:").small().color(muted)),
+                    );
+                    let p_edit = ui.add_enabled(
+                        !connecting,
+                        egui::TextEdit::singleline(&mut dialog.password)
+                            .password(!dialog.show_password)
+                            .desired_width(ui.available_width() - 62.0)
+                            .hint_text("Password"),
+                    );
+                    if p_edit.changed() {
+                        dialog.error = None;
+                    }
+                    if !connecting && p_edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+                    {
+                        submit = true;
+                    }
+                    let toggle_lbl = if dialog.show_password { "Hide" } else { "Show" };
+                    if ui
+                        .add_enabled(
+                            !connecting,
+                            egui::Button::new(toggle_lbl).min_size(Vec2::new(54.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        dialog.show_password = !dialog.show_password;
+                    }
+                });
+            }
+
+            ui.add_space(6.0);
+            if connecting {
+                ui.label(
+                    RichText::new("Connecting to folder / authenticating…")
+                        .small()
+                        .italics()
+                        .color(accent),
+                );
+            } else if let Some(ref err) = dialog.error {
+                ui.label(RichText::new(err).small().color(err_col));
+            } else {
+                ui.label(
+                    RichText::new(
+                        "If a network share requires authentication, username and password fields open automatically.",
+                    )
+                    .small()
+                    .color(muted),
+                );
+            }
+
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(egui::Button::new("Cancel").min_size(Vec2::new(92.0, 30.0)))
+                    .clicked()
+                {
+                    outcome = NetworkFolderDialogOutcome::Cancelled;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let btn_text = if connecting {
+                        "Connecting…"
+                    } else if dialog.use_credentials {
+                        "Connect & Scan"
+                    } else {
+                        "Scan Folder"
+                    };
+                    let scan_btn = egui::Button::new(
+                        RichText::new(btn_text).strong().color(Color32::WHITE),
+                    )
+                    .fill(accent)
+                    .min_size(Vec2::new(136.0, 30.0));
+                    if ui.add_enabled(!connecting, scan_btn).clicked() {
+                        submit = true;
+                    }
+                });
+            });
+
+            if submit && !connecting {
+                match normalize_scan_folder_path(&dialog.path_input) {
+                    Ok(path) => {
+                        if dialog.use_credentials && dialog.username.trim().is_empty() {
+                            dialog.error = Some(
+                                "Enter a username (or uncheck 'Requires username & password')."
+                                    .to_string(),
+                            );
+                        } else if let Some(conn) = connector {
+                            let slot: PendingConnectSlot = Arc::new(Mutex::new(None));
+                            dialog.pending_connect = Some(Arc::clone(&slot));
+                            dialog.error = None;
+                            let conn = Arc::clone(conn);
+                            let user = dialog
+                                .use_credentials
+                                .then(|| dialog.username.trim().to_string());
+                            let pass = dialog.use_credentials.then(|| dialog.password.clone());
+                            let repaint_ctx = ctx.clone();
+                            let _ = thread::Builder::new()
+                                .name("troy-net-connect".to_string())
+                                .spawn(move || {
+                                    let res = conn(&path, user.as_deref(), pass.as_deref());
+                                    *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        Some((path, res));
+                                    repaint_ctx.request_repaint();
+                                });
+                        } else {
+                            dialog.password.clear();
+                            outcome = NetworkFolderDialogOutcome::Confirmed(path);
+                        }
+                    }
+                    Err(err) => dialog.error = Some(err),
+                }
+            }
+        });
+
+    if !is_open || outcome == NetworkFolderDialogOutcome::Cancelled {
+        dialog.password.clear();
+        return NetworkFolderDialogOutcome::Cancelled;
+    }
+    outcome
 }
 
 pub fn show_overview(ui: &mut Ui, state: &AppState, palette: &ThemePalette) -> Vec<OverviewAction> {
@@ -95,9 +444,24 @@ pub(crate) fn overview_with_intro(
         Some(Icon::Folder),
         Kind::Primary,
     )
+    .on_hover_text("Choose any local or network folder to scan")
     .clicked()
     {
         actions.push(OverviewAction::ScanFolder);
+    }
+    let net_btn = Rect::from_center_size(pos2(scan.left() - 82., y), vec2(144., 42.));
+    if button(
+        ui,
+        pal,
+        net_btn,
+        "Network Path…",
+        Some(Icon::Folder),
+        Kind::Soft,
+    )
+    .on_hover_text("Scan a UNC network share (\\\\server\\share) or custom path")
+    .clicked()
+    {
+        actions.push(OverviewAction::OpenNetworkFolderDialog);
     }
     let left = (w * 0.3).clamp(265., 395.);
     let top = y + 44.;
@@ -236,20 +600,27 @@ pub(crate) fn overview_with_intro(
     );
     icon(
         &p,
-        drop.center() - vec2(0., 12. + over * 3.),
+        drop.center() - vec2(0., 18. + over * 3.),
         Icon::Folder,
         accent,
     );
     p.text(
-        drop.center() + vec2(0., 13.),
+        drop.center() + vec2(0., 6.),
         Align2::CENTER_CENTER,
         if dropping {
             "Release to scan"
         } else {
-            "Drop a folder here to scan"
+            "Click to choose or drop a folder"
         },
         title(ui, 14.),
         muted.lerp_to_gamma(accent, over),
+    );
+    p.text(
+        drop.center() + vec2(0., 24.),
+        Align2::CENTER_CENTER,
+        r"Local or network (\\server\share)",
+        FontId::proportional(11.5),
+        scale_alpha(muted, 0.85),
     );
     if resp.clicked() {
         actions.push(OverviewAction::ScanFolder);
@@ -659,3 +1030,5 @@ fn render_starred_card(
         actions.push(OverviewAction::UnstarFolder(path.to_path_buf()));
     }
 }
+
+

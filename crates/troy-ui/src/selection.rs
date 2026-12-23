@@ -14,6 +14,9 @@ pub(crate) fn available(
     if state.collector.is_countdown_active() || id == NodeId::ROOT {
         return false;
     }
+    if state.collector.covering_in_flight_node(tree, id).is_some() {
+        return false;
+    }
     if let Some(owner) = state.collector.covering_node(tree, id) {
         return owner == id;
     }

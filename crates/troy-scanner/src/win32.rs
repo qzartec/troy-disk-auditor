@@ -145,6 +145,63 @@ pub fn format_physical_disk_id(disk_number: u32) -> String {
     format!("PhysicalDrive{disk_number}")
 }
 
+/// Returns `true` if `path` is a Windows UNC network share path (`\\server\share`,
+/// `//server/share`, or `\\?\UNC\server\share`).
+#[must_use]
+pub fn is_unc_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    if let Some(rest) = raw.strip_prefix("\\\\?\\") {
+        return rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("unc\\");
+    }
+    raw.starts_with("\\\\") && !raw.starts_with("\\\\.\\")
+}
+
+/// Returns `true` for transient Win32 network/SMB error codes that warrant automatic retry.
+#[must_use]
+pub const fn is_transient_win32_network_error(code: u32) -> bool {
+    matches!(
+        code,
+        54      // ERROR_NETWORK_BUSY
+        | 56    // ERROR_TOO_MANY_CMDS
+        | 59    // ERROR_UNEXP_NET_ERR
+        | 64    // ERROR_NETNAME_DELETED
+        | 71    // ERROR_REQ_NOT_ACCEP
+        | 121   // ERROR_SEM_TIMEOUT
+        | 170   // ERROR_BUSY
+        | 1237  // ERROR_RETRY
+    )
+}
+
+/// Returns `true` for transient NTSTATUS network/SMB errors returned by `NtQueryDirectoryFile`.
+#[must_use]
+pub const fn is_transient_nt_network_status(status: i32) -> bool {
+    matches!(
+        status as u32,
+        0xC000_009A   // STATUS_INSUFFICIENT_RESOURCES
+        | 0xC000_00B5 // STATUS_IO_TIMEOUT
+        | 0xC000_00BF // STATUS_NETWORK_BUSY
+        | 0xC000_00C4 // STATUS_UNEXPECTED_NETWORK_ERROR
+        | 0xC000_020C // STATUS_CONNECTION_DISCONNECTED
+        | 0xC000_020D // STATUS_CONNECTION_RESET
+    )
+}
+
+/// Default `NtQueryDirectoryFile` buffer size for local NTFS/ReFS volumes (64 KiB).
+pub const NT_QUERY_LOCAL_BUF_BYTES: usize = 64 * 1024;
+/// Enlarged `NtQueryDirectoryFile` buffer size for SMB/UNC network shares (256 KiB),
+/// packing hundreds of entries per SMB2/3 `QUERY_DIRECTORY` round-trip.
+pub const NT_QUERY_NETWORK_BUF_BYTES: usize = 256 * 1024;
+
+/// Returns the `NtQueryDirectoryFile` buffer size in bytes for local vs. network paths.
+#[must_use]
+pub const fn nt_query_buffer_bytes(is_network: bool) -> usize {
+    if is_network {
+        NT_QUERY_NETWORK_BUF_BYTES
+    } else {
+        NT_QUERY_LOCAL_BUF_BYTES
+    }
+}
+
 /// Returns `true` for directory navigation pseudo-entries (`.` and `..`).
 #[must_use]
 pub fn is_dot_entry(name: &str) -> bool {
@@ -154,10 +211,13 @@ pub fn is_dot_entry(name: &str) -> bool {
 #[cfg(windows)]
 mod imp {
     use std::cell::RefCell;
+    use std::collections::HashMap;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
     use std::ptr;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
 
     use troy_model::DriveMediaType;
     use windows_sys::Win32::Foundation::{
@@ -166,8 +226,9 @@ mod imp {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
-        FindNextFileW, GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetFileAttributesW,
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+        FindNextFileW, GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetDriveTypeW,
+        GetFileAttributesW, GetFileInformationByHandle, GetVolumeInformationW,
+        GetVolumePathNameW, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
         FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, INVALID_FILE_ATTRIBUTES,
         INVALID_FILE_SIZE, OPEN_EXISTING, WIN32_FIND_DATAW,
@@ -182,11 +243,13 @@ mod imp {
         extract_volume_device_path, extract_volume_root, file_index_from_parts,
         file_size_from_parts, format_physical_disk_id, is_cloud_only_attributes,
         is_cloud_reparse_tag, is_compressed_or_sparse, is_reparse_attributes,
-        is_symlink_reparse_tag, seek_penalty_to_media_type,
+        is_symlink_reparse_tag, is_transient_nt_network_status, is_transient_win32_network_error,
+        is_unc_path, nt_query_buffer_bytes, seek_penalty_to_media_type, NT_QUERY_LOCAL_BUF_BYTES,
+        NT_QUERY_NETWORK_BUF_BYTES,
     };
     use crate::traits::{
-        CompactDirEntry, DeviceProbe, DirEntryMeta, DirListingBatch, FileIdentity, FsBackend,
-        ScanError, VolumeStats,
+        CompactDirEntry, DeviceProbe, DirEntryMeta, DirListingBatch, DirReadOptions, FileIdentity,
+        FsBackend, MetadataOrder, ScanError, VolumeStats,
     };
 
     const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
@@ -212,8 +275,46 @@ mod imp {
     const FILE_ID_FULL_DIR_INFO_CLASS: u32 = 38;
     const FILE_ID_EXTD_DIR_INFO_CLASS: u32 = 60;
 
-    // 64 KiB (8192 * 8 bytes) 8-byte-aligned buffer reused per worker thread.
-    const NT_QUERY_BUF_U64_LEN: usize = 8192;
+    // Negotiated directory query strategy cached per volume/share root so SMB/NAS shares
+    // that lack `FileIdExtdDirectoryInformation` skip wasted fallback round-trips.
+    const DIR_STRATEGY_EXTD: u8 = 0;
+    const DIR_STRATEGY_FULL: u8 = 1;
+    const DIR_STRATEGY_FIND_FIRST: u8 = 2;
+
+    const DRIVE_REMOTE: u32 = 4;
+    const NET_RETRY_DELAYS_MS: [u64; 3] = [150, 350, 750];
+
+    fn share_strategy_cache() -> &'static Mutex<HashMap<String, u8>> {
+        static CACHE: OnceLock<Mutex<HashMap<String, u8>>> = OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn get_cached_strategy(share_root: &str) -> u8 {
+        share_strategy_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(share_root)
+            .copied()
+            .unwrap_or(DIR_STRATEGY_EXTD)
+    }
+
+    fn set_cached_strategy(share_root: String, strategy: u8) {
+        let mut cache = share_strategy_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 128 && !cache.contains_key(&share_root) {
+            cache.clear();
+        }
+        cache.insert(share_root, strategy);
+    }
+
+    // Up to 256 KiB (32768 * 8 bytes) 8-byte-aligned buffer reused per worker thread:
+    // local scans slice 64 KiB, SMB/network scans use 256 KiB (with automatic 64 KiB fallback).
+    const NT_QUERY_BUF_U64_LEN: usize = NT_QUERY_NETWORK_BUF_BYTES / 8;
+    // Flush only at native buffer boundaries. Keep small folders on the
+    // single-batch path, while large ones overlap I/O with tree construction.
+    const CHUNK_ENTRIES: usize = 512;
+    type ChunkSink<'a> = dyn FnMut(DirListingBatch) -> Result<(), ScanError> + 'a;
 
     #[repr(C)]
     struct IoStatusBlock {
@@ -284,6 +385,28 @@ mod imp {
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    fn is_ntfs(path: &Path) -> bool {
+        let mut wide = Vec::new();
+        encode_extended_wide(path, &mut wide);
+        let mut root = vec![0u16; wide.len() + 1];
+        let mut name = [0u16; 32];
+        // Resolve the actual mount point, which can differ from the drive root.
+        let ok = unsafe {
+            GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) != 0
+                && GetVolumeInformationW(
+                    root.as_ptr(),
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    name.as_mut_ptr(),
+                    name.len() as u32,
+                ) != 0
+        };
+        ok && name.starts_with(&b"NTFS\0".map(u16::from))
     }
 
     #[inline]
@@ -431,6 +554,9 @@ mod imp {
         }
         let dev = u64::from(info.dwVolumeSerialNumber);
         let ino = file_index_from_parts(info.nFileIndexHigh, info.nFileIndexLow);
+        if ino == 0 {
+            return None;
+        }
         Some((FileIdentity::new(dev, ino), info.nNumberOfLinks))
     }
 
@@ -456,6 +582,7 @@ mod imp {
     fn resolve_allocated_bytes(
         attrs: u32,
         zero_alloc: bool,
+        is_network: bool,
         logical: u64,
         alloc_raw: u64,
         dir_wide: &mut Vec<u16>,
@@ -464,7 +591,13 @@ mod imp {
         if zero_alloc {
             0
         } else if is_compressed_or_sparse(attrs) {
-            query_compressed_size_in_dir(dir_wide, name_utf16, logical)
+            if is_network && alloc_raw > 0 {
+                // On SMB shares, trust AllocationSize already returned in the directory query
+                // instead of issuing 4 extra network round-trips per file via GetCompressedFileSizeW.
+                alloc_raw
+            } else {
+                query_compressed_size_in_dir(dir_wide, name_utf16, logical)
+            }
         } else if alloc_raw >= logical {
             alloc_raw
         } else {
@@ -474,15 +607,25 @@ mod imp {
         }
     }
 
+    enum NtQueryOutcome {
+        Done(DirListingBatch),
+        UnsupportedClass,
+        TransientNetwork(i32),
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn read_dir_nt_with_class(
         dir_handle: HANDLE,
         vol_serial: Option<u64>,
         info_class: u32,
+        is_network: bool,
         path: &Path,
         dir_wide_prefix: &mut Vec<u16>,
         query_buf: &mut [u64],
-    ) -> Result<Option<DirListingBatch>, ScanError> {
+        on_chunk: &mut Option<&mut ChunkSink<'_>>,
+    ) -> Result<NtQueryOutcome, ScanError> {
         let mut batch = DirListingBatch::new();
+        let mut emitted = false;
         let buf_bytes = std::mem::size_of_val(query_buf) as u32;
         let mut restart = 1u8;
 
@@ -518,12 +661,23 @@ mod imp {
                 || status == STATUS_INVALID_DEVICE_REQUEST
                 || (status == STATUS_BUFFER_OVERFLOW && iosb.information == 0)
             {
-                return Ok(None);
+                // Once a chunk is visible, restarting with another information
+                // class would duplicate entries already added to the tree.
+                if !emitted {
+                    return Ok(NtQueryOutcome::UnsupportedClass);
+                }
+                return Err(ScanError::Io {
+                    path: path.to_path_buf(),
+                    message: format!("directory enumeration interrupted: {status:#X}"),
+                });
             }
             if status == STATUS_ACCESS_DENIED {
                 return Err(ScanError::AccessDenied {
                     path: path.to_path_buf(),
                 });
+            }
+            if !emitted && is_network && is_transient_nt_network_status(status) {
+                return Ok(NtQueryOutcome::TransientNetwork(status));
             }
             if (status != STATUS_SUCCESS && status != STATUS_BUFFER_OVERFLOW)
                 || iosb.information == 0
@@ -573,19 +727,23 @@ mod imp {
                             let allocated = resolve_allocated_bytes(
                                 attrs,
                                 is_dir || is_symlink || is_cloud,
+                                is_network,
                                 logical,
                                 alloc_raw,
                                 dir_wide_prefix,
                                 name_utf16,
                             );
                             let ino = u128::from_le_bytes(hdr.file_id);
-                            let (file_id, nlink) =
-                                if !is_dir && !is_symlink && !is_cloud && ino != 0 {
-                                    (vol_serial.map(|dev| FileIdentity::new(dev, ino)), 0)
-                                } else {
-                                    (None, 1)
-                                };
-                            let (name_offset, name_len) = push_utf16_name(&mut batch.names, name_utf16);
+                            let (file_id, nlink) = if !is_symlink && !is_cloud && ino != 0 {
+                                (
+                                    vol_serial.map(|dev| FileIdentity::new(dev, ino)),
+                                    u32::from(is_dir),
+                                )
+                            } else {
+                                (None, 1)
+                            };
+                            let (name_offset, name_len) =
+                                push_utf16_name(&mut batch.names, name_utf16);
                             batch.entries.push(CompactDirEntry {
                                 name_offset,
                                 name_len,
@@ -642,19 +800,23 @@ mod imp {
                             let allocated = resolve_allocated_bytes(
                                 attrs,
                                 is_dir || is_symlink || is_cloud,
+                                is_network,
                                 logical,
                                 alloc_raw,
                                 dir_wide_prefix,
                                 name_utf16,
                             );
                             let ino = (hdr.file_id as u64) as u128;
-                            let (file_id, nlink) =
-                                if !is_dir && !is_symlink && !is_cloud && ino != 0 {
-                                    (vol_serial.map(|dev| FileIdentity::new(dev, ino)), 0)
-                                } else {
-                                    (None, 1)
-                                };
-                            let (name_offset, name_len) = push_utf16_name(&mut batch.names, name_utf16);
+                            let (file_id, nlink) = if !is_symlink && !is_cloud && ino != 0 {
+                                (
+                                    vol_serial.map(|dev| FileIdentity::new(dev, ino)),
+                                    u32::from(is_dir),
+                                )
+                            } else {
+                                (None, 1)
+                            };
+                            let (name_offset, name_len) =
+                                push_utf16_name(&mut batch.names, name_utf16);
                             batch.entries.push(CompactDirEntry {
                                 name_offset,
                                 name_len,
@@ -680,9 +842,15 @@ mod imp {
                     offset = next;
                 }
             }
+            if batch.entries.len() >= CHUNK_ENTRIES {
+                if let Some(send) = on_chunk {
+                    send(std::mem::take(&mut batch))?;
+                    emitted = true;
+                }
+            }
         }
 
-        Ok(Some(batch))
+        Ok(NtQueryOutcome::Done(batch))
     }
 
     /// Fallback enumerator using `FindFirstFileExW` for filesystems (e.g. FAT32/exFAT/old SMB)
@@ -691,6 +859,7 @@ mod imp {
         path: &Path,
         vol_serial: Option<u64>,
         dir_wide_prefix: &mut Vec<u16>,
+        on_chunk: Option<&mut ChunkSink<'_>>,
     ) -> Result<DirListingBatch, ScanError> {
         let base_len = dir_wide_prefix.len();
         dir_wide_prefix.push(b'*' as u16);
@@ -718,6 +887,7 @@ mod imp {
         }
 
         let mut batch = DirListingBatch::new();
+        let mut on_chunk = on_chunk;
         loop {
             let name_len_u16 = data
                 .cFileName
@@ -762,6 +932,14 @@ mod imp {
                 });
             }
 
+            if batch.entries.len() >= CHUNK_ENTRIES {
+                if let Some(send) = &mut on_chunk {
+                    if let Err(err) = send(std::mem::take(&mut batch)) {
+                        unsafe { FindClose(find) };
+                        return Err(err);
+                    }
+                }
+            }
             if unsafe { FindNextFileW(find, &mut data) } == 0 {
                 break;
             }
@@ -782,6 +960,260 @@ mod imp {
         pub const fn new() -> Self {
             Self
         }
+
+        fn list_directory(
+            path: &Path,
+            volume_hint: Option<u64>,
+            is_network: bool,
+            mut on_chunk: Option<&mut ChunkSink<'_>>,
+        ) -> Result<DirListingBatch, ScanError> {
+            let is_net = is_network || is_unc_path(path);
+            let share_root = if is_net {
+                Some(extract_volume_root(path).to_ascii_lowercase())
+            } else {
+                None
+            };
+            let max_attempts = if is_net { NET_RETRY_DELAYS_MS.len() + 1 } else { 1 };
+
+            for attempt in 0..max_attempts {
+                let step = WIDE_PATH_BUF.with(|wide_cell| {
+                    NT_QUERY_BUF.with(|query_cell| {
+                        let mut wide = wide_cell.borrow_mut();
+                        encode_extended_wide(path, &mut wide);
+
+                        let preferred = share_root
+                            .as_deref()
+                            .map_or(DIR_STRATEGY_EXTD, get_cached_strategy);
+                        if preferred == DIR_STRATEGY_FIND_FIRST {
+                            wide.pop();
+                            if wide.last() != Some(&(b'\\' as u16)) {
+                                wide.push(b'\\' as u16);
+                            }
+                            return read_dir_find_first_fallback(
+                                path,
+                                volume_hint,
+                                &mut wide,
+                                on_chunk.as_deref_mut(),
+                            )
+                            .map(Ok);
+                        }
+
+                        let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+                        let need_handle_info = volume_hint.is_none() && !is_net;
+                        let mut dir_handle: HANDLE = unsafe {
+                            CreateFileW(
+                                wide.as_ptr(),
+                                FILE_LIST_DIRECTORY
+                                    | SYNCHRONIZE
+                                    | if need_handle_info {
+                                        FILE_READ_ATTRIBUTES
+                                    } else {
+                                        0
+                                    },
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                ptr::null(),
+                                OPEN_EXISTING,
+                                flags,
+                                ptr::null_mut(),
+                            )
+                        };
+                        if dir_handle == INVALID_HANDLE_VALUE {
+                            let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+                            if code == ERROR_ACCESS_DENIED && need_handle_info {
+                                dir_handle = unsafe {
+                                    CreateFileW(
+                                        wide.as_ptr(),
+                                        FILE_LIST_DIRECTORY | SYNCHRONIZE,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        ptr::null(),
+                                        OPEN_EXISTING,
+                                        flags,
+                                        ptr::null_mut(),
+                                    )
+                                };
+                                if dir_handle == INVALID_HANDLE_VALUE {
+                                    let retry_code =
+                                        unsafe { windows_sys::Win32::Foundation::GetLastError() };
+                                    if is_net && is_transient_win32_network_error(retry_code) {
+                                        return Ok(Err(map_win32_error(path, retry_code)));
+                                    }
+                                    return Err(map_win32_error(path, retry_code));
+                                }
+                            } else if is_net && is_transient_win32_network_error(code) {
+                                return Ok(Err(map_win32_error(path, code)));
+                            } else {
+                                return Err(map_win32_error(path, code));
+                            }
+                        }
+
+                        // Skip per-directory GetFileInformationByHandle SMB round-trips on network shares.
+                        let vol_serial = volume_hint.or_else(|| {
+                            if is_net {
+                                return None;
+                            }
+                            let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+                            (unsafe { GetFileInformationByHandle(dir_handle, &mut info) } != 0)
+                                .then_some(u64::from(info.dwVolumeSerialNumber))
+                        });
+
+                        wide.pop(); // remove NUL
+                        if wide.last() != Some(&(b'\\' as u16)) {
+                            wide.push(b'\\' as u16);
+                        }
+
+                        let mut query_buf = query_cell.borrow_mut();
+                        let desired_u64_len = (nt_query_buffer_bytes(is_net) / 8).min(query_buf.len());
+                        let local_u64_len = (NT_QUERY_LOCAL_BUF_BYTES / 8).min(query_buf.len());
+                        let query_slice = &mut query_buf[..desired_u64_len];
+                        let nt_res = if preferred == DIR_STRATEGY_EXTD {
+                            let first = read_dir_nt_with_class(
+                                dir_handle,
+                                vol_serial,
+                                FILE_ID_EXTD_DIR_INFO_CLASS,
+                                is_net,
+                                path,
+                                &mut wide,
+                                query_slice,
+                                &mut on_chunk,
+                            );
+                            // Some legacy SMB servers reject 256 KiB QUERY_DIRECTORY buffers;
+                            // gracefully step down to 64 KiB before downgrading info class.
+                            let first = if is_net
+                                && desired_u64_len > local_u64_len
+                                && matches!(first, Ok(NtQueryOutcome::UnsupportedClass))
+                            {
+                                read_dir_nt_with_class(
+                                    dir_handle,
+                                    vol_serial,
+                                    FILE_ID_EXTD_DIR_INFO_CLASS,
+                                    is_net,
+                                    path,
+                                    &mut wide,
+                                    &mut query_buf[..local_u64_len],
+                                    &mut on_chunk,
+                                )
+                            } else {
+                                first
+                            };
+                            match first {
+                                Ok(NtQueryOutcome::Done(batch)) => Ok(NtQueryOutcome::Done(batch)),
+                                Ok(NtQueryOutcome::UnsupportedClass) => {
+                                    let second = read_dir_nt_with_class(
+                                        dir_handle,
+                                        vol_serial,
+                                        FILE_ID_FULL_DIR_INFO_CLASS,
+                                        is_net,
+                                        path,
+                                        &mut wide,
+                                        &mut query_buf[..desired_u64_len],
+                                        &mut on_chunk,
+                                    );
+                                    let second = if is_net
+                                        && desired_u64_len > local_u64_len
+                                        && matches!(second, Ok(NtQueryOutcome::UnsupportedClass))
+                                    {
+                                        read_dir_nt_with_class(
+                                            dir_handle,
+                                            vol_serial,
+                                            FILE_ID_FULL_DIR_INFO_CLASS,
+                                            is_net,
+                                            path,
+                                            &mut wide,
+                                            &mut query_buf[..local_u64_len],
+                                            &mut on_chunk,
+                                        )
+                                    } else {
+                                        second
+                                    };
+                                    if let Ok(NtQueryOutcome::Done(_)) = &second {
+                                        if let Some(ref root) = share_root {
+                                            set_cached_strategy(root.clone(), DIR_STRATEGY_FULL);
+                                        }
+                                    }
+                                    second
+                                }
+                                Ok(NtQueryOutcome::TransientNetwork(st)) => {
+                                    Ok(NtQueryOutcome::TransientNetwork(st))
+                                }
+                                Err(e) => Err(e),
+                            }
+                        } else {
+                            let res = read_dir_nt_with_class(
+                                dir_handle,
+                                vol_serial,
+                                FILE_ID_FULL_DIR_INFO_CLASS,
+                                is_net,
+                                path,
+                                &mut wide,
+                                &mut query_buf[..desired_u64_len],
+                                &mut on_chunk,
+                            );
+                            if is_net
+                                && desired_u64_len > local_u64_len
+                                && matches!(res, Ok(NtQueryOutcome::UnsupportedClass))
+                            {
+                                read_dir_nt_with_class(
+                                    dir_handle,
+                                    vol_serial,
+                                    FILE_ID_FULL_DIR_INFO_CLASS,
+                                    is_net,
+                                    path,
+                                    &mut wide,
+                                    &mut query_buf[..local_u64_len],
+                                    &mut on_chunk,
+                                )
+                            } else {
+                                res
+                            }
+                        };
+
+                        unsafe { CloseHandle(dir_handle) };
+
+                        match nt_res {
+                            Ok(NtQueryOutcome::Done(batch)) => Ok(Ok(batch)),
+                            Ok(NtQueryOutcome::TransientNetwork(st)) => Ok(Err(ScanError::Io {
+                                path: path.to_path_buf(),
+                                message: format!(
+                                    "transient network error (NTSTATUS 0x{:08X})",
+                                    st as u32
+                                ),
+                            })),
+                            Ok(NtQueryOutcome::UnsupportedClass) => {
+                                if let Some(ref root) = share_root {
+                                    set_cached_strategy(root.clone(), DIR_STRATEGY_FIND_FIRST);
+                                }
+                                read_dir_find_first_fallback(
+                                    path,
+                                    vol_serial,
+                                    &mut wide,
+                                    on_chunk.as_deref_mut(),
+                                )
+                                .map(Ok)
+                            }
+                            Err(e) => Err(e),
+                        }
+                    })
+                })?;
+
+                match step {
+                    Ok(batch) => return Ok(batch),
+                    Err(transient_err) => {
+                        let Some(&delay_ms) = NET_RETRY_DELAYS_MS.get(attempt) else {
+                            return Err(transient_err);
+                        };
+                        if !is_net {
+                            return Err(transient_err);
+                        }
+                        std::thread::sleep(Duration::from_millis(delay_ms));
+                    }
+                }
+            }
+
+            Err(ScanError::Io {
+                path: path.to_path_buf(),
+                message: "network directory listing retries exhausted".to_string(),
+            })
+        }
     }
 
     impl FsBackend for Win32FsBackend {
@@ -791,107 +1223,72 @@ mod imp {
         }
 
         fn read_dir_batch(&self, path: &Path) -> Result<DirListingBatch, ScanError> {
-            WIDE_PATH_BUF.with(|wide_cell| {
-                NT_QUERY_BUF.with(|query_cell| {
-                    let mut wide = wide_cell.borrow_mut();
-                    encode_extended_wide(path, &mut wide);
+            Self::list_directory(path, None, false, None)
+        }
 
-                    let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
-                    let mut dir_handle: HANDLE = unsafe {
-                        CreateFileW(
-                            wide.as_ptr(),
-                            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                            ptr::null(),
-                            OPEN_EXISTING,
-                            flags,
-                            ptr::null_mut(),
-                        )
-                    };
-                    if dir_handle == INVALID_HANDLE_VALUE {
-                        let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-                        if code == ERROR_ACCESS_DENIED {
-                            // Retry with minimal list permission in case READ_ATTRIBUTES is denied.
-                            dir_handle = unsafe {
-                                CreateFileW(
-                                    wide.as_ptr(),
-                                    FILE_LIST_DIRECTORY | SYNCHRONIZE,
-                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                    ptr::null(),
-                                    OPEN_EXISTING,
-                                    flags,
-                                    ptr::null_mut(),
-                                )
-                            };
-                            if dir_handle == INVALID_HANDLE_VALUE {
-                                let retry_code =
-                                    unsafe { windows_sys::Win32::Foundation::GetLastError() };
-                                return Err(map_win32_error(path, retry_code));
-                            }
-                        } else {
-                            return Err(map_win32_error(path, code));
-                        }
-                    }
-
-                    // Query the volume serial once per directory on the already-open handle.
-                    let mut handle_info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-                    let vol_serial = if unsafe {
-                        GetFileInformationByHandle(dir_handle, &mut handle_info)
-                    } != 0
-                    {
-                        Some(u64::from(handle_info.dwVolumeSerialNumber))
-                    } else {
+        fn read_options(&self, root: &DirEntryMeta, media: DriveMediaType) -> DirReadOptions {
+            if media == DriveMediaType::Network {
+                return DirReadOptions {
+                    volume_hint: if root.is_reparse_point {
                         None
-                    };
+                    } else {
+                        root.dev_id
+                    },
+                    parallel_stat: false,
+                    order: MetadataOrder::Native,
+                    is_network: true,
+                };
+            }
+            if root.is_reparse_point || !matches!(media, DriveMediaType::Ssd | DriveMediaType::Hdd)
+            {
+                return DirReadOptions::default();
+            }
+            DirReadOptions {
+                volume_hint: root.dev_id,
+                parallel_stat: false,
+                order: if media == DriveMediaType::Hdd && is_ntfs(&root.path) {
+                    MetadataOrder::NtfsMft
+                } else {
+                    MetadataOrder::Native
+                },
+                is_network: false,
+            }
+        }
 
-                    // Prepare `wide` as `\\?\...\dir\` (without NUL) for rare compressed/sparse queries
-                    // or fallback wildcard searches.
-                    wide.pop(); // remove NUL
-                    if wide.last() != Some(&(b'\\' as u16)) {
-                        wide.push(b'\\' as u16);
-                    }
-
-                    let mut query_buf = query_cell.borrow_mut();
-                    let nt_res = match read_dir_nt_with_class(
-                        dir_handle,
-                        vol_serial,
-                        FILE_ID_EXTD_DIR_INFO_CLASS,
-                        path,
-                        &mut wide,
-                        &mut query_buf,
-                    ) {
-                        Ok(Some(batch)) => Ok(Some(batch)),
-                        Ok(None) => read_dir_nt_with_class(
-                            dir_handle,
-                            vol_serial,
-                            FILE_ID_FULL_DIR_INFO_CLASS,
-                            path,
-                            &mut wide,
-                            &mut query_buf,
-                        ),
-                        Err(e) => Err(e),
-                    };
-
-                    unsafe { CloseHandle(dir_handle) };
-
-                    match nt_res {
-                        Ok(Some(batch)) => Ok(batch),
-                        Ok(None) => read_dir_find_first_fallback(path, vol_serial, &mut wide),
-                        Err(e) => Err(e),
-                    }
-                })
-            })
+        fn read_dir_chunked(
+            &self,
+            path: &Path,
+            options: DirReadOptions,
+            on_chunk: &mut ChunkSink<'_>,
+        ) -> Result<DirListingBatch, ScanError> {
+            Self::list_directory(path, options.volume_hint, options.is_network, Some(on_chunk))
         }
 
         fn stat_root(&self, path: &Path) -> Result<DirEntryMeta, ScanError> {
-            let attrs = WIDE_PATH_BUF.with(|wide_cell| {
-                let mut wide = wide_cell.borrow_mut();
-                encode_extended_wide(path, &mut wide);
-                unsafe { GetFileAttributesW(wide.as_ptr()) }
-            });
+            let is_net = is_unc_path(path);
+            let max_attempts = if is_net { NET_RETRY_DELAYS_MS.len() + 1 } else { 1 };
+            let mut attrs = INVALID_FILE_ATTRIBUTES;
+            let mut last_code = 0u32;
+            for attempt in 0..max_attempts {
+                attrs = WIDE_PATH_BUF.with(|wide_cell| {
+                    let mut wide = wide_cell.borrow_mut();
+                    encode_extended_wide(path, &mut wide);
+                    unsafe { GetFileAttributesW(wide.as_ptr()) }
+                });
+                if attrs != INVALID_FILE_ATTRIBUTES {
+                    break;
+                }
+                last_code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+                if !is_net || !is_transient_win32_network_error(last_code) {
+                    return Err(map_win32_error(path, last_code));
+                }
+                let Some(&delay_ms) = NET_RETRY_DELAYS_MS.get(attempt) else {
+                    return Err(map_win32_error(path, last_code));
+                };
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
             if attrs == INVALID_FILE_ATTRIBUTES {
-                let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-                return Err(map_win32_error(path, code));
+                return Err(map_win32_error(path, last_code));
             }
             let name = path
                 .file_name()
@@ -986,6 +1383,14 @@ mod imp {
 
     impl DeviceProbe for Win32DeviceProbe {
         fn probe_media_type(&self, path: &Path) -> DriveMediaType {
+            if is_unc_path(path) {
+                return DriveMediaType::Network;
+            }
+            let root = extract_volume_root(path);
+            let root_wide = to_wide_null(&root);
+            if unsafe { GetDriveTypeW(root_wide.as_ptr()) } == DRIVE_REMOTE {
+                return DriveMediaType::Network;
+            }
             let Some(handle) = Self::open_volume(path) else {
                 return DriveMediaType::Unknown;
             };

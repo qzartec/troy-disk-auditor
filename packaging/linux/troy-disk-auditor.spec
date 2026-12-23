@@ -26,10 +26,14 @@ Recommends:     libglvnd-glx
 Recommends:     xdg-desktop-portal
 
 %description
-Troy Disk Auditor is a fast native Rust disk space analyzer featuring
-work-stealing parallel directory scanning, hard-link deduplication,
-an interactive sunburst map with narrow-sector magnification, and a safe
-staging Collector for reclaiming disk space.
+Troy Disk Auditor is a fast, open-source native Rust disk space analyzer
+featuring parallel SSD/NVMe scanning, spindle-friendly HDD ordering,
+local and network folder scanning, hard-link deduplication, an interactive
+sunburst map with vertical owner filtering, topology-aware RAM-buffered
+Copy and parallel SIMD ZIP backup with trace-free cancel rollback, and a
+safe staging Collector with XLSX export and transactional deletion.
+Provided AS IS under the Apache License 2.0 without warranty or liability
+of any kind; see LICENSE, NOTICE, and THIRD-PARTY-NOTICES.txt.
 
 %prep
 %setup -q
@@ -48,6 +52,7 @@ install -Dm0644 packaging/RELEASE-NOTES.md %{buildroot}%{_docdir}/%{name}/RELEAS
 install -Dm0644 LICENSE %{buildroot}%{_licensedir}/%{name}/LICENSE
 install -Dm0644 LICENSE.txt %{buildroot}%{_licensedir}/%{name}/LICENSE.txt
 install -Dm0644 NOTICE %{buildroot}%{_licensedir}/%{name}/NOTICE
+install -Dm0644 THIRD-PARTY-NOTICES.txt %{buildroot}%{_licensedir}/%{name}/THIRD-PARTY-NOTICES.txt
 desktop-file-validate %{buildroot}%{_datadir}/applications/troy-disk-auditor.desktop
 
 %post
@@ -67,5 +72,8 @@ gtk-update-icon-cache -q %{_datadir}/icons/hicolor &>/dev/null || :
 %license %{_licensedir}/%{name}/
 
 %changelog
+* Wed Dec 23 2026 Andrey Filatov <druid123@users.noreply.github.com> - 0.5.0-1
+- Release Troy Disk Auditor 0.5.0 with network scanning/backup, RAM-buffered Copy & ZIP, direct Owner filtering, screenshots, and full THIRD-PARTY-NOTICES.txt compliance.
+
 * Sat Dec 19 2026 Andrey Filatov <noreply@example.invalid> - 0.1.0-1
 - Initial standalone Fedora RPM package for Troy Disk Auditor (Apache-2.0).

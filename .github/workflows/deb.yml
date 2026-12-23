@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional GitHub release tag to attach the .deb package to (e.g. v0.4.0-1.fc45)"
+        description: "Optional GitHub release tag to attach the .deb package to (e.g. v0.5.0-1.fc45)"
         required: false
         default: ""
 
@@ -56,6 +56,7 @@ jobs:
           install -m 0644 LICENSE "$pkg_root/usr/share/doc/troy-disk-auditor/LICENSE"
           install -m 0644 LICENSE.txt "$pkg_root/usr/share/doc/troy-disk-auditor/LICENSE.txt"
           install -m 0644 NOTICE "$pkg_root/usr/share/doc/troy-disk-auditor/NOTICE"
+          install -m 0644 THIRD-PARTY-NOTICES.txt "$pkg_root/usr/share/doc/troy-disk-auditor/THIRD-PARTY-NOTICES.txt"
           install -m 0644 README.md "$pkg_root/usr/share/doc/troy-disk-auditor/README.md"
           install -m 0644 packaging/RELEASE-NOTES.md "$pkg_root/usr/share/doc/troy-disk-auditor/RELEASE-NOTES.md"
 
@@ -74,10 +75,13 @@ jobs:
           Recommends: xdg-desktop-portal
           Description: Fast native Rust disk space analyzer with an interactive sunburst map
            Troy Disk Auditor is a fast, open-source native Rust disk space analyzer
-           licensed under the Apache License 2.0. It features work-stealing parallel
-           directory scanning, accurate hard-link deduplication, an interactive
-           sunburst map with narrow-sector magnification, and a safe staging
-           Collector for reclaiming disk space.
+           licensed under the Apache License 2.0. It features parallel SSD/NVMe and
+           spindle-friendly HDD scanning, network folder support, hard-link
+           deduplication, an interactive sunburst map with vertical owner filtering,
+           topology-aware RAM-buffered Copy and parallel SIMD ZIP backup with
+           trace-free cancel rollback, and a safe staging Collector with XLSX export.
+           Provided AS IS without warranty or liability of any kind (see LICENSE,
+           NOTICE, and THIRD-PARTY-NOTICES.txt).
           EOF
 
           cat > "$pkg_root/DEBIAN/postinst" <<'EOF'

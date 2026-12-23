@@ -112,6 +112,8 @@ impl NodeFlags {
     pub const PROTECTED: Self = Self(1 << 9);
     pub const PURGEABLE: Self = Self(1 << 10);
     pub const REMOVED: Self = Self(1 << 11);
+    /// Synthetic leaf node folding many tiny files after the soft node cap is reached.
+    pub const AGGREGATED_TAIL: Self = Self(1 << 12);
 
     /// Empty flag set.
     #[must_use]
@@ -206,6 +208,11 @@ impl NodeFlags {
     pub const fn is_removed(self) -> bool {
         self.contains(Self::REMOVED)
     }
+
+    #[must_use]
+    pub const fn is_aggregated_tail(self) -> bool {
+        self.contains(Self::AGGREGATED_TAIL)
+    }
 }
 
 /// Compact arena node (guaranteed `<= 64` bytes).
@@ -276,7 +283,29 @@ pub struct ScanTree {
     pub volume_total_bytes: u64,
     nodes: Vec<Node>,
     names: StringArena,
+    #[serde(default)]
+    owners: Vec<String>,
+    #[serde(default)]
+    node_owners: Vec<u16>,
+    /// `true` when the scan was stopped early via "Stop & Show Collected".
+    #[serde(default)]
+    pub is_partial: bool,
+    /// Optional human-readable protocol mode badge (e.g. `"SSH-exec"`, `"SFTP"`, `"S3-parallel"`).
+    #[serde(default)]
+    pub protocol_badge: Option<String>,
+    /// `true` when the soft node memory cap was reached and trailing small files were folded.
+    #[serde(default)]
+    pub node_cap_reached: bool,
+    /// Number of individual files folded into [`NodeFlags::AGGREGATED_TAIL`] nodes.
+    #[serde(default)]
+    pub aggregated_tail_files: u64,
+    /// Total allocated bytes accounted via [`NodeFlags::AGGREGATED_TAIL`] nodes.
+    #[serde(default)]
+    pub aggregated_tail_bytes: u64,
 }
+
+/// Sentinel value in `node_owners` indicating an unassigned/unknown owner.
+pub const OWNER_UNKNOWN: u16 = u16::MAX;
 
 impl ScanTree {
     /// Creates a new tree with a single root directory node at [`NodeId::ROOT`].
@@ -312,6 +341,13 @@ impl ScanTree {
             volume_total_bytes: 0,
             nodes: vec![root],
             names,
+            owners: Vec::new(),
+            node_owners: Vec::new(),
+            is_partial: false,
+            protocol_badge: None,
+            node_cap_reached: false,
+            aggregated_tail_files: 0,
+            aggregated_tail_bytes: 0,
         }
     }
 
@@ -378,8 +414,36 @@ impl ScanTree {
             flags,
         };
         self.nodes.push(node);
+        if !self.node_owners.is_empty() {
+            self.node_owners.push(OWNER_UNKNOWN);
+        }
         self.nodes[parent.index()].first_child = Some(id);
         Ok(id)
+    }
+
+    /// Accumulates an additional file's bytes and count into an existing
+    /// [`NodeFlags::AGGREGATED_TAIL`] leaf node while keeping total tree accounting exact.
+    pub fn fold_into_tail_node(
+        &mut self,
+        tail_id: NodeId,
+        allocated_bytes: u64,
+        logical_bytes: u64,
+        file_count_delta: u32,
+    ) -> Result<(), TreeError> {
+        let node = self
+            .nodes
+            .get_mut(tail_id.index())
+            .ok_or(TreeError::InvalidNode(tail_id))?;
+        node.flags.insert(NodeFlags::FILE);
+        node.flags.insert(NodeFlags::AGGREGATED_TAIL);
+        node.allocated_bytes = node.allocated_bytes.saturating_add(allocated_bytes);
+        node.logical_bytes = node.logical_bytes.saturating_add(logical_bytes);
+        node.file_count = node.file_count.saturating_add(file_count_delta);
+        self.aggregated_tail_files = self
+            .aggregated_tail_files
+            .saturating_add(u64::from(file_count_delta));
+        self.aggregated_tail_bytes = self.aggregated_tail_bytes.saturating_add(allocated_bytes);
+        Ok(())
     }
 
     /// Reconstructs the full filesystem path for `id` by walking parent links.
@@ -433,37 +497,25 @@ impl ScanTree {
     /// Iteratively recomputes `allocated_bytes`, `logical_bytes`, `file_count`,
     /// and `dir_count` bottom-up from leaves to [`NodeId::ROOT`].
     ///
-    /// Uses an explicit heap stack instead of recursion so arbitrarily deep
-    /// directory trees (1,000+ levels) cannot overflow the call stack.
+    /// Nodes are appended after their parent, including during subtree
+    /// replacement. Reverse arena order is therefore bottom-up without a
+    /// second traversal or a temporary stack proportional to the scan size.
     pub fn recompute_aggregates(&mut self) {
         if self.nodes.is_empty() {
             return;
         }
-        let mut order = Vec::with_capacity(self.nodes.len());
-        let mut stack = vec![NodeId::ROOT];
-        while let Some(id) = stack.pop() {
-            let node = &self.nodes[id.index()];
-            if node.flags.is_removed() {
+        for idx in (0..self.nodes.len()).rev() {
+            let flags = self.nodes[idx].flags;
+            if flags.is_removed() {
                 continue;
             }
-            order.push(id);
-            let mut child = node.first_child;
-            while let Some(cid) = child {
-                let cn = &self.nodes[cid.index()];
-                if !cn.flags.is_removed() {
-                    stack.push(cid);
+            if !flags.is_dir() {
+                if flags.is_aggregated_tail() {
+                    self.nodes[idx].file_count = self.nodes[idx].file_count.max(1);
+                } else {
+                    self.nodes[idx].file_count = u32::from(flags.is_file());
                 }
-                child = cn.next_sibling;
-            }
-        }
-
-        for id in order.into_iter().rev() {
-            let is_dir = self.nodes[id.index()].flags.is_dir();
-            if !is_dir {
-                let flags = self.nodes[id.index()].flags;
-                let node = &mut self.nodes[id.index()];
-                node.file_count = if flags.is_file() { 1 } else { 0 };
-                node.dir_count = 0;
+                self.nodes[idx].dir_count = 0;
                 continue;
             }
 
@@ -471,7 +523,7 @@ impl ScanTree {
             let mut logical = 0u64;
             let mut files = 0u32;
             let mut dirs = 0u32;
-            let mut child = self.nodes[id.index()].first_child;
+            let mut child = self.nodes[idx].first_child;
             while let Some(cid) = child {
                 let cn = &self.nodes[cid.index()];
                 if !cn.flags.is_removed() {
@@ -484,7 +536,7 @@ impl ScanTree {
                 }
                 child = cn.next_sibling;
             }
-            let node = &mut self.nodes[id.index()];
+            let node = &mut self.nodes[idx];
             node.allocated_bytes = alloc;
             node.logical_bytes = logical;
             node.file_count = files;
@@ -622,11 +674,183 @@ impl ScanTree {
         Ok(inserted)
     }
 
+    /// Returns the list of distinct owner display names recorded in this tree.
+    #[must_use]
+    pub fn owners(&self) -> &[String] {
+        &self.owners
+    }
+
+    /// Returns the owner index for `id`, if assigned.
+    #[must_use]
+    pub fn node_owner_index(&self, id: NodeId) -> Option<u16> {
+        let &idx = self.node_owners.get(id.index())?;
+        if idx == OWNER_UNKNOWN || usize::from(idx) >= self.owners.len() {
+            None
+        } else {
+            Some(idx)
+        }
+    }
+
+    /// Returns the owner display name for `id`, if assigned.
+    #[must_use]
+    pub fn node_owner(&self, id: NodeId) -> Option<&str> {
+        let idx = self.node_owner_index(id)?;
+        self.owners.get(usize::from(idx)).map(String::as_str)
+    }
+
+    /// Assigns an owner name to `id`, interning it in the tree's owner table.
+    pub fn set_node_owner(&mut self, id: NodeId, owner: &str) {
+        if id.index() >= self.nodes.len() {
+            return;
+        }
+        if self.node_owners.len() < self.nodes.len() {
+            self.node_owners.resize(self.nodes.len(), OWNER_UNKNOWN);
+        }
+        let owner_idx = if let Some(pos) = self.owners.iter().position(|o| o == owner) {
+            pos as u16
+        } else if self.owners.len() < usize::from(OWNER_UNKNOWN) {
+            let pos = self.owners.len() as u16;
+            self.owners.push(owner.to_string());
+            pos
+        } else {
+            return;
+        };
+        self.node_owners[id.index()] = owner_idx;
+    }
+
+    /// Bulk-installs a precomputed owner table and per-node owner index array.
+    pub fn set_owner_table(&mut self, owners: Vec<String>, mut node_owners: Vec<u16>) {
+        node_owners.resize(self.nodes.len(), OWNER_UNKNOWN);
+        self.owners = owners;
+        self.node_owners = node_owners;
+    }
+
+    /// Computes per-node filtered `allocated_bytes` bottom-up, retaining only leaf items
+    /// whose owner index is in `selected_owners`.
+    #[must_use]
+    pub fn compute_filtered_bytes(&self, selected_owners: &std::collections::BTreeSet<u16>) -> Vec<u64> {
+        let mut filtered = vec![0u64; self.nodes.len()];
+        if self.nodes.is_empty() || selected_owners.is_empty() {
+            return filtered;
+        }
+        let mut order = Vec::with_capacity(self.nodes.len());
+        let mut stack = vec![NodeId::ROOT];
+        while let Some(id) = stack.pop() {
+            let node = &self.nodes[id.index()];
+            if node.flags.is_removed() {
+                continue;
+            }
+            order.push(id);
+            let mut child = node.first_child;
+            while let Some(cid) = child {
+                let cn = &self.nodes[cid.index()];
+                if !cn.flags.is_removed() {
+                    stack.push(cid);
+                }
+                child = cn.next_sibling;
+            }
+        }
+
+        for id in order.into_iter().rev() {
+            let node = &self.nodes[id.index()];
+            if !node.flags.is_dir() {
+                let owner_ok = self
+                    .node_owner_index(id)
+                    .is_some_and(|idx| selected_owners.contains(&idx));
+                if owner_ok {
+                    filtered[id.index()] = node.allocated_bytes;
+                }
+            } else {
+                let mut sum = 0u64;
+                let mut has_children = false;
+                let mut child = node.first_child;
+                while let Some(cid) = child {
+                    let cn = &self.nodes[cid.index()];
+                    if !cn.flags.is_removed() {
+                        has_children = true;
+                        sum = sum.saturating_add(filtered[cid.index()]);
+                    }
+                    child = cn.next_sibling;
+                }
+                if !has_children && node.allocated_bytes > 0 {
+                    let owner_ok = self
+                        .node_owner_index(id)
+                        .is_some_and(|idx| selected_owners.contains(&idx));
+                    if owner_ok {
+                        sum = node.allocated_bytes;
+                    }
+                }
+                filtered[id.index()] = sum;
+            }
+        }
+        filtered
+    }
+
+    /// Computes total allocated bytes owned by each owner index across all reachable
+    /// non-removed leaf nodes (matching [`ScanTree::compute_filtered_bytes`] identically).
+    #[must_use]
+    pub fn owner_byte_totals(&self) -> Vec<(u16, String, u64)> {
+        if self.owners.is_empty() || self.nodes.is_empty() {
+            return Vec::new();
+        }
+        let mut totals = vec![0u64; self.owners.len()];
+        let mut owned_counts = vec![0u64; self.owners.len()];
+        let mut stack = vec![NodeId::ROOT];
+        while let Some(id) = stack.pop() {
+            let node = &self.nodes[id.index()];
+            if node.flags.is_removed() || node.flags.is_hidden_space() {
+                continue;
+            }
+            if !node.flags.is_dir() {
+                if let Some(owner_idx) = self.node_owner_index(id) {
+                    let i = usize::from(owner_idx);
+                    if let Some(slot) = totals.get_mut(i) {
+                        *slot = slot.saturating_add(node.allocated_bytes);
+                        owned_counts[i] = owned_counts[i].saturating_add(1);
+                    }
+                }
+            } else {
+                let mut has_children = false;
+                let mut child = node.first_child;
+                while let Some(cid) = child {
+                    let cn = &self.nodes[cid.index()];
+                    if !cn.flags.is_removed() {
+                        has_children = true;
+                        stack.push(cid);
+                    }
+                    child = cn.next_sibling;
+                }
+                if !has_children && node.allocated_bytes > 0 {
+                    if let Some(owner_idx) = self.node_owner_index(id) {
+                        let i = usize::from(owner_idx);
+                        if let Some(slot) = totals.get_mut(i) {
+                            *slot = slot.saturating_add(node.allocated_bytes);
+                            owned_counts[i] = owned_counts[i].saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
+        let any_nonzero = totals.iter().any(|&b| b > 0);
+        let mut out: Vec<(u16, String, u64)> = self
+            .owners
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| {
+                owned_counts[*i] > 0 && (!any_nonzero || totals[*i] > 0)
+            })
+            .map(|(i, name)| (i as u16, name.clone(), totals[i]))
+            .collect();
+        out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+        out
+    }
+
     /// Estimated heap memory footprint of this tree in bytes.
     #[must_use]
     pub fn memory_usage_bytes(&self) -> usize {
         self.nodes.capacity() * std::mem::size_of::<Node>()
             + self.names.byte_capacity()
+            + self.node_owners.capacity() * std::mem::size_of::<u16>()
             + std::mem::size_of::<Self>()
     }
 }

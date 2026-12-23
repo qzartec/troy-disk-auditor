@@ -256,7 +256,7 @@ impl DeletionService {
     }
 }
 
-fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
@@ -272,7 +272,7 @@ fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
     }
 }
 
-fn remove_permanently(path: &Path) -> Result<(), String> {
+pub(crate) fn remove_permanently(path: &Path) -> Result<(), String> {
     let meta = std::fs::symlink_metadata(path)
         .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
     let is_link = is_reparse_or_symlink(&meta);

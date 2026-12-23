@@ -1,5 +1,48 @@
 # Troy Disk Auditor — Release Notes
 
+## 0.5.0.1
+
+Major release introducing local and authenticated UNC/SMB network folder scanning and backup, a topology-aware RAM-buffered Copy and parallel SIMD ZIP engine with dual-layer read/write progress, smart per-physical-HDD parallel task queuing, complete trace-free cancel rollback, direct-select vertical Owner filtering, and explicit deletion confirmation with a 10-second pulsing Cancel countdown.
+
+### New Features
+- **Local and network folder scanning and backup with credentials**: Added direct local and UNC network share selection (`+ Scan Folder…` and `Network Path…`) on Storage overview as well as UNC network destinations in the Backup dialog (Copy & ZIP), with non-blocking SMB username/password authentication that prompts automatically when a remote share requires credentials and wipes credential buffers immediately after use.
+- **Explicit deletion confirmation & 10-second pulsing Cancel countdown**: Clicking Delete or using delete shortcuts opens a confirmation modal listing the staged items and total size before starting a 10-second countdown with a smoothly pulsing `Cancel` button displaying the live remaining time.
+- **Trace-free transactional rollback on cancel**: Cancelling an active Copy or ZIP backup thoroughly removes every trace in the destination (partial folders, read-only files, `.troy_part` staging archives, newly created subdirectories, and checkpoints) with transient-lock retries before marking the job cancelled, leaving source files untouched; cancelling an active deletion restores staged items back to their original paths and cleans temporary staging folders.
+- **Optional delete originals after verified backup**: Added a `Delete original files after backup` option in the Backup dialog with a smoothly pulsing red warning; originals are deleted only after the full copy or archive completes with zero errors.
+- **Direct-select vertical Owner filtering**: Moved file owner filtering into a compact vertical panel above the map legend; selecting one or more owners isolates their exact matching files and sizes across the sunburst, center hub, breadcrumbs, and sidebar without ever falling back to zero-byte views, and clicking `Show All` restores the full scan tree.
+
+### Performance
+- **Topology-aware RAM-buffered Copy & ZIP engine**: Automatically selects the optimal transfer architecture from live physical memory headroom and storage topology — strict alternating read-then-write RAM waves (and 8–16 MiB large-file blocks) ONLY when source and destination share the exact same physical HDD to prevent head thrashing, and an overlapped parallel producer-consumer RAM pipeline (with per-media reader/writer concurrency and a 2-thread recycled buffer ring for large files) across distinct drives, SSDs, or network shares, with automatic direct-streaming fallback when memory headroom is tight.
+- **Dual-layer Read/Write progress & smart parallel task queue**: Visualizes RAM-buffered transfers with a wide translucent read-ahead bar and a vivid blue chasing write bar; runs queued backup tasks in parallel across SSDs, network shares, unknown media, and distinct HDDs while serializing only jobs sharing the exact same rotational HDD.
+- **Parallel SIMD ZIP archiving with freeze-free progress**: Upgraded ZIP backups to a pure-Rust SIMD Deflate engine with multi-threaded chunk compression, automatic stored-block fast-skip for incompressible files, paced dirty-cache flushing, and direct UI repaint wakeups so multi-gigabyte archives stream smoothly without stalling.
+- **High-throughput resilient network share scanning**: Tuned SMB/UNC folder scans with a bounded 6-worker network pool, per-share directory query class caching, skipped redundant remote metadata/owner round-trips, and automatic backoff retries on transient network errors.
+
+### Interface
+- **Refined Collector table, task queue, and subtle folder hatching**: Fixed column alignment in the expanded Collector drawer with vector arrows on Expand/Hide controls, expanded the Task Queue overlay to display 3 tasks before scrolling with a green `CANCELED` badge, softened folder cross-hatching to 2–3 shades darker than each sector's fill, switched timestamps to `DD.MM.YYYY HH:MM:SS`, added a close button to the Backup dialog, and formatted scanned file counts with thousands separators.
+
+- Synchronized with Fedora `0.5.0-1.fc45` from the same source tree.
+
+## 0.5.0-1.fc45
+
+Major release introducing local and network folder scanning and backup, a topology-aware RAM-buffered Copy and parallel SIMD ZIP engine with dual-layer read/write progress, smart per-physical-HDD parallel task queuing, complete trace-free cancel rollback, direct-select vertical Owner filtering, and explicit deletion confirmation with a 10-second pulsing Cancel countdown.
+
+### New Features
+- **Local and network folder scanning and backup**: Added direct folder and network path selection (`+ Scan Folder…` and `Network Path…`) on Storage overview as well as network mount destinations in the Backup dialog (Copy & ZIP).
+- **Explicit deletion confirmation & 10-second pulsing Cancel countdown**: Clicking Delete or using delete shortcuts opens a confirmation modal listing the staged items and total size before starting a 10-second countdown with a smoothly pulsing `Cancel` button displaying the live remaining time.
+- **Trace-free transactional rollback on cancel**: Cancelling an active Copy or ZIP backup thoroughly removes every trace in the destination (partial folders, read-only files, `.troy_part` staging archives, newly created subdirectories, and checkpoints) before marking the job cancelled, leaving source files untouched; cancelling an active deletion restores staged items back to their original paths cleanly.
+- **Optional delete originals after verified backup**: Added a `Delete original files after backup` option in the Backup dialog with a smoothly pulsing red warning; originals are deleted only after the full copy or archive completes with zero errors.
+- **Direct-select vertical Owner filtering**: Moved file owner filtering into a compact vertical panel above the map legend; selecting one or more owners isolates their exact matching files and sizes across the sunburst, center hub, breadcrumbs, and sidebar without ever falling back to zero-byte views, and clicking `Show All` restores the full scan tree.
+
+### Performance
+- **Topology-aware RAM-buffered Copy & ZIP engine**: Reads `/proc/meminfo` headroom and physical block-device topology automatically — using strict alternating read-then-write RAM waves ONLY when source and destination share the exact same rotational HDD to prevent head thrashing, and an overlapped parallel producer-consumer RAM pipeline across distinct drives, SSDs, or network mounts, with graceful direct-streaming fallback when memory headroom is tight.
+- **Dual-layer Read/Write progress & smart parallel task queue**: Visualizes RAM-buffered transfers with a wide translucent read-ahead bar and a vivid blue chasing write bar; executes queued tasks in parallel across SSDs, network mounts, and distinct HDDs while serializing only jobs sharing the exact same rotational HDD.
+- **Parallel SIMD ZIP archiving with freeze-free progress**: Upgraded ZIP backups to a pure-Rust SIMD Deflate engine with multi-threaded chunk compression, automatic stored-block fast-skip for incompressible files, paced dirty-cache flushing, and direct UI repaint wakeups so multi-gigabyte archives stream smoothly without stalling.
+
+### Interface & Packaging
+- **Refined Collector table, task queue, screenshots, and AppStream metadata**: Fixed column alignment in the expanded Collector drawer with vector arrows on Expand/Hide controls, expanded the Task Queue overlay to display 3 tasks before scrolling with a green `CANCELED` badge, softened folder cross-hatching, switched timestamps to `DD.MM.YYYY HH:MM:SS`, added product screenshots to AppStream metadata, and formatted scanned file counts with thousands separators.
+
+- Synchronized with Windows `0.5.0.1` from the same source tree.
+
 ## 0.4.0.1
 
 Expanded Linux distribution packaging with universal AppImage, Debian/Ubuntu `.deb`, Fedora COPR, Homebrew Tap, Nix flake, and Arch AUR manifests synchronized from the same source tree.

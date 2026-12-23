@@ -9,9 +9,10 @@ name = "troy-disk-auditor"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["glow"]
+glow = ["eframe/glow"]
 cloud = ["dep:troy-cloud"]
-wgpu = ["troy-ui/wgpu"]
+wgpu = ["eframe/wgpu", "troy-ui/wgpu"]
 
 [dependencies]
 troy-model.workspace = true

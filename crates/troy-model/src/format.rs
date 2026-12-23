@@ -90,6 +90,25 @@ pub fn format_percent(part: u64, total: u64) -> String {
     }
 }
 
+/// Formats a non-negative integer count with comma thousands separators
+/// (e.g., `0` -> `"0"`, `12_500` -> `"12,500"`, `1_234_567` -> `"1,234,567"`).
+#[must_use]
+pub fn format_count(count: u64) -> String {
+    let digits = count.to_string();
+    let len = digits.len();
+    if len <= 3 {
+        return digits;
+    }
+    let mut out = String::with_capacity(len + (len - 1) / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Formats a scan throughput rate in files per second.
 #[must_use]
 pub fn format_rate_files_per_sec(rate: f64) -> String {

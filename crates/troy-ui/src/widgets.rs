@@ -36,7 +36,10 @@ pub enum Icon {
     File,
     More,
     Left,
+    DoubleLeft,
     Right,
+    Up,
+    Down,
     Motion,
     Theme,
     Rescan,
@@ -84,7 +87,13 @@ pub fn icon(p: &Painter, c: Pos2, i: Icon, color: Color32) {
             }
         }
         Icon::Left => path(&[(2.5, -5.), (-2.5, 0.), (2.5, 5.)]),
+        Icon::DoubleLeft => {
+            path(&[(0.5, -5.), (-4.5, 0.), (0.5, 5.)]);
+            path(&[(5.5, -5.), (0.5, 0.), (5.5, 5.)]);
+        }
         Icon::Right => path(&[(-2.5, -5.), (2.5, 0.), (-2.5, 5.)]),
+        Icon::Up => path(&[(-5., 2.5), (0., -2.5), (5., 2.5)]),
+        Icon::Down => path(&[(-5., -2.5), (0., 2.5), (5., -2.5)]),
         Icon::Motion => {
             path(&[
                 (-8., 0.),
@@ -227,9 +236,8 @@ pub fn button(
         StrokeKind::Inside,
     );
     let display = match label {
-        "v" | "<" | ">" => "",
+        "v" | "<" | ">" | "‹ Overview" => "",
         "+ Scan Folder…" => "Scan folder",
-        "‹ Overview" => "Overview",
         _ => label,
     };
     let size = if rect.height() >= 38. { 15. } else { 14. };

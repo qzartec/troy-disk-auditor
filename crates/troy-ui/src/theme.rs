@@ -96,23 +96,36 @@ pub fn apply_theme(ctx: &Context, palette: &ThemePalette) {
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, to_color32(palette.divider));
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
 
-    visuals.widgets.inactive.bg_fill = surface;
+    let control_border = if palette.is_dark {
+        text_secondary.lerp_to_gamma(accent, 0.55)
+    } else {
+        text_secondary.lerp_to_gamma(accent, 0.45)
+    };
+    let control_fill = if palette.is_dark {
+        surface.lerp_to_gamma(Color32::WHITE, 0.06)
+    } else {
+        surface.lerp_to_gamma(Color32::BLACK, 0.04)
+    };
+
+    visuals.widgets.inactive.bg_fill = control_fill;
     visuals.widgets.inactive.weak_bg_fill = surface;
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, text_primary);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, rim);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.5, text_primary);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.5, control_border);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
 
     visuals.widgets.hovered.bg_fill = scale_alpha(accent, 0.16);
     visuals.widgets.hovered.weak_bg_fill = scale_alpha(accent, 0.16);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, text_primary);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, accent);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, text_primary);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.5, accent);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
 
     visuals.widgets.active.bg_fill = scale_alpha(accent, 0.28);
     visuals.widgets.active.weak_bg_fill = scale_alpha(accent, 0.28);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, text_primary);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, accent);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.5, text_primary);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.5, accent);
     visuals.widgets.active.corner_radius = CornerRadius::same(8);
+
+    visuals.widgets.open.bg_stroke = Stroke::new(1.5, accent);
 
     visuals.button_frame = true;
     visuals.widgets.hovered.expansion = 0.0;
@@ -279,5 +292,14 @@ pub(crate) fn staged_color(palette: &ThemePalette) -> Color32 {
         Color32::from_rgb(255, 148, 51)
     } else {
         Color32::from_rgb(187, 70, 5)
+    }
+}
+
+/// Pale muted orange for files and folders already locked inside a running/queued task.
+pub(crate) fn in_flight_color(palette: &ThemePalette) -> Color32 {
+    if palette.is_dark {
+        Color32::from_rgb(166, 120, 86)
+    } else {
+        Color32::from_rgb(212, 166, 132)
     }
 }

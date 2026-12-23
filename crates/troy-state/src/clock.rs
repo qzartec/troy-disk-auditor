@@ -122,12 +122,12 @@ impl AnimationClock {
             schedule = schedule.merge(RepaintSchedule::AfterMs(self.scan_throttle_ms()));
         }
         if has_countdown {
-            let fuse_ms = if self.preset == MotionPreset::Eco {
-                50
+            let fuse_schedule = if self.preset == MotionPreset::Eco {
+                RepaintSchedule::AfterMs(16)
             } else {
-                33
+                RepaintSchedule::Immediate
             };
-            schedule = schedule.merge(RepaintSchedule::AfterMs(fuse_ms));
+            schedule = schedule.merge(fuse_schedule);
         }
         if let Some(ms) = self.toast_remaining_ms {
             if self.toast_active {

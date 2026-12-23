@@ -55,4 +55,6 @@ package() {
     "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
   install -Dm0644 "usr/share/licenses/troy-disk-auditor/NOTICE" \
     "${pkgdir}/usr/share/licenses/${pkgname}/NOTICE"
+  install -Dm0644 "usr/share/licenses/troy-disk-auditor/THIRD-PARTY-NOTICES.txt" \
+    "${pkgdir}/usr/share/licenses/${pkgname}/THIRD-PARTY-NOTICES.txt"
 }

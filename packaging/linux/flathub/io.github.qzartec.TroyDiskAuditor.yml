@@ -27,6 +27,7 @@ modules:
       - install -Dm644 packaging/linux/io.github.qzartec.TroyDiskAuditor.metainfo.xml /app/share/metainfo/io.github.qzartec.TroyDiskAuditor.metainfo.xml
       - install -Dm644 LICENSE /app/share/licenses/io.github.qzartec.TroyDiskAuditor/LICENSE
       - install -Dm644 NOTICE /app/share/licenses/io.github.qzartec.TroyDiskAuditor/NOTICE
+      - install -Dm644 THIRD-PARTY-NOTICES.txt /app/share/licenses/io.github.qzartec.TroyDiskAuditor/THIRD-PARTY-NOTICES.txt
     sources:
       - type: git
         url: https://github.com/qzartec/troy-disk-auditor.git

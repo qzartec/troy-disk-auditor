@@ -1,22 +1,43 @@
 //! Collector staging state, ancestor/descendant deduplication, path safety checks,
 //! and the 5-second Orbital Fuse deletion countdown timer.
 
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use troy_model::{CollectorEntry, CollectorRejectReason, CollectorSummary, NodeId, ScanTree};
 use troy_platform::SystemPathsPolicy;
 
 /// Duration of the cancellable Orbital Fuse countdown before deletion executes.
-pub const DELETE_COUNTDOWN_SECS: f32 = 5.0;
+pub const DELETE_COUNTDOWN_SECS: f32 = 10.0;
+
+/// Sortable column in the expanded Collector table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CollectorSortColumn {
+    FullPath,
+    Created,
+    Modified,
+    #[default]
+    Size,
+}
+
+type InFlightTaskItems = (u64, Vec<(Option<NodeId>, PathBuf)>);
 
 /// State of the Collector staging dock and its deletion countdown.
 #[derive(Debug, Clone, Default)]
 pub struct CollectorState {
     entries: Vec<CollectorEntry>,
+    staged_ids: HashSet<NodeId>,
+    in_flight: Vec<InFlightTaskItems>,
+    in_flight_ids: HashSet<NodeId>,
+    revision: u64,
     expanded: bool,
     countdown_remaining_sec: Option<f32>,
     last_rejected_reason: Option<CollectorRejectReason>,
     delete_cancelled_flash: bool,
+    pub search_query: String,
+    pub sort_column: CollectorSortColumn,
+    pub sort_ascending: bool,
 }
 
 impl CollectorState {
@@ -24,6 +45,55 @@ impl CollectorState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Toggles sort on `column` (reversing direction if already active, otherwise
+    /// defaulting to descending for size/dates and ascending for full path).
+    pub fn toggle_sort(&mut self, column: CollectorSortColumn) {
+        if self.sort_column == column {
+            self.sort_ascending = !self.sort_ascending;
+        } else {
+            self.sort_column = column;
+            self.sort_ascending = matches!(column, CollectorSortColumn::FullPath);
+        }
+    }
+
+    /// Returns entries filtered by `search_query` and sorted by `(sort_column, sort_ascending)`.
+    #[must_use]
+    pub fn filtered_sorted_entries(&self) -> Vec<&CollectorEntry> {
+        let query = self.search_query.trim().to_lowercase();
+        let mut list: Vec<&CollectorEntry> = self
+            .entries
+            .iter()
+            .filter(|e| {
+                if query.is_empty() {
+                    return true;
+                }
+                e.path.to_string_lossy().to_lowercase().contains(&query)
+                    || e.name.to_lowercase().contains(&query)
+            })
+            .collect();
+
+        list.sort_by(|a, b| {
+            let ord = match self.sort_column {
+                CollectorSortColumn::FullPath => a
+                    .path
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .cmp(&b.path.to_string_lossy().to_lowercase()),
+                CollectorSortColumn::Created => a.created_unix_secs.cmp(&b.created_unix_secs),
+                CollectorSortColumn::Modified => a.modified_unix_secs.cmp(&b.modified_unix_secs),
+                CollectorSortColumn::Size => a.allocated_bytes.cmp(&b.allocated_bytes),
+            };
+            let ord = if self.sort_ascending {
+                ord
+            } else {
+                ord.reverse()
+            };
+            ord.then_with(|| a.path.cmp(&b.path))
+        });
+
+        list
     }
 
     /// Returns the currently staged entries.
@@ -103,24 +173,125 @@ impl CollectorState {
         CollectorSummary::from_entries(&self.entries)
     }
 
-    /// Checks whether a node ID is currently staged.
+    /// Monotonic revision bumped whenever staged or in-flight items change (O(1) change detection).
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Checks whether a node ID is currently staged (O(1)).
     #[must_use]
     pub fn contains_node(&self, node_id: NodeId) -> bool {
-        self.entries.iter().any(|e| e.node_id == Some(node_id))
+        self.staged_ids.contains(&node_id)
     }
 
     /// Return the staged item responsible for this node, including a queued parent.
     #[must_use]
     pub fn covering_node(&self, tree: &ScanTree, mut id: NodeId) -> Option<NodeId> {
-        if self.is_empty() {
+        if self.staged_ids.is_empty() {
             return None;
         }
         loop {
-            if self.contains_node(id) {
+            if self.staged_ids.contains(&id) {
                 return Some(id);
             }
             id = tree.node(id)?.parent?;
         }
+    }
+
+    fn rebuild_staged_ids(&mut self) {
+        self.staged_ids.clear();
+        for e in &self.entries {
+            if let Some(id) = e.node_id {
+                self.staged_ids.insert(id);
+            }
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn rebuild_in_flight_ids(&mut self) {
+        self.in_flight_ids.clear();
+        for (_, items) in &self.in_flight {
+            for (id, _) in items {
+                if let Some(id) = id {
+                    self.in_flight_ids.insert(*id);
+                }
+            }
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Moves all currently staged entries out of the active Collector and locks them
+    /// as in-flight under `task_id` (rendered in pale orange and non-clickable until finished).
+    pub fn lock_entries_for_task(&mut self, task_id: u64) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let locked: Vec<(Option<NodeId>, PathBuf)> = self
+            .entries
+            .drain(..)
+            .map(|e| (e.node_id, e.path))
+            .collect();
+        self.staged_ids.clear();
+        for (id, _) in &locked {
+            if let Some(id) = id {
+                self.in_flight_ids.insert(*id);
+            }
+        }
+        self.in_flight.push((task_id, locked));
+        self.revision = self.revision.wrapping_add(1);
+        self.expanded = false;
+        self.countdown_remaining_sec = None;
+        self.last_rejected_reason = None;
+        self.delete_cancelled_flash = false;
+    }
+
+    /// Retains in-flight locks only for tasks whose IDs are still active (non-terminal).
+    pub fn retain_in_flight_tasks(&mut self, active_task_ids: &[u64]) {
+        let before = self.in_flight.len();
+        self.in_flight
+            .retain(|(id, _)| active_task_ids.contains(id));
+        if self.in_flight.len() != before {
+            self.rebuild_in_flight_ids();
+        }
+    }
+
+    /// Checks whether `node_id` is directly locked in an active background task (O(1)).
+    #[must_use]
+    pub fn is_node_in_flight(&self, node_id: NodeId) -> bool {
+        self.in_flight_ids.contains(&node_id)
+    }
+
+    /// Returns the in-flight item covering `id` (itself or an ancestor), if any.
+    #[must_use]
+    pub fn covering_in_flight_node(&self, tree: &ScanTree, mut id: NodeId) -> Option<NodeId> {
+        if self.in_flight_ids.is_empty() {
+            return None;
+        }
+        loop {
+            if self.in_flight_ids.contains(&id) {
+                return Some(id);
+            }
+            id = tree.node(id)?.parent?;
+        }
+    }
+
+    /// Returns all `NodeId`s currently locked in active background tasks.
+    #[must_use]
+    pub fn in_flight_node_ids(&self) -> Vec<NodeId> {
+        self.in_flight
+            .iter()
+            .flat_map(|(_, items)| items.iter().filter_map(|(id, _)| *id))
+            .collect()
+    }
+
+    /// Returns `(path, node_id)` pairs for all items currently locked in active background tasks.
+    #[must_use]
+    pub fn in_flight_entries(&self) -> Vec<(PathBuf, Option<NodeId>)> {
+        self.in_flight
+            .iter()
+            .flat_map(|(_, items)| items.iter().map(|(id, p)| (p.clone(), *id)))
+            .collect()
     }
 
     /// IDs are local to a scan. Retain only matching paths and refresh their sizes.
@@ -159,6 +330,7 @@ impl CollectorState {
         if self.is_empty() {
             self.expanded = false;
         }
+        self.rebuild_staged_ids();
     }
 
     /// Checks whether a filesystem path is currently staged.
@@ -181,6 +353,10 @@ impl CollectorState {
         node_id: NodeId,
         policy: &dyn SystemPathsPolicy,
     ) -> Result<&CollectorEntry, CollectorRejectReason> {
+        if self.covering_in_flight_node(tree, node_id).is_some() {
+            self.last_rejected_reason = Some(CollectorRejectReason::AlreadyCoveredByAncestor);
+            return Err(CollectorRejectReason::AlreadyCoveredByAncestor);
+        }
         let Some(node) = tree.node(node_id) else {
             self.last_rejected_reason = Some(CollectorRejectReason::NotFound);
             return Err(CollectorRejectReason::NotFound);
@@ -208,20 +384,22 @@ impl CollectorState {
             return Err(reason);
         }
 
-        // Reject duplicate or descendant of any already staged entry.
-        if self.entries.iter().any(|existing| {
-            existing.node_id == Some(node_id) || is_same_or_descendant(&path, &existing.path)
-        }) {
+        // Fast O(depth) rejection for duplicate or descendant of any already staged ancestor.
+        if self.covering_node(tree, node_id).is_some() {
             self.last_rejected_reason = Some(CollectorRejectReason::AlreadyCoveredByAncestor);
             return Err(CollectorRejectReason::AlreadyCoveredByAncestor);
         }
 
         // Absorb already staged descendants when adding an ancestor folder.
-        if node.flags.is_dir() {
+        let mut absorbed = false;
+        if node.flags.is_dir() && !self.entries.is_empty() {
+            let before = self.entries.len();
             self.entries
                 .retain(|existing| !is_strict_descendant(&existing.path, &path));
+            absorbed = self.entries.len() != before;
         }
 
+        let (created_unix_secs, modified_unix_secs) = query_timestamps(&path);
         let entry = CollectorEntry {
             node_id: Some(node_id),
             path,
@@ -230,11 +408,19 @@ impl CollectorState {
             logical_bytes: node.logical_bytes,
             is_dir: node.flags.is_dir(),
             flags: node.flags,
+            created_unix_secs,
+            modified_unix_secs,
         };
 
         self.last_rejected_reason = None;
         self.delete_cancelled_flash = false;
         self.entries.push(entry);
+        if absorbed {
+            self.rebuild_staged_ids();
+        } else {
+            self.staged_ids.insert(node_id);
+            self.revision = self.revision.wrapping_add(1);
+        }
         Ok(self.entries.last().expect("just pushed"))
     }
 
@@ -247,17 +433,17 @@ impl CollectorState {
 
     /// Removes the entry matching `node_id`. Returns `true` if an item was removed.
     pub fn unstage(&mut self, node_id: NodeId) -> bool {
-        let before = self.entries.len();
-        self.entries.retain(|e| e.node_id != Some(node_id));
-        let changed = self.entries.len() != before;
-        if changed {
-            self.last_rejected_reason = None;
+        if !self.staged_ids.remove(&node_id) {
+            return false;
         }
+        self.entries.retain(|e| e.node_id != Some(node_id));
+        self.revision = self.revision.wrapping_add(1);
+        self.last_rejected_reason = None;
         if self.entries.is_empty() {
             self.countdown_remaining_sec = None;
             self.expanded = false;
         }
-        changed
+        true
     }
 
     /// Removes the entry matching `path`. Returns `true` if an item was removed.
@@ -265,6 +451,9 @@ impl CollectorState {
         let before = self.entries.len();
         self.entries.retain(|e| e.path != path);
         let changed = self.entries.len() != before;
+        if changed {
+            self.rebuild_staged_ids();
+        }
         if self.entries.is_empty() {
             self.countdown_remaining_sec = None;
             self.expanded = false;
@@ -274,7 +463,11 @@ impl CollectorState {
 
     /// Clears all staged items and cancels any active countdown.
     pub fn clear(&mut self) {
-        self.entries.clear();
+        if !self.entries.is_empty() {
+            self.entries.clear();
+            self.staged_ids.clear();
+            self.revision = self.revision.wrapping_add(1);
+        }
         self.expanded = false;
         self.countdown_remaining_sec = None;
         self.last_rejected_reason = None;
@@ -336,17 +529,18 @@ impl CollectorState {
     }
 }
 
-/// Returns `true` if `candidate` equals `ancestor` or lies beneath it by path components.
-fn is_same_or_descendant(candidate: &Path, ancestor: &Path) -> bool {
-    let mut anc_comps = ancestor.components();
-    let mut cand_comps = candidate.components();
-    loop {
-        match (anc_comps.next(), cand_comps.next()) {
-            (None, _) => return true,
-            (Some(a), Some(c)) if components_eq(a, c) => continue,
-            _ => return false,
+fn query_timestamps(path: &Path) -> (Option<i64>, Option<i64>) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return (None, None);
+    };
+    let to_secs = |res: std::io::Result<std::time::SystemTime>| -> Option<i64> {
+        let t = res.ok()?;
+        match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => i64::try_from(d.as_secs()).ok(),
+            Err(e) => i64::try_from(e.duration().as_secs()).ok().map(|s| -s),
         }
-    }
+    };
+    (to_secs(meta.created()), to_secs(meta.modified()))
 }
 
 /// Returns `true` if `candidate` is strictly beneath `ancestor`.

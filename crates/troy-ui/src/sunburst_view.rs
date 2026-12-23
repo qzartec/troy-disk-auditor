@@ -2,6 +2,7 @@
 //! hover lift/spotlight overlay, and all "Zero-Waste Motion" animations.
 
 use crate::selection;
+use crate::strings::{DefaultEnglishStrings, TroyStrings};
 use crate::widgets::{icon, line, title, Icon};
 use egui::{pos2, vec2, FontId, Rect, StrokeKind};
 use std::f32::consts::{FRAC_PI_2, TAU};
@@ -55,7 +56,7 @@ pub struct SunburstRenderer {
     overlay_draws: u64,
     sweep: Option<Sweep>,
     last_focus: Option<NodeId>,
-    staged: Vec<NodeId>,
+    collector_rev: u64,
 }
 
 impl Default for SunburstRenderer {
@@ -84,7 +85,7 @@ impl SunburstRenderer {
             overlay_draws: 0,
             sweep: None,
             last_focus: None,
-            staged: Vec::new(),
+            collector_rev: u64::MAX,
         }
     }
 
@@ -107,15 +108,17 @@ impl SunburstRenderer {
         state: &AppState,
         palette: &ThemePalette,
     ) -> Vec<SunburstAction> {
-        self.show_with_policy(ui, state, palette, None)
+        self.show_with_policy_and_strings(ui, state, palette, None, None, &DefaultEnglishStrings)
     }
 
-    pub(crate) fn show_with_policy(
+    pub(crate) fn show_with_policy_and_strings(
         &mut self,
         ui: &mut Ui,
         state: &AppState,
         palette: &ThemePalette,
         policy: Option<&dyn troy_platform::SystemPathsPolicy>,
+        owner_actions: Option<&mut Vec<crate::backup_ui::OwnerFilterAction>>,
+        strings: &dyn TroyStrings,
     ) -> Vec<SunburstAction> {
         let mut actions = Vec::new();
         let avail = ui.available_size();
@@ -163,7 +166,7 @@ impl SunburstRenderer {
         let center_pt = Point2::new(center_pos.x, center_pos.y);
         let cfg = self.config;
         let layout = self.layout_cache.get_or_compute(key, || {
-            let mut layout = SunburstLayout::compute(
+            let mut layout = SunburstLayout::compute_filtered(
                 tree,
                 state.current_root,
                 center_pt,
@@ -171,6 +174,7 @@ impl SunburstRenderer {
                 palette,
                 is_admin,
                 cfg,
+                state.filtered_bytes.as_deref(),
             );
             // Use the available space even when there are fewer than six levels.
             let hub = layout.inner_radius;
@@ -194,10 +198,9 @@ impl SunburstRenderer {
             .get_or_insert_with(|| crate::map_key::folder_texture(ui));
         self.base_mesh.texture_id = folder_texture.id();
         self.overlay_mesh.texture_id = folder_texture.id();
-        let mut marked = state.collector.entries().iter().filter_map(|e| e.node_id);
-        if !self.staged.iter().copied().eq(marked.clone()) {
-            self.staged.clear();
-            self.staged.extend(&mut marked);
+        let rev = state.collector.revision();
+        if self.collector_rev != rev {
+            self.collector_rev = rev;
             self.base_mesh_key = None;
         }
         if self.base_mesh_key != Some(key) || moving {
@@ -274,9 +277,37 @@ impl SunburstRenderer {
             painter.add(Shape::mesh(self.base_mesh.clone()));
         }
 
+        // Top-left Owner multi-filter panel positioned directly above the map legend.
+        let mut legend_area = area;
+        let mut owner_panel_rect: Option<Rect> = None;
+        if let Some(out_owners) = owner_actions {
+            if state.owner_indexing || !state.owner_totals.is_empty() {
+                let panel_w = 196.0_f32.min((area.width() * 0.32).max(140.0));
+                let max_panel_h = if compact {
+                    (area.height() * 0.42).clamp(76.0, 150.0)
+                } else {
+                    (area.height() - 310.0).clamp(96.0, 210.0)
+                };
+                let owner_rect =
+                    Rect::from_min_size(area.min + vec2(4.0, 4.0), vec2(panel_w, max_panel_h));
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("troy_owner_filter_panel")
+                        .max_rect(owner_rect),
+                );
+                out_owners.extend(crate::backup_ui::show_owner_filter_bar_with_strings(
+                    &mut child, state, palette, strings,
+                ));
+                let used = child.min_rect();
+                owner_panel_rect = Some(used);
+                legend_area.min.y = (used.max.y + 6.0).min(area.max.y);
+            }
+        }
+
         if !layout.sectors.is_empty() {
             let hovered_legend = response
                 .hover_pos()
+                .filter(|pos| !owner_panel_rect.is_some_and(|r| r.contains(*pos)))
                 .and_then(|pos| match layout.hit_test(Point2::new(pos.x, pos.y)) {
                     HitResult::Sector(idx) => layout
                         .sectors
@@ -302,11 +333,12 @@ impl SunburstRenderer {
             self.map_key.paint_legend(
                 ui,
                 &painter,
-                area,
+                legend_area,
                 palette,
                 folder_texture,
                 compact,
                 hovered_legend,
+                strings,
             );
         }
 
@@ -540,7 +572,8 @@ impl SunburstRenderer {
         // so the explicit folder/file & name label updates on the exact same frame.
         let pointer_pos = response
             .hover_pos()
-            .or_else(|| response.interact_pointer_pos());
+            .or_else(|| response.interact_pointer_pos())
+            .filter(|pos| !owner_panel_rect.is_some_and(|r| r.contains(*pos)));
         let live_hit = pointer_pos.map(|pos| {
             let mut hit = layout.hit_test(Point2::new(pos.x, pos.y));
             if hit == HitResult::Outside {
@@ -553,7 +586,8 @@ impl SunburstRenderer {
             hit
         });
 
-        let readout = resolve_hover_readout(live_hit, layout, state, tree, palette, policy);
+        let readout =
+            resolve_hover_readout(live_hit, layout, state, tree, palette, policy, strings);
         paint_hover_readout(ui, hover_rect, &readout, palette);
 
         // The hub shows size and share. Keep the full path directly beneath the rings.
@@ -720,26 +754,40 @@ impl SunburstRenderer {
                             }
                         }
                     } else if response.clicked() {
-                        match sec.kind {
-                            SectorKind::SmallerObjects { .. } => {
-                                actions.push(SunburstAction::ExpandSmallerObjects);
-                            }
-                            SectorKind::Folder | SectorKind::HiddenSpace => {
-                                if let Some(id) = sec.node_id {
-                                    actions.push(SunburstAction::DrillDown {
-                                        node_id: id,
-                                        from_arc: (
-                                            sec.start_angle,
-                                            sec.end_angle,
-                                            sec.inner_radius,
-                                            sec.outer_radius,
-                                        ),
-                                    });
+                        let sector_in_flight = sec
+                            .node_id
+                            .is_some_and(|id| state.collector.covering_in_flight_node(tree, id).is_some());
+                        if !sector_in_flight {
+                            match sec.kind {
+                                SectorKind::SmallerObjects { .. } => {
+                                    actions.push(SunburstAction::ExpandSmallerObjects);
                                 }
-                            }
-                            SectorKind::File => {
-                                if let Some(id) = sec.node_id {
-                                    actions.push(SunburstAction::Select(id));
+                                SectorKind::Folder | SectorKind::HiddenSpace => {
+                                    if let Some(id) = sec.node_id {
+                                        // Under an active owner filter, never drill into a leaf
+                                        // folder/restricted node that has zero visible children
+                                        // (select it instead so its filtered bytes stay visible).
+                                        if !state.is_owner_filter_active()
+                                            || state.has_visible_children(id)
+                                        {
+                                            actions.push(SunburstAction::DrillDown {
+                                                node_id: id,
+                                                from_arc: (
+                                                    sec.start_angle,
+                                                    sec.end_angle,
+                                                    sec.inner_radius,
+                                                    sec.outer_radius,
+                                                ),
+                                            });
+                                        } else {
+                                            actions.push(SunburstAction::Select(id));
+                                        }
+                                    }
+                                }
+                                SectorKind::File => {
+                                    if let Some(id) = sec.node_id {
+                                        actions.push(SunburstAction::Select(id));
+                                    }
                                 }
                             }
                         }
@@ -816,6 +864,12 @@ fn marked_sector(mut sector: SunburstSector, state: &AppState, tree: &ScanTree) 
         sector.inner_color = flat;
         sector.outer_color = flat;
         sector.rim_color = troy_model::Rgba8::rgb(255, 218, 140);
+    } else if state.collector.covering_in_flight_node(tree, id).is_some() {
+        let depth = sector.ring.min(6);
+        let pale = troy_model::Rgba8::rgb(176 - depth * 3, 128 - depth * 3, 92);
+        sector.inner_color = pale;
+        sector.outer_color = pale;
+        sector.rim_color = troy_model::Rgba8::rgb(196, 154, 122);
     }
     sector
 }
@@ -999,17 +1053,19 @@ fn paint_center_hub(
     } else {
         0.
     };
-    let bytes = |id| tree.node(id).map_or(0, |n| n.allocated_bytes);
-    for (id, alpha) in [
-        (
-            state
-                .selected_node
-                .filter(|&id| tree.node(id).is_some_and(|n| !n.flags.is_removed()))
-                .unwrap_or(state.current_root),
-            1. - k,
-        ),
-        (focus.unwrap_or(state.current_root), k),
-    ] {
+    let bytes = |id| state.effective_node_bytes(id);
+    let filtering = state.is_owner_filter_active();
+    let base_id = state
+        .selected_node
+        .filter(|&id| {
+            tree.node(id).is_some_and(|n| !n.flags.is_removed())
+                && (!filtering || bytes(id) > 0)
+        })
+        .unwrap_or(state.current_root);
+    let focus_id = focus
+        .filter(|&id| !filtering || bytes(id) > 0)
+        .unwrap_or(state.current_root);
+    for (id, alpha) in [(base_id, 1. - k), (focus_id, k)] {
         if alpha < 0.001 {
             continue;
         }
@@ -1192,17 +1248,16 @@ fn readout_for_node(
     state: &AppState,
     pal: &ThemePalette,
     policy: Option<&dyn troy_platform::SystemPathsPolicy>,
+    strings: &dyn TroyStrings,
     sector_accent: Option<Color32>,
     active_hover: bool,
-    prefix: Option<&str>,
+    is_center_hub: bool,
 ) -> HoverReadout {
     let staged = state.collector.covering_node(tree, id);
-    let root_bytes = tree
-        .node(state.current_root)
-        .map_or(0, |n| n.allocated_bytes);
+    let root_bytes = state.effective_node_bytes(state.current_root);
     let Some(node) = tree.node(id) else {
         return HoverReadout {
-            badge: "FOLDER".to_owned(),
+            badge: strings.readout_badge_folder().into_owned(),
             full_path: tree.full_path(state.current_root).to_string_lossy().into_owned(),
             meta: String::new(),
             icon: Icon::Folder,
@@ -1219,33 +1274,34 @@ fn readout_for_node(
             && policy.is_some_and(|p| p.check(&path_buf).is_err()));
 
     let base_badge = if node.flags.is_hidden_space() {
-        "HIDDEN SPACE"
+        strings.readout_badge_hidden_space()
     } else if staged.is_some() {
         if is_folder {
-            "FOLDER · MARKED"
+            strings.readout_badge_folder_marked()
         } else {
-            "FILE · MARKED"
+            strings.readout_badge_file_marked()
         }
     } else if is_protected {
         if is_folder {
-            "FOLDER · PROTECTED"
+            strings.readout_badge_folder_protected()
         } else {
-            "FILE · PROTECTED"
+            strings.readout_badge_file_protected()
         }
     } else if node.flags.is_restricted() {
         if is_folder {
-            "FOLDER · RESTRICTED"
+            strings.readout_badge_folder_restricted()
         } else {
-            "FILE · RESTRICTED"
+            strings.readout_badge_file_restricted()
         }
     } else if is_folder {
-        "FOLDER"
+        strings.readout_badge_folder()
     } else {
-        "FILE"
+        strings.readout_badge_file()
     };
-    let badge = match prefix {
-        Some(p) => format!("{p} · {base_badge}"),
-        None => base_badge.to_owned(),
+    let badge = if is_center_hub {
+        strings.readout_badge_center_prefix(base_badge.as_ref())
+    } else {
+        base_badge.into_owned()
     };
 
     let glyph = if node.flags.is_hidden_space() || node.flags.is_restricted() || is_protected {
@@ -1271,22 +1327,29 @@ fn readout_for_node(
     };
 
     let full_path = if node.flags.is_hidden_space() {
-        format!("{} — Unaccounted space on this volume", tree.name(id))
+        strings.readout_hidden_space_desc(tree.name(id))
     } else {
         path_buf.to_string_lossy().into_owned()
     };
 
-    let size = format_size(node.allocated_bytes, state.size_unit);
-    let pct = format_percent(node.allocated_bytes, root_bytes);
+    let shown_bytes = state.effective_node_bytes(id);
+    let size = format_size(shown_bytes, state.size_unit);
+    let pct = format_percent(shown_bytes, root_bytes);
     let meta = if node.flags.is_hidden_space() {
         format!("{size}  ·  {pct}")
     } else if is_folder {
-        format!(
-            "{size}  ·  {pct}  ·  {} files, {} dirs",
-            node.file_count, node.dir_count
-        )
+        if state.is_owner_filter_active() {
+            strings.readout_filtered_by_owner(&size, &pct)
+        } else {
+            strings.readout_folder_counts(
+                &size,
+                &pct,
+                u64::from(node.file_count),
+                u64::from(node.dir_count),
+            )
+        }
     } else {
-        let cat = troy_model::FileCategory::from_name(tree.name(id)).label();
+        let cat = strings.file_category_label(troy_model::FileCategory::from_name(tree.name(id)));
         format!("{cat}  ·  {size}  ·  {pct}")
     };
 
@@ -1308,10 +1371,9 @@ fn resolve_hover_readout(
     tree: &ScanTree,
     pal: &ThemePalette,
     policy: Option<&dyn troy_platform::SystemPathsPolicy>,
+    strings: &dyn TroyStrings,
 ) -> HoverReadout {
-    let root_bytes = tree
-        .node(state.current_root)
-        .map_or(0, |n| n.allocated_bytes);
+    let root_bytes = state.effective_node_bytes(state.current_root);
 
     if let Some(hit) = live_hit {
         match hit {
@@ -1324,12 +1386,12 @@ fn resolve_hover_readout(
                             let size = format_size(sec.bytes, state.size_unit);
                             let pct = format_percent(sec.bytes, root_bytes);
                             return HoverReadout {
-                                badge: "GROUP".to_owned(),
-                                full_path: format!(
-                                    "{} ({count} smaller items)",
-                                    parent_path.to_string_lossy()
+                                badge: strings.readout_badge_group().into_owned(),
+                                full_path: strings.readout_group_path(
+                                    &parent_path.to_string_lossy(),
+                                    count as usize,
                                 ),
-                                meta: format!("{size}  ·  {pct}  ·  Click to expand"),
+                                meta: strings.readout_click_to_expand(&size, &pct),
                                 icon: Icon::More,
                                 accent: to_color32(pal.text_secondary),
                                 active_hover: true,
@@ -1344,16 +1406,17 @@ fn resolve_hover_readout(
                                     state,
                                     pal,
                                     policy,
+                                    strings,
                                     Some(sec_accent),
                                     true,
-                                    None,
+                                    false,
                                 );
                             }
                             let size = format_size(sec.bytes, state.size_unit);
                             let pct = format_percent(sec.bytes, root_bytes);
                             return HoverReadout {
-                                badge: "HIDDEN SPACE".to_owned(),
-                                full_path: "Unaccounted volume space".to_owned(),
+                                badge: strings.readout_badge_hidden_space().into_owned(),
+                                full_path: strings.readout_unaccounted_space().into_owned(),
                                 meta: format!("{size}  ·  {pct}"),
                                 icon: Icon::Lock,
                                 accent: sec_accent,
@@ -1369,9 +1432,10 @@ fn resolve_hover_readout(
                                     state,
                                     pal,
                                     policy,
+                                    strings,
                                     Some(sec_accent),
                                     true,
-                                    None,
+                                    false,
                                 );
                             }
                         }
@@ -1385,15 +1449,14 @@ fn resolve_hover_readout(
                     state,
                     pal,
                     policy,
+                    strings,
                     Some(to_color32(pal.accent_primary)),
                     true,
-                    Some("CENTER"),
+                    true,
                 );
                 if state.current_root != NodeId::ROOT {
-                    r.meta = format!(
-                        "{}  ·  Click to go up",
-                        format_size(root_bytes, state.size_unit)
-                    );
+                    r.meta = strings
+                        .readout_click_to_go_up(&format_size(root_bytes, state.size_unit));
                 }
                 return r;
             }
@@ -1407,14 +1470,26 @@ fn resolve_hover_readout(
             .iter()
             .find(|s| s.node_id == Some(hovered_id))
             .map(|s| to_color32(s.inner_color));
-        return readout_for_node(hovered_id, tree, state, pal, policy, sec_accent, true, None);
+        return readout_for_node(
+            hovered_id,
+            tree,
+            state,
+            pal,
+            policy,
+            strings,
+            sec_accent,
+            true,
+            false,
+        );
     }
 
     if let Some(sel_id) = state
         .selected_node
         .filter(|&id| tree.node(id).is_some_and(|n| !n.flags.is_removed()))
     {
-        return readout_for_node(sel_id, tree, state, pal, policy, None, false, None);
+        return readout_for_node(
+            sel_id, tree, state, pal, policy, strings, None, false, false,
+        );
     }
 
     let mut root_readout = readout_for_node(
@@ -1423,14 +1498,13 @@ fn resolve_hover_readout(
         state,
         pal,
         policy,
+        strings,
         Some(to_color32(pal.accent_primary)),
         false,
-        None,
+        false,
     );
-    root_readout.meta = format!(
-        "{}  ·  Hover a slice to inspect",
-        format_size(root_bytes, state.size_unit)
-    );
+    root_readout.meta =
+        strings.readout_hover_to_inspect(&format_size(root_bytes, state.size_unit));
     root_readout
 }
 
@@ -1563,7 +1637,7 @@ fn paint_hover_readout(ui: &Ui, rect: Rect, readout: &HoverReadout, pal: &ThemeP
             .layout_no_wrap(readout.meta.clone(), meta_font.clone(), muted)
             .size()
             .x;
-        let max_meta_w = (rect.width() * 0.34).max(110.0);
+        let max_meta_w = (rect.width() * 0.44).max(120.0);
         if measured <= max_meta_w {
             p.text(
                 pos2(right_pad, cy),

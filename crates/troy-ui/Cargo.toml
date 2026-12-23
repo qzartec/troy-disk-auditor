@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 default = []
+glow = ["eframe/glow"]
 wgpu = ["eframe/wgpu"]
 
 [dependencies]
@@ -14,7 +15,7 @@ troy-sunburst.workspace = true
 troy-state.workspace = true
 troy-platform.workspace = true
 egui.workspace = true
-eframe.workspace = true
+eframe = { version = "0.38.1", default-features = false }
 
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 

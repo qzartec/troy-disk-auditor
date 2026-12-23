@@ -21,6 +21,12 @@ pub struct ScanProgress {
     pub files_per_sec: f64,
     pub current_path: String,
     pub restricted_count: u64,
+    /// Optional active protocol/engine mode badge (e.g. `"SSH-exec"`, `"SFTP"`, `"S3-parallel"`).
+    #[serde(default)]
+    pub protocol_mode: Option<String>,
+    /// `true` once the soft node memory cap was reached and trailing small files are folded.
+    #[serde(default)]
+    pub node_cap_reached: bool,
 }
 
 /// Categorized error kind reported over IPC or scanner channels.

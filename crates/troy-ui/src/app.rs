@@ -1,32 +1,49 @@
 //! Root `TroyUiApp`, injectable `UiServices`, keyboard shortcut bridge,
 //! and strict Zero-Waste `RepaintSchedule` enforcement.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use egui::{Context, InputState, Key};
 use troy_model::{MotionPreset, ThemeMode};
 use troy_platform::{
-    DeleteMode, DeletionService, FileManagerBridge, MotionPreferencesProvider, PreviewProvider,
-    SystemPathsPolicy, TrashProvider, VolumeMonitor,
+    export_collector_to_xlsx, BackupSourceItem, DeleteMode, DeletionService, FileManagerBridge,
+    MotionPreferencesProvider, PreviewProvider, SystemPathsPolicy, TaskQueueManager, TrashProvider,
+    VolumeMonitor,
 };
 use troy_state::{
     map_shortcut, AppState, KeyCode, Modifiers, RepaintSchedule, ShortcutAction, ShortcutEffect,
     ToastMessage,
 };
 
-use crate::chrome::{show_quick_preview, show_toast_and_error, show_toolbar, ChromeAction};
-use crate::collector::{show_collector, CollectorAction};
-use crate::overview::{overview_with_intro, OverviewAction};
-use crate::scanning::{show_scanning, ScanningAction};
-use crate::sidebar::{show_sidebar_with_policy, SidebarAction};
+use crate::backup_ui::{
+    show_backup_dialog_with_host, show_cancel_all_confirm_dialog_with_strings,
+    show_task_queue_overlay_positioned_with_strings, BackupDialogOutcome, BackupDialogState,
+    CancelAllConfirmOutcome, OwnerFilterAction, TaskQueueAction,
+};
+use crate::chrome::{
+    show_quick_preview_with_strings, show_toast_and_error_with_strings, show_toolbar_with_config,
+    ChromeAction,
+};
+use crate::collector::{
+    show_collector_with_strings, show_delete_confirm_dialog_with_strings, CollectorAction,
+    DeleteConfirmOutcome,
+};
+use crate::host::{RemoteDestinationSelection, TroyUiHostConfig};
+use crate::overview::{
+    overview_with_intro, show_network_folder_dialog, NetworkFolderConnectFn,
+    NetworkFolderDialogOutcome, NetworkFolderDialogState, OverviewAction,
+};
+use crate::scanning::{show_scanning_with_config, ScanningAction};
+use crate::sidebar::{show_sidebar_with_policy_and_strings, SidebarAction};
 use crate::sunburst_view::{SunburstAction, SunburstRenderer};
 use crate::theme::{apply_theme, resolve_palette};
 
 /// Injectable platform services powering [`TroyUiApp`] (100% mockable in tests).
 pub struct UiServices {
-    pub policy: Box<dyn SystemPathsPolicy>,
+    pub policy: Arc<dyn SystemPathsPolicy>,
     pub deletion: DeletionService,
-    pub trash: Box<dyn TrashProvider>,
+    pub trash: Arc<dyn TrashProvider>,
     pub volumes: Box<dyn VolumeMonitor>,
     pub file_manager: Box<dyn FileManagerBridge>,
     pub preview: Box<dyn PreviewProvider>,
@@ -35,6 +52,17 @@ pub struct UiServices {
 
 /// Callback hook allowing host apps (`troy-app`) to start real scans on demand.
 pub type ScanRequestCallback = Box<dyn FnMut(PathBuf, String, bool, bool)>;
+/// Callback hook for picking a save destination for `.xlsx` exports.
+pub type PickSaveXlsxCallback = Box<dyn FnMut(&str) -> Option<PathBuf>>;
+/// Callback hook invoked when the preferred backup destination directory changes.
+pub type BackupDirChangeCallback = Box<dyn FnMut(Option<&Path>)>;
+/// Callback hook invoked when the user drags the Task Queue overlay to a new screen position.
+pub type TaskQueuePosChangeCallback = Box<dyn FnMut(Option<[f32; 2]>)>;
+/// Callback hook invoked in embedded mode when the user clicks "Stop & Show Collected".
+pub type StopAndShowPartialCallback = Box<dyn FnMut(u64)>;
+/// Callback hook invoked when the user confirms a Backup targeting a host saved connection.
+pub type RemoteBackupConfirmCallback =
+    Box<dyn FnMut(troy_platform::BackupRequest, RemoteDestinationSelection)>;
 
 /// Top-level Luminous Precision UI application wrapping [`AppState`],
 /// [`UiServices`], and the cached [`SunburstRenderer`].
@@ -42,12 +70,31 @@ pub struct TroyUiApp {
     pub state: AppState,
     pub services: UiServices,
     pub sunburst: SunburstRenderer,
+    pub host_config: TroyUiHostConfig,
     pub last_schedule: RepaintSchedule,
     pub delete_mode: DeleteMode,
     pub system_dark: bool,
     pub on_scan_request: Option<ScanRequestCallback>,
+    pub on_navigate_parent: Option<Box<dyn FnMut()>>,
+    pub on_navigate_root: Option<Box<dyn FnMut()>>,
+    pub on_stop_and_show_partial: Option<StopAndShowPartialCallback>,
+    pub on_request_index_owners: Option<Box<dyn FnMut()>>,
+    pub on_remote_backup_confirm: Option<RemoteBackupConfirmCallback>,
     pub pick_folder: Option<Box<dyn FnMut() -> Option<PathBuf>>>,
+    pub connect_network_folder: Option<NetworkFolderConnectFn>,
+    pub pick_save_xlsx: Option<PickSaveXlsxCallback>,
     pub on_theme_change: Option<Box<dyn FnMut(ThemeMode)>>,
+    pub last_backup_dir: Option<PathBuf>,
+    pub on_backup_dir_change: Option<BackupDirChangeCallback>,
+    pub task_queue_pos: Option<[f32; 2]>,
+    pub on_task_queue_pos_change: Option<TaskQueuePosChangeCallback>,
+    pub backup_dialog: Option<BackupDialogState>,
+    pub network_folder_dialog: Option<NetworkFolderDialogState>,
+    pub last_network_folder: Option<String>,
+    pub confirm_delete_dialog: bool,
+    pub confirm_cancel_all_paused: Option<Vec<u64>>,
+    pub task_queue: Option<TaskQueueManager>,
+    pub task_queue_expanded: bool,
     overview_progress: f32,
 }
 
@@ -62,14 +109,50 @@ impl TroyUiApp {
             state,
             services,
             sunburst: SunburstRenderer::new(),
+            host_config: TroyUiHostConfig::default(),
             last_schedule: RepaintSchedule::None,
             delete_mode: DeleteMode::Permanent,
             system_dark: true,
             on_scan_request: None,
+            on_navigate_parent: None,
+            on_navigate_root: None,
+            on_stop_and_show_partial: None,
+            on_request_index_owners: None,
+            on_remote_backup_confirm: None,
             pick_folder: None,
+            connect_network_folder: None,
+            pick_save_xlsx: None,
             on_theme_change: None,
+            last_backup_dir: None,
+            on_backup_dir_change: None,
+            task_queue_pos: None,
+            on_task_queue_pos_change: None,
+            backup_dialog: None,
+            network_folder_dialog: None,
+            last_network_folder: None,
+            confirm_delete_dialog: false,
+            confirm_cancel_all_paused: None,
+            task_queue: None,
+            task_queue_expanded: true,
             overview_progress: 0.0,
         }
+    }
+
+    /// Lazily initializes and returns the asynchronous background [`TaskQueueManager`].
+    pub fn ensure_task_queue(&mut self) -> &TaskQueueManager {
+        self.task_queue.get_or_insert_with(TaskQueueManager::new)
+    }
+
+    /// Lazily initializes [`TaskQueueManager`] and wires direct background repaint wakeup to `ctx`.
+    fn ensure_task_queue_with_ctx(&mut self, ctx: &Context) -> &TaskQueueManager {
+        self.task_queue.get_or_insert_with(|| {
+            let mgr = TaskQueueManager::new();
+            let wake_ctx = ctx.clone();
+            mgr.set_repaint_callback(Arc::new(move || {
+                wake_ctx.request_repaint();
+            }));
+            mgr
+        })
     }
 
     /// Creates a new `TroyUiApp` with an explicit motion preset override.
@@ -87,39 +170,67 @@ impl TroyUiApp {
         let was_countdown = self.state.collector.is_countdown_active();
         let mut schedule = self.state.tick(dt_sec);
 
-        // Execute deletion if the 5-second Orbital Fuse countdown just hit 0.0.
+        // Enqueue asynchronous transactional deletion if the 10-second Orbital Fuse countdown just hit 0.0.
         if was_countdown
             && !self.state.collector.is_countdown_active()
             && !self.state.collector.delete_cancelled_flash()
             && !self.state.collector.is_empty()
         {
-            self.state.execute_staged_deletion(
-                self.delete_mode,
-                self.services.policy.as_ref(),
-                self.services.trash.as_ref(),
-                &self.services.deletion,
-            );
+            let items = self.state.collector.staged_paths_with_sizes();
+            let mode = self.delete_mode;
+            let policy = Arc::clone(&self.services.policy);
+            let trash = Arc::clone(&self.services.trash);
+            let task_id = self
+                .ensure_task_queue_with_ctx(&ctx)
+                .enqueue_delete(items, mode, policy, trash);
+            self.state.collector.lock_entries_for_task(task_id);
+            self.state.clock.motion.set_rolling_bytes(0.0);
+            self.task_queue_expanded = true;
+            schedule = schedule.merge(RepaintSchedule::Immediate);
+        }
+
+        // Apply any completed asynchronous delete batches to the in-memory ScanTree & Collector.
+        let completed_deletes = self
+            .task_queue
+            .as_ref()
+            .map(TaskQueueManager::poll_completed_deletes)
+            .unwrap_or_default();
+        if !completed_deletes.is_empty() {
+            for report in completed_deletes {
+                self.state.apply_delete_report(&report);
+            }
             self.state
                 .clock
                 .motion
                 .set_rolling_bytes(self.state.collector.summary().total_allocated_bytes as f64);
+            schedule = schedule.merge(RepaintSchedule::Immediate);
         }
 
-        // Dispatch keyboard shortcuts from egui input state.
-        let shortcuts = ctx.input(extract_shortcuts);
-        for action in shortcuts {
-            if self.state.collector.is_countdown_active() && action != ShortcutAction::CancelAction
-            {
-                continue;
+        // Dispatch keyboard shortcuts from egui input state (skip when typing in text fields).
+        if !ctx.egui_wants_keyboard_input()
+            && self.backup_dialog.is_none()
+            && self.network_folder_dialog.is_none()
+            && !self.confirm_delete_dialog
+            && self.confirm_cancel_all_paused.is_none()
+        {
+            let shortcuts = ctx.input(extract_shortcuts);
+            for action in shortcuts {
+                if self.state.collector.is_countdown_active()
+                    && action != ShortcutAction::CancelAction
+                {
+                    continue;
+                }
+                self.handle_shortcut(action);
             }
-            self.handle_shortcut(action);
         }
 
         if let Some(theme) = ctx.system_theme() {
             self.system_dark = theme == egui::Theme::Dark;
         }
         let is_admin = self.state.tree.as_ref().is_some_and(|t| t.is_admin);
-        let palette = resolve_palette(self.state.theme_mode, is_admin, self.system_dark);
+        let palette = self.host_config.theme_override.unwrap_or_else(|| {
+            resolve_palette(self.state.theme_mode, is_admin, self.system_dark)
+        });
         apply_theme(&ctx, &palette);
         ui.set_style(ctx.global_style());
         let preset = self.state.clock.preset();
@@ -154,17 +265,24 @@ impl TroyUiApp {
             .inner_margin(egui::Margin::symmetric(20, 10));
 
         let mut chrome_actions = Vec::new();
+        let mut owner_actions = Vec::new();
         let mut overview_actions = Vec::new();
         let mut scanning_actions = Vec::new();
         let mut sunburst_actions = Vec::new();
         let mut sidebar_actions = Vec::new();
         let mut collector_actions = Vec::new();
+        let mut task_actions = Vec::new();
 
         egui::Panel::top("troy_toolbar")
             .show_separator_line(false)
             .frame(panel_frame)
             .show(ui, |ui| {
-                chrome_actions.extend(show_toolbar(ui, &self.state, &palette));
+                chrome_actions.extend(show_toolbar_with_config(
+                    ui,
+                    &self.state,
+                    &palette,
+                    &self.host_config,
+                ));
             });
 
         if in_map {
@@ -172,7 +290,12 @@ impl TroyUiApp {
                 .show_separator_line(false)
                 .frame(panel_frame)
                 .show(ui, |ui| {
-                    collector_actions.extend(show_collector(ui, &self.state, &palette));
+                    collector_actions.extend(show_collector_with_strings(
+                        ui,
+                        &self.state,
+                        &palette,
+                        self.host_config.strings.as_ref(),
+                    ));
                 });
 
             egui::Panel::right("troy_sidebar")
@@ -182,11 +305,12 @@ impl TroyUiApp {
                 .default_size(355.0)
                 .min_size(280.0)
                 .show(ui, |ui| {
-                    sidebar_actions.extend(show_sidebar_with_policy(
+                    sidebar_actions.extend(show_sidebar_with_policy_and_strings(
                         ui,
                         &self.state,
                         &palette,
                         Some(self.services.policy.as_ref()),
+                        self.host_config.strings.as_ref(),
                     ));
                 });
         }
@@ -198,30 +322,244 @@ impl TroyUiApp {
                     .inner_margin(if in_map { 10 } else { 24 }),
             )
             .show(ui, |ui| {
-                chrome_actions.extend(show_toast_and_error(ui, &self.state, &palette));
+                chrome_actions.extend(show_toast_and_error_with_strings(
+                    ui,
+                    &self.state,
+                    &palette,
+                    self.host_config.strings.as_ref(),
+                ));
 
                 if in_map {
-                    sunburst_actions.extend(self.sunburst.show_with_policy(
+                    sunburst_actions.extend(self.sunburst.show_with_policy_and_strings(
                         ui,
                         &self.state,
                         &palette,
                         Some(self.services.policy.as_ref()),
+                        Some(&mut owner_actions),
+                        self.host_config.strings.as_ref(),
                     ));
                 } else if !self.state.active_scans.is_empty() {
-                    scanning_actions.extend(show_scanning(ui, &self.state, &palette));
+                    scanning_actions.extend(show_scanning_with_config(
+                        ui,
+                        &self.state,
+                        &palette,
+                        &self.host_config,
+                    ));
+                } else if self.host_config.embedded_mode {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space((ui.available_height() * 0.35).max(24.0));
+                        ui.label(
+                            egui::RichText::new(
+                                self.host_config.strings.embedded_idle_hint().as_ref(),
+                            )
+                            .color(crate::theme::to_color32(palette.text_secondary)),
+                        );
+                    });
                 } else {
                     overview_actions.extend(overview_with_intro(ui, &self.state, &palette, intro));
                 }
             });
 
-        chrome_actions.extend(show_quick_preview(&ctx, &self.state, &palette));
+        chrome_actions.extend(show_quick_preview_with_strings(
+            &ctx,
+            &self.state,
+            &palette,
+            self.host_config.strings.as_ref(),
+        ));
+
+        // Backup modal dialog (supports local drives, SMB/UNC, and host saved connections)
+        if let Some(mut dialog) = self.backup_dialog.take() {
+            let res = show_backup_dialog_with_host(
+                &ctx,
+                &mut dialog,
+                self.state.size_unit,
+                &palette,
+                &mut self.pick_folder,
+                self.connect_network_folder.as_ref(),
+                &self.host_config,
+            );
+            if dialog.prefilled_dir_missing {
+                dialog.prefilled_dir_missing = false;
+                self.last_backup_dir = None;
+                if let Some(cb) = &mut self.on_backup_dir_change {
+                    cb(None);
+                }
+            }
+            match res {
+                BackupDialogOutcome::KeepOpen => {
+                    if dialog.is_authenticating() {
+                        schedule = schedule.merge(RepaintSchedule::AfterMs(66));
+                    }
+                    self.backup_dialog = Some(dialog);
+                }
+                BackupDialogOutcome::Cancelled => {}
+                BackupDialogOutcome::Confirmed(req) => {
+                    let dest_dir = req.destination_dir.clone();
+                    if !dest_dir.as_os_str().is_empty() {
+                        self.last_backup_dir = Some(dest_dir.clone());
+                        if let Some(cb) = &mut self.on_backup_dir_change {
+                            cb(Some(&dest_dir));
+                        }
+                    }
+                    let task_id = self.ensure_task_queue_with_ctx(&ctx).enqueue_backup(req);
+                    self.state.collector.lock_entries_for_task(task_id);
+                    self.state.clock.motion.set_rolling_bytes(0.0);
+                    self.task_queue_expanded = true;
+                    let msg = self.host_config.strings.toast_backup_queued().into_owned();
+                    self.state.set_toast(ToastMessage::info(msg));
+                    schedule = schedule.merge(RepaintSchedule::Immediate);
+                }
+                BackupDialogOutcome::ConfirmedRemote {
+                    request,
+                    destination,
+                } => {
+                    if let Some(cb) = &mut self.on_remote_backup_confirm {
+                        cb(request, destination);
+                    }
+                    self.task_queue_expanded = true;
+                    let msg = self.host_config.strings.toast_backup_queued().into_owned();
+                    self.state.set_toast(ToastMessage::info(msg));
+                    schedule = schedule.merge(RepaintSchedule::Immediate);
+                }
+            }
+        }
+
+        // Local / Network Folder path modal dialog (with SMB username/password authentication)
+        if let Some(mut dialog) = self.network_folder_dialog.take() {
+            match show_network_folder_dialog(
+                &ctx,
+                &mut dialog,
+                &palette,
+                &mut self.pick_folder,
+                self.connect_network_folder.as_ref(),
+            ) {
+                NetworkFolderDialogOutcome::KeepOpen => {
+                    if dialog.is_connecting() {
+                        schedule = schedule.merge(RepaintSchedule::AfterMs(66));
+                    }
+                    self.network_folder_dialog = Some(dialog);
+                }
+                NetworkFolderDialogOutcome::Cancelled => {
+                    schedule = schedule.merge(RepaintSchedule::Immediate);
+                }
+                NetworkFolderDialogOutcome::Confirmed(path) => {
+                    self.last_network_folder = Some(path.to_string_lossy().into_owned());
+                    overview_actions.push(OverviewAction::DropPaths(vec![path]));
+                    schedule = schedule.merge(RepaintSchedule::Immediate);
+                }
+            }
+        }
+
+        // Delete confirmation modal dialog
+        if self.confirm_delete_dialog {
+            if !in_map
+                || self.state.collector.is_empty()
+                || self.state.collector.is_countdown_active()
+            {
+                self.confirm_delete_dialog = false;
+            } else {
+                match show_delete_confirm_dialog_with_strings(
+                    &ctx,
+                    &self.state,
+                    self.delete_mode,
+                    &palette,
+                    self.host_config.strings.as_ref(),
+                ) {
+                    DeleteConfirmOutcome::KeepOpen => {}
+                    DeleteConfirmOutcome::Cancelled => {
+                        self.confirm_delete_dialog = false;
+                        schedule = schedule.merge(RepaintSchedule::Immediate);
+                    }
+                    DeleteConfirmOutcome::Confirmed => {
+                        self.confirm_delete_dialog = false;
+                        self.state.collector.start_delete_countdown();
+                        schedule = schedule.merge(RepaintSchedule::Immediate);
+                    }
+                }
+            }
+        }
+
+        // Cancel All Tasks confirmation modal dialog (tasks remain paused until user decides)
+        if let Some(paused_ids) = self.confirm_cancel_all_paused.take() {
+            let active_count = self
+                .task_queue
+                .as_ref()
+                .map(|m| {
+                    m.snapshot()
+                        .tasks
+                        .iter()
+                        .filter(|t| t.status.is_active_or_queued())
+                        .count()
+                })
+                .unwrap_or(0);
+            if active_count == 0 {
+                // All tasks already finished before user responded.
+            } else {
+                match show_cancel_all_confirm_dialog_with_strings(
+                    &ctx,
+                    active_count,
+                    &palette,
+                    self.host_config.strings.as_ref(),
+                ) {
+                    CancelAllConfirmOutcome::KeepOpen => {
+                        self.confirm_cancel_all_paused = Some(paused_ids);
+                    }
+                    CancelAllConfirmOutcome::ContinueTasks => {
+                        if let Some(ref mgr) = self.task_queue {
+                            mgr.resume_tasks(&paused_ids);
+                        }
+                        schedule = schedule.merge(RepaintSchedule::Immediate);
+                    }
+                    CancelAllConfirmOutcome::ConfirmCancelAll => {
+                        if let Some(ref mgr) = self.task_queue {
+                            mgr.cancel_all_active();
+                        }
+                        schedule = schedule.merge(RepaintSchedule::Immediate);
+                    }
+                }
+            }
+        }
+
+        // Bottom-right asynchronous Task Queue progress overlay
+        if let Some(ref mgr) = self.task_queue {
+            let snap = mgr.snapshot();
+            let active_ids: Vec<u64> = snap
+                .tasks
+                .iter()
+                .filter(|t| !t.status.is_terminal())
+                .map(|t| t.id)
+                .collect();
+            self.state.collector.retain_in_flight_tasks(&active_ids);
+            if snap.has_any() {
+                let mut pos_changed = false;
+                task_actions.extend(show_task_queue_overlay_positioned_with_strings(
+                    &ctx,
+                    &snap,
+                    self.state.size_unit,
+                    &palette,
+                    &mut self.task_queue_pos,
+                    &mut pos_changed,
+                    self.host_config.strings.as_ref(),
+                ));
+                if pos_changed {
+                    if let Some(cb) = &mut self.on_task_queue_pos_change {
+                        cb(self.task_queue_pos);
+                    }
+                }
+                if snap.has_running() {
+                    schedule = schedule.merge(RepaintSchedule::AfterMs(66));
+                }
+            }
+        }
 
         if !(chrome_actions.is_empty()
+            && owner_actions.is_empty()
             && overview_actions.is_empty()
             && scanning_actions.is_empty()
             && sunburst_actions.is_empty()
             && sidebar_actions.is_empty()
-            && collector_actions.is_empty())
+            && collector_actions.is_empty()
+            && task_actions.is_empty())
         {
             schedule = schedule.merge(RepaintSchedule::Immediate);
         }
@@ -236,11 +574,13 @@ impl TroyUiApp {
             sunburst_actions.clear();
         }
         self.apply_chrome_actions(chrome_actions);
+        self.apply_owner_actions(owner_actions);
         self.apply_overview_actions(overview_actions);
         self.apply_scanning_actions(scanning_actions);
         self.apply_sunburst_actions(sunburst_actions);
         self.apply_sidebar_actions(sidebar_actions);
         self.apply_collector_actions(collector_actions);
+        self.apply_task_queue_actions(task_actions);
 
         self.last_schedule = schedule;
         schedule
@@ -262,6 +602,12 @@ impl TroyUiApp {
     }
 
     fn handle_shortcut(&mut self, action: ShortcutAction) {
+        if action == ShortcutAction::TriggerDelete {
+            if !self.state.collector.is_empty() && !self.state.collector.is_countdown_active() {
+                self.confirm_delete_dialog = true;
+            }
+            return;
+        }
         let effect = self.state.apply_shortcut(action);
         match effect {
             ShortcutEffect::NeedsQuickPreview => {
@@ -313,7 +659,24 @@ impl TroyUiApp {
     fn apply_chrome_actions(&mut self, actions: Vec<ChromeAction>) {
         for act in actions {
             match act {
-                ChromeAction::ReturnToOverview => self.state.return_to_overview(),
+                ChromeAction::ReturnToOverview => {
+                    if !self.host_config.embedded_mode {
+                        self.state.return_to_overview();
+                    }
+                }
+                ChromeAction::StepUp => {
+                    self.state.step_up();
+                }
+                ChromeAction::NavigateParent => {
+                    if let Some(cb) = &mut self.on_navigate_parent {
+                        cb();
+                    }
+                }
+                ChromeAction::NavigateRoot => {
+                    if let Some(cb) = &mut self.on_navigate_root {
+                        cb();
+                    }
+                }
                 ChromeAction::GoBack => {
                     self.state.go_back();
                 }
@@ -377,9 +740,15 @@ impl TroyUiApp {
                             ])]);
                         }
                     } else {
-                        self.state
-                            .set_toast(ToastMessage::info("Drop a folder here to scan it"));
+                        self.network_folder_dialog = Some(NetworkFolderDialogState::with_path(
+                            self.last_network_folder.clone().unwrap_or_default(),
+                        ));
                     }
+                }
+                OverviewAction::OpenNetworkFolderDialog => {
+                    self.network_folder_dialog = Some(NetworkFolderDialogState::with_path(
+                        self.last_network_folder.clone().unwrap_or_default(),
+                    ));
                 }
                 OverviewAction::RevealPath(path) => {
                     if let Err(err) = self.services.file_manager.reveal_in_file_manager(&path) {
@@ -417,8 +786,18 @@ impl TroyUiApp {
 
     fn apply_scanning_actions(&mut self, actions: Vec<ScanningAction>) {
         for act in actions {
-            let ScanningAction::Cancel(id) = act;
-            self.state.cancel_scan(id);
+            match act {
+                ScanningAction::Cancel(id) => {
+                    self.state.cancel_scan(id);
+                }
+                ScanningAction::StopAndShowPartial(id) => {
+                    if let Some(cb) = &mut self.on_stop_and_show_partial {
+                        cb(id);
+                    } else {
+                        self.state.cancel_scan(id);
+                    }
+                }
+            }
         }
     }
 
@@ -544,6 +923,42 @@ impl TroyUiApp {
         }
     }
 
+    fn apply_owner_actions(&mut self, actions: Vec<OwnerFilterAction>) {
+        for act in actions {
+            match act {
+                OwnerFilterAction::ToggleOwner(idx) => self.state.toggle_owner(idx),
+                OwnerFilterAction::SelectAll => self.state.select_all_owners(),
+                OwnerFilterAction::ClearAll => self.state.clear_all_owners(),
+                OwnerFilterAction::RequestIndexOwners => {
+                    if let Some(cb) = &mut self.on_request_index_owners {
+                        cb();
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_task_queue_actions(&mut self, actions: Vec<TaskQueueAction>) {
+        let Some(ref mgr) = self.task_queue else {
+            return;
+        };
+        for act in actions {
+            match act {
+                TaskQueueAction::Pause(id) => mgr.pause_task(id),
+                TaskQueueAction::Resume(id) => mgr.resume_task(id),
+                TaskQueueAction::Retry(id) => mgr.retry_task(id),
+                TaskQueueAction::SkipFile(id) => mgr.skip_failed_file(id),
+                TaskQueueAction::Cancel(id) => mgr.cancel_task(id),
+                TaskQueueAction::RequestCancelAll => {
+                    let paused_ids = mgr.pause_all_active();
+                    self.confirm_cancel_all_paused = Some(paused_ids);
+                }
+                TaskQueueAction::Dismiss(id) => mgr.dismiss_task(id),
+                TaskQueueAction::DismissCompleted => mgr.dismiss_completed(),
+            }
+        }
+    }
+
     fn apply_collector_actions(&mut self, actions: Vec<CollectorAction>) {
         for act in actions {
             match act {
@@ -561,16 +976,78 @@ impl TroyUiApp {
                         .open_quick_preview(id, self.services.preview.as_ref());
                 }
                 CollectorAction::Clear => {
+                    self.confirm_delete_dialog = false;
                     self.state.collector.clear();
                     self.state.clock.motion.set_rolling_bytes(0.0);
                 }
                 CollectorAction::StartDelete => {
-                    self.state.collector.start_delete_countdown();
+                    if !self.state.collector.is_empty()
+                        && !self.state.collector.is_countdown_active()
+                    {
+                        self.confirm_delete_dialog = true;
+                    }
                 }
                 CollectorAction::CancelDelete => {
+                    self.confirm_delete_dialog = false;
                     if self.state.collector.cancel_delete() {
                         self.state
                             .set_toast(ToastMessage::info("Deletion cancelled"));
+                    }
+                }
+                CollectorAction::SetSearchQuery(q) => {
+                    self.state.collector.search_query = q;
+                }
+                CollectorAction::ToggleSort(col) => {
+                    self.state.collector.toggle_sort(col);
+                }
+                CollectorAction::ExportXlsx => {
+                    let entries: Vec<_> = self
+                        .state
+                        .collector
+                        .filtered_sorted_entries()
+                        .into_iter()
+                        .cloned()
+                        .collect();
+                    if entries.is_empty() {
+                        self.state
+                            .set_toast(ToastMessage::info("No items to export"));
+                        continue;
+                    }
+                    let default_name = "troy_collector_export.xlsx";
+                    let out_path = self
+                        .pick_save_xlsx
+                        .as_mut()
+                        .and_then(|pick| pick(default_name));
+                    if let Some(path) = out_path {
+                        match export_collector_to_xlsx(&entries, self.state.size_unit, &path) {
+                            Ok(()) => {
+                                self.state.set_toast(ToastMessage::info(format!(
+                                    "Exported {} item(s) to {}",
+                                    entries.len(),
+                                    path.display()
+                                )));
+                            }
+                            Err(err) => {
+                                self.state.set_toast(ToastMessage::error(err));
+                            }
+                        }
+                    }
+                }
+                CollectorAction::OpenBackupDialog => {
+                    if !self.state.collector.is_empty() {
+                        let sources: Vec<BackupSourceItem> = self
+                            .state
+                            .collector
+                            .entries()
+                            .iter()
+                            .map(BackupSourceItem::from)
+                            .collect();
+                        let mut dialog = BackupDialogState::from_sources(sources);
+                        if let Some(ref dir) = self.last_backup_dir {
+                            dialog.destination_dir = dir.to_string_lossy().into_owned();
+                            dialog.prefilled_from_saved = true;
+                        }
+                        self.backup_dialog = Some(dialog);
                     }
                 }
             }

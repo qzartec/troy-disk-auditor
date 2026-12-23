@@ -3,6 +3,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::thread;
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -54,7 +58,15 @@ pub struct HeadlessScanSummary {
 pub enum ScanWorkerMessage {
     Event(ScanStreamEvent),
     PathWarning(String),
-    Completed { session_id: u64, tree: ScanTree },
+    Completed {
+        session_id: u64,
+        tree: ScanTree,
+    },
+    OwnersIndexed {
+        tree_revision: u64,
+        owners: Vec<String>,
+        node_owners: Vec<u16>,
+    },
 }
 
 /// Returns the list of compiled-in cloud providers.
@@ -227,9 +239,9 @@ pub fn build_native_options() -> eframe::NativeOptions {
 #[must_use]
 pub fn build_os_services() -> UiServices {
     UiServices {
-        policy: Box::new(OsSystemPathsPolicy::current()),
+        policy: Arc::new(OsSystemPathsPolicy::current()),
         deletion: DeletionService::new(),
-        trash: Box::new(OsTrashProvider),
+        trash: Arc::new(OsTrashProvider),
         volumes: Box::new(OsVolumeMonitor),
         file_manager: Box::new(OsFileManagerBridge),
         preview: Box::new(OsPreviewProvider),
@@ -254,6 +266,7 @@ pub struct AppRuntime {
     active_hdd_disks: HashMap<String, u64>,
     session_hdd_disk: HashMap<u64, String>,
     hdd_wait_queues: HashMap<String, VecDeque<PendingHddScan>>,
+    owner_cancel: Option<(u64, Arc<AtomicBool>)>,
     last_frame_instant: std::time::Instant,
 }
 
@@ -268,9 +281,46 @@ impl AppRuntime {
             }
         }
         runtime.ui.on_theme_change = Some(Box::new(|mode| {
-            let _ = crate::preferences::save_theme_preference(mode);
+            thread::spawn(move || {
+                let _ = crate::preferences::save_theme_preference(mode);
+            });
         }));
-        runtime.ui.pick_folder = Some(Box::new(|| rfd::FileDialog::new().pick_folder()));
+        if let Some(saved_dir) = crate::preferences::load_backup_dir_preference() {
+            // Keep UNC network backup paths without blocking startup on a synchronous SMB stat.
+            if troy_platform::extract_unc_share_root(&saved_dir).is_some() || saved_dir.is_dir() {
+                runtime.ui.last_backup_dir = Some(saved_dir);
+            } else {
+                thread::spawn(|| {
+                    let _ = crate::preferences::save_backup_dir_preference(None);
+                });
+            }
+        }
+        runtime.ui.on_backup_dir_change = Some(Box::new(|dir| {
+            let owned = dir.map(Path::to_path_buf);
+            thread::spawn(move || {
+                let _ = crate::preferences::save_backup_dir_preference(owned.as_deref());
+            });
+        }));
+        runtime.ui.task_queue_pos = crate::preferences::load_task_queue_pos_preference();
+        runtime.ui.on_task_queue_pos_change = Some(Box::new(|pos| {
+            thread::spawn(move || {
+                let _ = crate::preferences::save_task_queue_pos_preference(pos);
+            });
+        }));
+        runtime.ui.pick_folder = Some(Box::new(|| {
+            rfd::FileDialog::new()
+                .set_title("Select folder to scan (local or network)")
+                .pick_folder()
+        }));
+        runtime.ui.connect_network_folder = Some(Arc::new(|path, user, pass| {
+            troy_platform::connect_network_folder(path, user, pass)
+        }));
+        runtime.ui.pick_save_xlsx = Some(Box::new(|default_name| {
+            rfd::FileDialog::new()
+                .add_filter("Excel Workbook", &["xlsx"])
+                .set_file_name(default_name)
+                .save_file()
+        }));
         if let Some(path) = &config.scan_path {
             let label = path
                 .file_name()
@@ -317,6 +367,7 @@ impl AppRuntime {
             active_hdd_disks: HashMap::new(),
             session_hdd_disk: HashMap::new(),
             hdd_wait_queues: HashMap::new(),
+            owner_cancel: None,
             last_frame_instant: std::time::Instant::now(),
         }
     }
@@ -332,6 +383,7 @@ impl AppRuntime {
         is_admin: bool,
         is_hdd_queued: bool,
     ) -> u64 {
+        self.stop_owner_indexing();
         let probe = OsDeviceProbe;
         let hdd_disk_id = if ScanScheduler::is_sequential_media(probe.probe_media_type(&path)) {
             Some(probe.physical_disk_id(&path))
@@ -475,12 +527,68 @@ impl AppRuntime {
                         .is_some_and(|t| t.is_cancelled());
                     self.release_hdd_slot(session_id);
                     if !was_cancelled {
+                        self.stop_owner_indexing();
+                        let media = OsDeviceProbe.probe_media_type(&tree.root_path);
                         self.ui.state.complete_scan_with_tree(session_id, tree);
+                        // Defer per-file remote security descriptor queries over Network/Cloud shares.
+                        self.ui.state.owner_indexing =
+                            troy_platform::should_auto_index_owners(media);
+                    }
+                }
+                ScanWorkerMessage::OwnersIndexed {
+                    tree_revision,
+                    owners,
+                    node_owners,
+                } => {
+                    if self
+                        .owner_cancel
+                        .as_ref()
+                        .is_some_and(|(rev, _)| *rev == tree_revision)
+                    {
+                        self.owner_cancel = None;
+                        if self.ui.state.tree_revision == tree_revision {
+                            self.ui.state.install_tree_owners(owners, node_owners);
+                        }
                     }
                 }
             }
         }
+        self.sync_owner_indexing();
         count
+    }
+
+    fn stop_owner_indexing(&mut self) {
+        if let Some((_, cancel)) = self.owner_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+
+    // Owner lookup opens individual files. Give directory enumeration priority,
+    // and only index the final visible tree after concurrent scans settle.
+    fn sync_owner_indexing(&mut self) {
+        if !self.ui.state.owner_indexing || !self.ui.state.active_scans.is_empty() {
+            self.stop_owner_indexing();
+            return;
+        }
+        if self.owner_cancel.is_some() {
+            return;
+        }
+        let Some(tree) = self.ui.state.tree.clone() else {
+            return;
+        };
+        let tree_revision = self.ui.state.tree_revision;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.owner_cancel = Some((tree_revision, Arc::clone(&cancel)));
+        let tx = self.scan_tx.clone();
+        thread::spawn(move || {
+            if let Some((owners, node_owners)) = troy_platform::index_tree_owners(&tree, &cancel) {
+                let _ = tx.send(ScanWorkerMessage::OwnersIndexed {
+                    tree_revision,
+                    owners,
+                    node_owners,
+                });
+            }
+        });
     }
 
     /// Applies a [`RepaintSchedule`] to an `egui::Context`.
@@ -506,6 +614,9 @@ impl AppRuntime {
 
         let _ = self.poll_scan_events();
         let schedule = self.ui.render_ui(ui, dt);
+        if self.ui.state.tree.is_none() {
+            self.stop_owner_indexing();
+        }
         let cancelled_ids: Vec<u64> = self
             .active_tokens
             .iter()

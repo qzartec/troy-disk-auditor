@@ -163,9 +163,36 @@ impl SunburstLayout {
         is_admin: bool,
         config: SunburstConfig,
     ) -> Self {
+        Self::compute_filtered(
+            tree, root_id, center, max_radius, palette, is_admin, config, None,
+        )
+    }
+
+    /// Computes the sunburst layout with optional per-node filtered byte weights
+    /// (e.g. from the Owner multi-filter). When `filtered_bytes` is `None`, uses
+    /// each node's full `allocated_bytes`.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_filtered(
+        tree: &ScanTree,
+        root_id: NodeId,
+        center: Point2,
+        max_radius: f32,
+        palette: &ThemePalette,
+        is_admin: bool,
+        config: SunburstConfig,
+        filtered_bytes: Option<&[u64]>,
+    ) -> Self {
+        let node_bytes = |id: NodeId| -> u64 {
+            if let Some(fb) = filtered_bytes {
+                fb.get(id.index()).copied().unwrap_or(0)
+            } else {
+                tree.node(id).map_or(0, |n| n.allocated_bytes)
+            }
+        };
         let max_radius = max_radius.max(0.0);
         let inner_radius = max_radius * config.inner_radius_ratio.clamp(0.05, 0.8);
-        let total_bytes = tree.node(root_id).map_or(0, |n| n.allocated_bytes);
+        let total_bytes = node_bytes(root_id);
 
         if config.max_rings == 0
             || max_radius <= inner_radius
@@ -212,19 +239,22 @@ impl SunburstLayout {
                 continue;
             }
 
-            let children: Vec<NodeId> = tree
-                .sorted_children(frame.parent_id)
-                .into_iter()
-                .filter(|&cid| tree.node(cid).is_some_and(|n| n.allocated_bytes > 0))
+            let mut children: Vec<NodeId> = tree
+                .children(frame.parent_id)
+                .filter(|&cid| node_bytes(cid) > 0)
                 .collect();
+            children.sort_by(|&a, &b| {
+                node_bytes(b)
+                    .cmp(&node_bytes(a))
+                    .then_with(|| tree.name(a).cmp(tree.name(b)))
+            });
             if children.is_empty() {
                 continue;
             }
 
             let parent_total: u64 = children
                 .iter()
-                .filter_map(|&cid| tree.node(cid))
-                .map(|n| n.allocated_bytes)
+                .map(|&cid| node_bytes(cid))
                 .fold(0u64, u64::saturating_add);
             if parent_total == 0 {
                 continue;
@@ -250,7 +280,8 @@ impl SunburstLayout {
                 let Some(node) = tree.node(cid) else {
                     continue;
                 };
-                let frac = node.allocated_bytes as f64 / parent_total as f64;
+                let cid_bytes = node_bytes(cid);
+                let frac = cid_bytes as f64 / parent_total as f64;
                 let span = (parent_span as f64 * frac) as f32;
                 let end_angle = cursor_angle + span;
 
@@ -258,7 +289,7 @@ impl SunburstLayout {
                     if small_count == 0 {
                         small_start_angle = cursor_angle;
                     }
-                    small_bytes = small_bytes.saturating_add(node.allocated_bytes);
+                    small_bytes = small_bytes.saturating_add(cid_bytes);
                     small_count = small_count.saturating_add(1);
                     cursor_angle = end_angle;
                     continue;
@@ -307,7 +338,7 @@ impl SunburstLayout {
                         gradient_colors(base_oklch)
                     }
                 };
-                let share_of_root = (node.allocated_bytes as f64 / total_bytes as f64) as f32;
+                let share_of_root = (cid_bytes as f64 / total_bytes as f64) as f32;
 
                 sectors.push(SunburstSector {
                     node_id: Some(cid),
@@ -317,7 +348,7 @@ impl SunburstLayout {
                     end_angle,
                     inner_radius: r_inner,
                     outer_radius: r_outer,
-                    bytes: node.allocated_bytes,
+                    bytes: cid_bytes,
                     share_of_root,
                     kind,
                     file_category,

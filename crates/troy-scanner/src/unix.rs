@@ -207,6 +207,7 @@ mod imp {
     use std::mem::MaybeUninit;
     use std::path::Path;
 
+    use rayon::prelude::*;
     use rustix::fs::{open, statat, statvfs, AtFlags, Mode, OFlags, RawDir};
     use troy_model::DriveMediaType;
 
@@ -215,14 +216,15 @@ mod imp {
         strip_partition_suffix,
     };
     use crate::traits::{
-        CompactDirEntry, DeviceProbe, DirEntryMeta, DirListingBatch, FileIdentity, FsBackend,
-        ScanError, VolumeStats,
+        CompactDirEntry, DeviceProbe, DirEntryMeta, DirListingBatch, DirReadOptions, FileIdentity,
+        FsBackend, MetadataOrder, ScanError, VolumeStats,
     };
 
     const S_IFMT: u32 = 0o170_000;
     const S_IFDIR: u32 = 0o040_000;
     const S_IFLNK: u32 = 0o120_000;
     const GETDENTS_BUF_LEN: usize = 64 * 1024;
+    type ChunkSink<'a> = dyn FnMut(DirListingBatch) -> Result<(), ScanError> + 'a;
 
     thread_local! {
         static RAW_DIR_BUF: RefCell<Vec<MaybeUninit<u8>>> =
@@ -246,6 +248,62 @@ mod imp {
         }
     }
 
+    fn append_stat(dir_fd: &rustix::fd::OwnedFd, raw_name: &CStr, batch: &mut DirListingBatch) {
+        let bytes = raw_name.to_bytes();
+        let name = String::from_utf8_lossy(bytes);
+
+        let st = match statat(dir_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(err) if err == rustix::io::Errno::ACCESS || err == rustix::io::Errno::PERM => {
+                let (name_offset, name_len) = batch.push_name(&name);
+                batch.entries.push(CompactDirEntry {
+                    name_offset,
+                    name_len,
+                    is_dir: true,
+                    is_symlink: false,
+                    is_reparse_point: false,
+                    is_cloud_only: false,
+                    access_denied: true,
+                    allocated_bytes: 0,
+                    logical_bytes: 0,
+                    file_id: None,
+                    dev_id: None,
+                    nlink: 1,
+                });
+                return;
+            }
+            Err(_) => return,
+        };
+
+        let mode_type = (st.st_mode as u32) & S_IFMT;
+        let is_dir = mode_type == S_IFDIR;
+        let is_symlink = mode_type == S_IFLNK;
+        let logical = st.st_size.max(0) as u64;
+        let allocated = if is_symlink {
+            0
+        } else {
+            blocks_to_allocated_bytes(st.st_blocks.max(0) as u64)
+        };
+        let dev = st.st_dev as u64;
+        let ino = st.st_ino as u128;
+        let (name_offset, name_len) = batch.push_name(&name);
+
+        batch.entries.push(CompactDirEntry {
+            name_offset,
+            name_len,
+            is_dir,
+            is_symlink,
+            is_reparse_point: false,
+            is_cloud_only: false,
+            access_denied: false,
+            allocated_bytes: allocated,
+            logical_bytes: logical,
+            file_id: (ino != 0).then(|| FileIdentity::new(dev, ino)),
+            dev_id: Some(dev),
+            nlink: st.st_nlink as u32,
+        });
+    }
+
     /// Real Unix/Linux [`FsBackend`] implemented with `rustix` (`AT_SYMLINK_NOFOLLOW`).
     #[derive(Debug, Default, Clone, Copy)]
     pub struct UnixFsBackend;
@@ -254,6 +312,99 @@ mod imp {
         #[must_use]
         pub const fn new() -> Self {
             Self
+        }
+
+        fn list_directory(
+            path: &Path,
+            options: DirReadOptions,
+            mut on_chunk: Option<&mut ChunkSink<'_>>,
+        ) -> Result<DirListingBatch, ScanError> {
+            const CHUNK: usize = 512;
+            let dir_fd = open(
+                path,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| map_io_err(path, e))?;
+
+            RAW_DIR_BUF.with(|buf_cell| {
+                // While waiting for a parallel stat batch Rayon can run another
+                // directory on this thread. Don't hold a TLS borrow across it.
+                let mut buf = buf_cell.take();
+                buf.resize(GETDENTS_BUF_LEN, MaybeUninit::uninit());
+                let mut batch = DirListingBatch::new();
+                let mut raw_dir = RawDir::new(&dir_fd, buf.as_mut_slice());
+                // Keep the first chunk on the direct path for small SSD folders.
+                // On ext HDDs d_ino is a scheduling hint; statat is authoritative.
+                let mut parallel = false;
+                let mut names = Vec::new();
+                let mut pending = Vec::new();
+                loop {
+                    let next = raw_dir
+                        .next()
+                        .transpose()
+                        .map_err(|e| map_io_err(path, e))?;
+                    if let Some(entry) = &next {
+                        let name = entry.file_name();
+                        if matches!(name.to_bytes(), b"." | b"..") {
+                            continue;
+                        }
+                        if options.order == MetadataOrder::Inode || parallel {
+                            let start = names.len();
+                            names.extend_from_slice(name.to_bytes_with_nul());
+                            pending.push((entry.ino(), start..names.len()));
+                            if pending.len() < if parallel { CHUNK * 4 } else { CHUNK } {
+                                continue;
+                            }
+                        } else {
+                            append_stat(&dir_fd, name, &mut batch);
+                        }
+                    }
+
+                    if parallel && pending.len() > CHUNK {
+                        // Use the current scanner pool, preserving directory
+                        // order and bounding the extra work to four chunks.
+                        let chunks: Vec<_> = pending
+                            .par_chunks(CHUNK)
+                            .map(|group| {
+                                let mut part = DirListingBatch::with_capacity(group.len(), 0);
+                                for (_, range) in group {
+                                    let name = CStr::from_bytes_with_nul(&names[range.clone()])
+                                        .expect("copied CStr");
+                                    append_stat(&dir_fd, name, &mut part);
+                                }
+                                part
+                            })
+                            .collect();
+                        let send = on_chunk.as_mut().expect("parallel scan has a chunk sink");
+                        for part in chunks {
+                            send(part)?;
+                        }
+                        pending.clear();
+                        names.clear();
+                    } else if !pending.is_empty() {
+                        if options.order == MetadataOrder::Inode {
+                            pending.sort_unstable_by_key(|(ino, _)| *ino);
+                        }
+                        for (_, range) in pending.drain(..) {
+                            let name =
+                                CStr::from_bytes_with_nul(&names[range]).expect("copied CStr");
+                            append_stat(&dir_fd, name, &mut batch);
+                        }
+                        names.clear();
+                    }
+                    if next.is_none() {
+                        buf_cell.replace(buf);
+                        return Ok(batch);
+                    }
+                    if batch.entries.len() >= CHUNK {
+                        if let Some(send) = &mut on_chunk {
+                            send(std::mem::take(&mut batch))?;
+                            parallel = options.parallel_stat;
+                        }
+                    }
+                }
+            })
         }
     }
 
@@ -264,83 +415,33 @@ mod imp {
         }
 
         fn read_dir_batch(&self, path: &Path) -> Result<DirListingBatch, ScanError> {
-            let dir_fd = open(
-                path,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|e| map_io_err(path, e))?;
+            Self::list_directory(path, DirReadOptions::default(), None)
+        }
 
-            RAW_DIR_BUF.with(|buf_cell| {
-                let mut buf = buf_cell.borrow_mut();
-                let mut batch = DirListingBatch::new();
-                let mut raw_dir = RawDir::new(&dir_fd, buf.as_mut_slice());
-                while let Some(item) = raw_dir.next() {
-                    let entry = item.map_err(|e| map_io_err(path, e))?;
-                    let raw_name: &CStr = entry.file_name();
-                    let bytes = raw_name.to_bytes();
-                    if bytes == b"." || bytes == b".." {
-                        continue;
-                    }
-                    let name = String::from_utf8_lossy(bytes);
-
-                    let st = match statat(&dir_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW) {
-                        Ok(st) => st,
-                        Err(err)
-                            if err == rustix::io::Errno::ACCESS
-                                || err == rustix::io::Errno::PERM =>
-                        {
-                            let (name_offset, name_len) = batch.push_name(&name);
-                            batch.entries.push(CompactDirEntry {
-                                name_offset,
-                                name_len,
-                                is_dir: true,
-                                is_symlink: false,
-                                is_reparse_point: false,
-                                is_cloud_only: false,
-                                access_denied: true,
-                                allocated_bytes: 0,
-                                logical_bytes: 0,
-                                file_id: None,
-                                dev_id: None,
-                                nlink: 1,
-                            });
-                            continue;
-                        }
-                        Err(_) => continue,
-                    };
-
-                    let mode_type = (st.st_mode as u32) & S_IFMT;
-                    let is_dir = mode_type == S_IFDIR;
-                    let is_symlink = mode_type == S_IFLNK;
-                    let logical = st.st_size.max(0) as u64;
-                    let allocated = if is_symlink {
-                        0
-                    } else {
-                        blocks_to_allocated_bytes(st.st_blocks.max(0) as u64)
-                    };
-                    let dev = st.st_dev as u64;
-                    let ino = st.st_ino as u128;
-                    let (name_offset, name_len) = batch.push_name(&name);
-
-                    batch.entries.push(CompactDirEntry {
-                        name_offset,
-                        name_len,
-                        is_dir,
-                        is_symlink,
-                        is_reparse_point: false,
-                        is_cloud_only: false,
-                        access_denied: false,
-                        allocated_bytes: allocated,
-                        logical_bytes: logical,
-                        file_id: Some(FileIdentity::new(dev, ino)),
-                        dev_id: Some(dev),
-                        nlink: st.st_nlink as u32,
-                    });
+        fn read_options(&self, root: &DirEntryMeta, media: DriveMediaType) -> DirReadOptions {
+            // ext2, ext3 and ext4 share this magic and use block-group inode tables.
+            if media == DriveMediaType::Hdd
+                && rustix::fs::statfs(&root.path).is_ok_and(|fs| fs.f_type == 0xef53)
+            {
+                DirReadOptions {
+                    order: MetadataOrder::Inode,
+                    ..DirReadOptions::default()
                 }
+            } else {
+                DirReadOptions {
+                    parallel_stat: media == DriveMediaType::Ssd,
+                    ..DirReadOptions::default()
+                }
+            }
+        }
 
-                Ok(batch)
-            })
+        fn read_dir_chunked(
+            &self,
+            path: &Path,
+            options: DirReadOptions,
+            on_chunk: &mut ChunkSink<'_>,
+        ) -> Result<DirListingBatch, ScanError> {
+            Self::list_directory(path, options, Some(on_chunk))
         }
 
         fn stat_root(&self, path: &Path) -> Result<DirEntryMeta, ScanError> {
@@ -386,6 +487,12 @@ mod imp {
 
         fn is_virtual_fs_path(&self, path: &Path) -> bool {
             is_linux_virtual_fs(path, None)
+        }
+
+        fn may_have_virtual_children(&self, dir: &Path) -> bool {
+            // The virtual prefixes are all directly under /. Outside them,
+            // no descendant can match, so avoid a PathBuf per ordinary file.
+            dir == Path::new("/") || is_linux_virtual_fs(dir, None)
         }
     }
 

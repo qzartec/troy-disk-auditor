@@ -1,5 +1,6 @@
 //! Central headless UI state machine for Troy Disk Auditor.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use troy_model::{
@@ -109,6 +110,10 @@ pub struct AppState {
     pub clock: AnimationClock,
     pub toast: Option<ToastMessage>,
     pub last_error: Option<String>,
+    pub selected_owners: BTreeSet<u16>,
+    pub filtered_bytes: Option<Vec<u64>>,
+    pub owner_totals: Vec<(u16, String, u64)>,
+    pub owner_indexing: bool,
 
     blossom_active_flag: bool,
     deleting_in_progress: bool,
@@ -146,6 +151,10 @@ impl AppState {
             clock: AnimationClock::new(preset),
             toast: None,
             last_error: None,
+            selected_owners: BTreeSet::new(),
+            filtered_bytes: None,
+            owner_totals: Vec::new(),
+            owner_indexing: false,
             blossom_active_flag: false,
             deleting_in_progress: false,
             post_delete_refresh_remaining_sec: 0.0,
@@ -343,6 +352,11 @@ impl AppState {
             self.clock.motion.stop_scan();
         }
         self.collector.rebind(&tree);
+        let totals = tree.owner_byte_totals();
+        self.selected_owners.clear();
+        self.owner_totals = totals;
+        self.filtered_bytes = None;
+        self.owner_indexing = false;
         self.tree = Some(tree);
         self.tree_revision = self.tree_revision.wrapping_add(1);
         self.current_root = NodeId::ROOT;
@@ -478,6 +492,125 @@ impl AppState {
         self.preview = None;
         self.blossom_active_flag = false;
         self.last_error = None;
+        self.selected_owners.clear();
+        self.filtered_bytes = None;
+        self.owner_totals.clear();
+        self.owner_indexing = false;
+    }
+
+    /// Bulk-installs owner metadata on the active scan tree with no filter active (all shown).
+    pub fn install_tree_owners(&mut self, owners: Vec<String>, node_owners: Vec<u16>) {
+        if let Some(tree) = &mut self.tree {
+            tree.set_owner_table(owners, node_owners);
+            let totals = tree.owner_byte_totals();
+            self.selected_owners.clear();
+            self.owner_totals = totals;
+            self.filtered_bytes = None;
+            self.owner_indexing = false;
+            self.tree_revision = self.tree_revision.wrapping_add(1);
+        }
+    }
+
+    /// Returns `true` when one or more owners are explicitly selected to filter the view.
+    #[must_use]
+    pub fn is_owner_filter_active(&self) -> bool {
+        self.filtered_bytes.is_some()
+    }
+
+    /// Toggles `owner_idx` in the active owner filter ("whatever is selected is shown").
+    ///
+    /// When no filter is active (all files shown), clicking an owner selects ONLY that owner.
+    /// Clicking additional owners adds them to the displayed set. Unchecking the last selected
+    /// owner restores the full unfiltered view rather than showing an empty `0 B` screen.
+    pub fn toggle_owner(&mut self, owner_idx: u16) {
+        if !self.selected_owners.remove(&owner_idx) {
+            self.selected_owners.insert(owner_idx);
+        }
+        self.recompute_owner_filter();
+    }
+
+    /// Clears the owner filter and shows all discovered owners (restoring the full view).
+    pub fn select_all_owners(&mut self) {
+        self.selected_owners.clear();
+        self.recompute_owner_filter();
+    }
+
+    /// Clears the active owner selection, restoring the full unfiltered view.
+    pub fn clear_all_owners(&mut self) {
+        self.selected_owners.clear();
+        self.recompute_owner_filter();
+    }
+
+    /// Recomputes `filtered_bytes` after owner selection or tree mutation, keeping `current_root`,
+    /// `selected_node`, and `hovered_node` aligned with visible filtered files.
+    pub fn recompute_owner_filter(&mut self) {
+        let Some(tree) = &self.tree else {
+            self.filtered_bytes = None;
+            return;
+        };
+        if self.owner_totals.is_empty() || self.selected_owners.is_empty() {
+            self.filtered_bytes = None;
+        } else {
+            let fb = tree.compute_filtered_bytes(&self.selected_owners);
+            let root_has_bytes = fb.get(NodeId::ROOT.index()).copied().unwrap_or(0) > 0;
+            if root_has_bytes {
+                // If currently drilled into a folder that contains 0 bytes for the chosen owner(s),
+                // automatically step up to the nearest ancestor containing their files.
+                let mut target_root = self.current_root;
+                while fb.get(target_root.index()).copied().unwrap_or(0) == 0
+                    && target_root != NodeId::ROOT
+                {
+                    target_root = tree
+                        .node(target_root)
+                        .and_then(|n| n.parent)
+                        .unwrap_or(NodeId::ROOT);
+                }
+                if target_root != self.current_root {
+                    self.current_root = target_root;
+                    self.history_forward.clear();
+                    self.smaller_objects_parent = None;
+                }
+            }
+            if let Some(sel) = self.selected_node {
+                if fb.get(sel.index()).copied().unwrap_or(0) == 0 {
+                    self.selected_node = None;
+                }
+            }
+            if let Some(hov) = self.hovered_node {
+                if fb.get(hov.index()).copied().unwrap_or(0) == 0 {
+                    self.hover_node(None);
+                }
+            }
+            self.smaller_objects_parent = None;
+            self.filtered_bytes = Some(fb);
+        }
+        self.tree_revision = self.tree_revision.wrapping_add(1);
+    }
+
+    /// Returns `true` when `node_id` has at least one visible child under the active filter.
+    #[must_use]
+    pub fn has_visible_children(&self, node_id: NodeId) -> bool {
+        let Some(tree) = &self.tree else {
+            return false;
+        };
+        let filtering = self.filtered_bytes.is_some();
+        tree.children(node_id).any(|cid| {
+            tree.node(cid).is_some_and(|n| !n.flags.is_removed())
+                && (!filtering || self.effective_node_bytes(cid) > 0)
+        })
+    }
+
+    /// Returns the effective displayed byte size for `id`, honoring the active owner filter.
+    #[must_use]
+    pub fn effective_node_bytes(&self, id: NodeId) -> u64 {
+        if let Some(fb) = &self.filtered_bytes {
+            fb.get(id.index()).copied().unwrap_or(0)
+        } else {
+            self.tree
+                .as_ref()
+                .and_then(|t| t.node(id))
+                .map_or(0, |n| n.allocated_bytes)
+        }
     }
 
     /// Updates hovered node state and drives Magnetic Hover / Lineage Spotlight.
@@ -566,14 +699,21 @@ impl AppState {
     ) -> DeleteBatchReport {
         self.deleting_in_progress = true;
         let items = self.collector.staged_paths_with_sizes();
-        let entry_ids: Vec<(PathBuf, Option<NodeId>)> = self
+        let report = deletion_service.delete_paths(&items, mode, policy, trash);
+        self.apply_delete_report(&report);
+        report
+    }
+
+    /// Applies a completed [`DeleteBatchReport`] (from synchronous or asynchronous deletion)
+    /// to the in-memory `ScanTree`, Collector, owner totals, collapse animations, and toast.
+    pub fn apply_delete_report(&mut self, report: &DeleteBatchReport) {
+        let mut entry_ids: Vec<(PathBuf, Option<NodeId>)> = self
             .collector
             .entries()
             .iter()
             .map(|e| (e.path.clone(), e.node_id))
             .collect();
-
-        let report = deletion_service.delete_paths(&items, mode, policy, trash);
+        entry_ids.extend(self.collector.in_flight_entries());
 
         let mut tree_mutated = false;
         if let Some(tree) = &mut self.tree {
@@ -593,7 +733,13 @@ impl AppState {
         }
 
         if tree_mutated {
-            self.tree_revision = self.tree_revision.wrapping_add(1);
+            if let Some(tree) = &self.tree {
+                self.owner_totals = tree.owner_byte_totals();
+                let valid_owners: BTreeSet<u16> =
+                    self.owner_totals.iter().map(|(idx, _, _)| *idx).collect();
+                self.selected_owners.retain(|idx| valid_owners.contains(idx));
+            }
+            self.recompute_owner_filter();
             if let Some(tree) = &self.tree {
                 let present = |id: &NodeId| tree.node(*id).is_some_and(|n| !n.flags.is_removed());
                 self.history_back.retain(present);
@@ -629,8 +775,6 @@ impl AppState {
             let msg = format!("Freed {freed} ({} item(s) failed)", report.failed.len());
             self.set_toast(ToastMessage::error(msg));
         }
-
-        report
     }
 
     /// Opens quick preview for `node_id` using `provider`.
@@ -822,7 +966,7 @@ impl AppState {
             chain.push(BreadcrumbSegment {
                 node_id: id,
                 label: tree.name(id).to_string(),
-                bytes: node.allocated_bytes,
+                bytes: self.effective_node_bytes(id),
             });
             cursor = node.parent;
         }
@@ -837,10 +981,17 @@ impl AppState {
         let Some(tree) = &self.tree else {
             return Vec::new();
         };
-        let root_bytes = tree
-            .node(self.current_root)
-            .map_or(0, |n| n.allocated_bytes);
-        let children = tree.sorted_children(self.current_root);
+        let filtering = self.filtered_bytes.is_some();
+        let root_bytes = self.effective_node_bytes(self.current_root);
+        let mut children: Vec<NodeId> = tree.children(self.current_root).collect();
+        if filtering {
+            children.retain(|&id| self.effective_node_bytes(id) > 0);
+        }
+        children.sort_by(|&a, &b| {
+            self.effective_node_bytes(b)
+                .cmp(&self.effective_node_bytes(a))
+                .then_with(|| tree.name(a).cmp(tree.name(b)))
+        });
         let expanded_small = self.smaller_objects_parent == Some(self.current_root);
 
         let mut items = Vec::with_capacity(children.len());
@@ -853,16 +1004,21 @@ impl AppState {
             let Some(node) = tree.node(id) else {
                 continue;
             };
+            let alloc_bytes = self.effective_node_bytes(id);
             let fraction = if root_bytes > 0 {
-                (node.allocated_bytes as f64 / root_bytes as f64) as f32
+                (alloc_bytes as f64 / root_bytes as f64) as f32
             } else {
                 0.0
             };
             let row = SidebarItem {
                 node_id: Some(id),
                 name: tree.name(id).to_string(),
-                allocated_bytes: node.allocated_bytes,
-                logical_bytes: node.logical_bytes,
+                allocated_bytes: alloc_bytes,
+                logical_bytes: if filtering {
+                    alloc_bytes
+                } else {
+                    node.logical_bytes
+                },
                 fraction_of_root: fraction,
                 flags: node.flags,
                 marker: SidebarMarker::from_flags(node.flags),
@@ -879,8 +1035,8 @@ impl AppState {
                 && root_bytes > 0
                 && f64::from(fraction) < SIDEBAR_SMALLER_RATIO;
             if is_tiny {
-                small_alloc = small_alloc.saturating_add(node.allocated_bytes);
-                small_logical = small_logical.saturating_add(node.logical_bytes);
+                small_alloc = small_alloc.saturating_add(alloc_bytes);
+                small_logical = small_logical.saturating_add(row.logical_bytes);
                 small_count += 1;
                 deferred_small.push(row);
             } else {

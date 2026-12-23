@@ -2,7 +2,25 @@ Troy Disk Auditor (qzartec)
 Copyright 2026 Andrey Filatov, Egor Filatov
 
 This product includes original software developed by Andrey Filatov and Egor Filatov
-(https://github.com/qzartec/troy-disk-auditor).
+(https://github.com/qzartec/troy-disk-auditor) and is licensed under the
+Apache License, Version 2.0 (see LICENSE / LICENSE.txt).
 
-Third-party libraries and assets included in distributions of Troy Disk Auditor retain
-their own licenses and copyright notices.
+Third-party Rust libraries and embedded font assets distributed with Troy Disk Auditor
+retain their respective licenses and copyright notices; full attributions and required
+license texts are provided in THIRD-PARTY-NOTICES.txt (where dual-licensed dependencies
+offer a choice of licenses, Troy Disk Auditor elects Apache-2.0 or MIT).
+
+DISCLAIMER OF WARRANTY AND LIMITATION OF LIABILITY:
+In accordance with Sections 7 and 8 of the Apache License, Version 2.0, this software
+is provided on an "AS IS" and "AS AVAILABLE" BASIS, WITHOUT WARRANTIES OR CONDITIONS
+OF ANY KIND, either express or implied, including without limitation any warranties of
+TITLE, NON-INFRINGEMENT, MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, ACCURACY,
+OR ERROR-FREE OPERATION. You assume sole responsibility and risk for all filesystem
+operations performed with this software, including scanning, copying, archiving,
+network transfers, and deleting files or directories. Maintain independent backups
+before modifying or deleting any data. In no event and under no legal theory shall
+the authors, copyright holders, or contributors be liable for any direct, indirect,
+incidental, special, exemplary, punitive, or consequential damages (including loss of
+data, file corruption, unintended deletion, system downtime, or lost profits) arising
+in any way out of the use of or inability to use this software, even if advised of the
+possibility of such damages.

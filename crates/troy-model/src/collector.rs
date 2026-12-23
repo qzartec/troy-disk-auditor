@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::tree::{NodeFlags, NodeId};
 
-/// Item staged inside the Collector dock for deferred deletion.
+/// Item staged inside the Collector dock for deferred deletion or backup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollectorEntry {
     pub node_id: Option<NodeId>,
@@ -17,6 +17,38 @@ pub struct CollectorEntry {
     pub logical_bytes: u64,
     pub is_dir: bool,
     pub flags: NodeFlags,
+    #[serde(default)]
+    pub created_unix_secs: Option<i64>,
+    #[serde(default)]
+    pub modified_unix_secs: Option<i64>,
+}
+
+/// Formats a Unix timestamp (seconds since 1970-01-01 UTC) as `DD.MM.YYYY HH:MM:SS`,
+/// or `"—"` when unavailable.
+#[must_use]
+pub fn format_unix_timestamp(unix_secs: Option<i64>) -> String {
+    let Some(secs) = unix_secs else {
+        return "—".to_string();
+    };
+    let days = secs.div_euclid(86_400);
+    let sec_of_day = secs.rem_euclid(86_400);
+    let hour = sec_of_day / 3_600;
+    let minute = (sec_of_day % 3_600) / 60;
+    let second = sec_of_day % 60;
+
+    // Howard Hinnant's civil_from_days algorithm (valid for all proleptic Gregorian dates).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!("{d:02}.{m:02}.{year:04} {hour:02}:{minute:02}:{second:02}")
 }
 
 /// Reason why a candidate item was rejected from entering the Collector.

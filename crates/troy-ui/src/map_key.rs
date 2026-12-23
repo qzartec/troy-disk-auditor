@@ -1,4 +1,5 @@
 //! Fine 45° cross-hatching for folders and crisp flat fills for files distinguish object types even when staged.
+use crate::strings::TroyStrings;
 use crate::theme::{scale_alpha, to_color32};
 use crate::widgets::{hover, icon, title, Icon};
 use egui::{vec2, Align2, Color32, FontId, Painter, Pos2, Rect, Shape, TextureHandle, Ui};
@@ -28,7 +29,7 @@ pub fn folder_texture(ui: &Ui) -> TextureHandle {
             let dist_px = d1.min(d2);
             let t = ((dist_px - 0.35) / 0.50).clamp(0.0, 1.0);
             let smooth = t * t * (3.0 - 2.0 * t);
-            let gray = (144.0 + 111.0 * smooth).round().clamp(144.0, 255.0) as u8;
+            let gray = (240.0 + 15.0 * smooth).round().clamp(240.0, 255.0) as u8;
             tile[(x, y)] = Color32::from_gray(gray);
         }
     }
@@ -148,6 +149,7 @@ impl MapKey {
         texture: &TextureHandle,
         compact: bool,
         hovered_sector: Option<(SectorKind, Option<FileCategory>)>,
+        strings: &dyn TroyStrings,
     ) {
         let text = to_color32(pal.text_primary);
         let muted = to_color32(pal.text_secondary);
@@ -217,14 +219,14 @@ impl MapKey {
                 text,
             );
         };
-        label(origin, "Folders", Group::Folders);
+        label(origin, strings.legend_folders().as_ref(), Group::Folders);
         let files = origin
             + if compact {
                 vec2(100., 0.)
             } else {
                 vec2(0., 58.)
             };
-        label(files, "Files", Group::Files);
+        label(files, strings.legend_files().as_ref(), Group::Files);
         if compact {
             for (index, &category) in ALL_FILE_CATEGORIES.iter().enumerate() {
                 let at = files + vec2(98. + index as f32 * 24., 0.);
@@ -240,15 +242,18 @@ impl MapKey {
                     ui.make_persistent_id(("type-dot", category)),
                     egui::Sense::hover(),
                 )
-                .on_hover_text(category.label());
+                .on_hover_text(strings.file_category_label(category).as_ref());
             }
             return;
         }
-        for (at, name) in [(origin, "By branch"), (files, "By extension")] {
+        for (at, name) in [
+            (origin, strings.legend_by_branch()),
+            (files, strings.legend_by_extension()),
+        ] {
             p.text(
                 at + vec2(21., 18.),
                 Align2::LEFT_CENTER,
-                name,
+                name.as_ref(),
                 FontId::proportional(12.),
                 muted,
             );
@@ -270,10 +275,7 @@ impl MapKey {
             p.text(
                 at + vec2(13. + 2.5 * sync_k, 0.),
                 Align2::LEFT_CENTER,
-                match category {
-                    FileCategory::Archive => "Archive / ISO",
-                    _ => category.label(),
-                },
+                strings.file_category_label(category).as_ref(),
                 font,
                 text,
             );

@@ -11,7 +11,7 @@ pub use app_state::{
     SIDEBAR_SMALLER_RATIO,
 };
 pub use clock::{AnimationClock, RepaintSchedule};
-pub use collector::{CollectorState, DELETE_COUNTDOWN_SECS};
+pub use collector::{CollectorSortColumn, CollectorState, DELETE_COUNTDOWN_SECS};
 pub use screen::{ActiveScanSession, BreadcrumbSegment, ToastMessage, UiStateKind};
 pub use shortcuts::{map_shortcut, KeyCode, Modifiers, ShortcutAction};
 

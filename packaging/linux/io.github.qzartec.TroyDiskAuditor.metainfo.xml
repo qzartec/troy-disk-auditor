@@ -12,14 +12,49 @@
     <p>
       Troy Disk Auditor is a fast, open-source native Rust disk space analyzer for Linux and Windows.
       It scans SSD and NVMe volumes in parallel while serializing rotational HDDs per physical spindle,
-      deduplicates hard links accurately, and visualizes disk usage in an interactive sunburst map.
+      scans local folders and network mounts, deduplicates hard links accurately, and visualizes disk
+      usage in an interactive sunburst map with direct vertical owner filtering.
+    </p>
+    <p>
+      Includes a topology-aware RAM-buffered Backup engine (Copy and parallel SIMD ZIP) with dual-layer
+      read/write progress, smart per-HDD parallel queuing, trace-free cancel rollback, a safe staging
+      Collector with XLSX export, and explicit deletion confirmation with a 10-second cancel countdown.
+      Provided AS IS under the Apache License 2.0 without warranty or liability of any kind.
     </p>
   </description>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Interactive sunburst disk map with vertical Owners filter and full-path readout</caption>
+      <image type="source" width="1440" height="900">https://raw.githubusercontent.com/qzartec/troy-disk-auditor/main/docs/screenshots/sunburst-owners-dark.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Storage overview with local volumes, folder picker, and network path selection</caption>
+      <image type="source" width="1440" height="900">https://raw.githubusercontent.com/qzartec/troy-disk-auditor/main/docs/screenshots/overview-dark.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Daylight light theme sunburst map and expanded Collector staging drawer</caption>
+      <image type="source" width="1440" height="900">https://raw.githubusercontent.com/qzartec/troy-disk-auditor/main/docs/screenshots/sunburst-light.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Backup dialog supporting Copy and parallel ZIP archiving to local or network destinations</caption>
+      <image type="source" width="1440" height="900">https://raw.githubusercontent.com/qzartec/troy-disk-auditor/main/docs/screenshots/backup-network-dark.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Parallel Task Queue overlay with dual-layer RAM Read and chasing Written progress bars</caption>
+      <image type="source" width="1440" height="900">https://raw.githubusercontent.com/qzartec/troy-disk-auditor/main/docs/screenshots/task-queue-dark.png</image>
+    </screenshot>
+  </screenshots>
   <launchable type="desktop-id">troy-disk-auditor.desktop</launchable>
   <url type="homepage">https://github.com/qzartec/troy-disk-auditor</url>
   <url type="bugtracker">https://github.com/qzartec/troy-disk-auditor/issues</url>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.5.0" date="2026-12-23">
+      <url type="details">https://github.com/qzartec/troy-disk-auditor/releases/tag/v0.5.0-1.fc45</url>
+      <description>
+        <p>Local and network folder scanning and backup, topology-aware RAM-buffered Copy and parallel SIMD ZIP with dual-layer read/write progress, smart per-HDD parallel queuing, trace-free cancel rollback, direct vertical owner filtering, and explicit deletion confirmation with a 10-second cancel countdown.</p>
+      </description>
+    </release>
     <release version="0.4.0" date="2026-12-20">
       <url type="details">https://github.com/qzartec/troy-disk-auditor/releases/tag/v0.4.0-1.fc45</url>
       <description>

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional GitHub release tag to attach the AppImage to (e.g. v0.4.0-1.fc45)"
+        description: "Optional GitHub release tag to attach the AppImage to (e.g. v0.5.0-1.fc45)"
         required: false
         default: ""
 
@@ -48,7 +48,7 @@ jobs:
 
           cp target/release/troy-disk-auditor "$appdir/usr/bin/troy-disk-auditor"
           chmod 0755 "$appdir/usr/bin/troy-disk-auditor"
-          cp LICENSE LICENSE.txt NOTICE "$appdir/usr/share/licenses/troy-disk-auditor/"
+          cp LICENSE LICENSE.txt NOTICE THIRD-PARTY-NOTICES.txt "$appdir/usr/share/licenses/troy-disk-auditor/"
           cp packaging/linux/troy-disk-auditor-256.png "$appdir/usr/share/icons/hicolor/256x256/apps/troy-disk-auditor.png"
           cp packaging/linux/troy-disk-auditor-256.png "$appdir/troy-disk-auditor.png"
           cp packaging/linux/troy-disk-auditor.desktop "$appdir/usr/share/applications/io.github.qzartec.TroyDiskAuditor.desktop"

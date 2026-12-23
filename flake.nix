@@ -25,7 +25,7 @@
 
       troy-disk-auditor = pkgs.rustPlatform.buildRustPackage {
         pname = "troy-disk-auditor";
-        version = "0.4.0";
+        version = "0.5.0";
 
         src = lib.cleanSource ./.;
 
@@ -52,6 +52,7 @@
             "$out/share/icons/hicolor/256x256/apps/troy-disk-auditor.png"
           install -Dm0644 LICENSE "$out/share/licenses/troy-disk-auditor/LICENSE"
           install -Dm0644 NOTICE "$out/share/licenses/troy-disk-auditor/NOTICE"
+          install -Dm0644 THIRD-PARTY-NOTICES.txt "$out/share/licenses/troy-disk-auditor/THIRD-PARTY-NOTICES.txt"
         '';
 
         postFixup = ''

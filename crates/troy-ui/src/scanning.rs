@@ -2,11 +2,12 @@
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 
+use crate::host::{mask_path_for_streamer, TroyUiHostConfig};
 use crate::theme::{paint_ambient_glow, paint_card_frame};
 use crate::widgets::{button, icon, line, sweep, title, Icon, Kind};
 use egui::{pos2, vec2, Align2, Color32, FontId, Rect, ScrollArea, Sense, Stroke, Ui, Vec2};
 use troy_model::MotionPreset;
-use troy_model::{format_rate_files_per_sec, format_size, ThemePalette};
+use troy_model::{format_count, format_rate_files_per_sec, format_size, ThemePalette};
 use troy_state::{ActiveScanSession, AppState};
 
 use crate::theme::{scale_alpha, to_color32};
@@ -15,10 +16,23 @@ use crate::theme::{scale_alpha, to_color32};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScanningAction {
     Cancel(u64),
+    /// Stops collecting further entries and renders all items gathered so far.
+    StopAndShowPartial(u64),
 }
 
 /// Renders active and HDD-queued scan sessions with calm orbital sweep indicators.
 pub fn show_scanning(ui: &mut Ui, state: &AppState, palette: &ThemePalette) -> Vec<ScanningAction> {
+    show_scanning_with_config(ui, state, palette, &TroyUiHostConfig::default())
+}
+
+/// Renders active scan sessions honoring [`TroyUiHostConfig`] (embedded "Stop & Show Collected",
+/// protocol mode badge, Streamer Mode path masking, and localized labels).
+pub fn show_scanning_with_config(
+    ui: &mut Ui,
+    state: &AppState,
+    palette: &ThemePalette,
+    host: &TroyUiHostConfig,
+) -> Vec<ScanningAction> {
     let mut actions = Vec::new();
 
     let single = state.active_scans.len() == 1;
@@ -37,7 +51,7 @@ pub fn show_scanning(ui: &mut Ui, state: &AppState, palette: &ThemePalette) -> V
                 let (bounds, _) =
                     ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
                 let card = Rect::from_center_size(bounds.center(), vec2(w, h));
-                render_scan_card(ui, card, scan, state, palette, &mut actions);
+                render_scan_card(ui, card, scan, state, palette, host, &mut actions);
                 ui.add_space(12.);
             }
         });
@@ -50,6 +64,7 @@ fn render_scan_card(
     scan: &ActiveScanSession,
     state: &AppState,
     pal: &ThemePalette,
+    host: &TroyUiHostConfig,
     actions: &mut Vec<ScanningAction>,
 ) {
     let color = if scan.is_admin {
@@ -112,40 +127,77 @@ fn render_scan_card(
     );
     p.circle_filled(center + Vec2::angled(tip) * r, 3., accent);
     icon(&p, center, Icon::Scan, accent);
+    let s = host.strings.as_ref();
     let x = card.left() + head + 24.;
     let right = card.right() - 30.;
-    let state_label = if scan.is_hdd_queued {
-        "Queued (HDD)"
+    let base_state_label = if scan.is_hdd_queued {
+        s.scanning_status_queued_hdd()
     } else if scan.is_admin {
-        "Scanning as administrator"
+        s.scanning_status_admin()
     } else {
-        "Scanning"
+        s.scanning_status_active()
+    };
+    let state_label = match scan.progress.protocol_mode.as_deref() {
+        Some(mode) if !mode.is_empty() => format!("{base_state_label}  ·  {mode}"),
+        _ => base_state_label.into_owned(),
     };
     p.text(
         pos2(x, center.y - 37.),
         Align2::LEFT_CENTER,
-        state_label,
+        &state_label,
         title(ui, 15.),
         accent,
     );
+    let display_label = if host.streamer_mode {
+        mask_path_for_streamer(&scan.label, s.streamer_hidden_label().as_ref())
+    } else {
+        scan.label.clone()
+    };
+    let buttons_reserve = if host.embedded_mode { 296. } else { 128. };
     line(
         &p,
         pos2(x, center.y - 6.),
-        right - x - 128.,
-        &scan.label,
+        (right - x - buttons_reserve).max(40.),
+        &display_label,
         title(ui, 26.),
         fg,
     );
     let btn = Rect::from_center_size(pos2(right - 50., center.y - 8.), vec2(100., 36.));
     let mut controls = ui.new_child(egui::UiBuilder::new().id_salt(scan.id).max_rect(btn));
-    if button(&mut controls, pal, btn, "Cancel", None, Kind::Soft).clicked() {
+    if button(&mut controls, pal, btn, &s.cancel_button(), None, Kind::Soft).clicked() {
         actions.push(ScanningAction::Cancel(scan.id));
     }
+    if host.embedded_mode {
+        let partial_btn = Rect::from_center_size(pos2(right - 194., center.y - 8.), vec2(174., 36.));
+        let mut pctrl = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(("partial", scan.id))
+                .max_rect(partial_btn),
+        );
+        if button(
+            &mut pctrl,
+            pal,
+            partial_btn,
+            &s.stop_and_show_collected(),
+            None,
+            Kind::Soft,
+        )
+        .on_hover_text(s.stop_and_show_collected_tooltip().as_ref())
+        .clicked()
+        {
+            actions.push(ScanningAction::StopAndShowPartial(scan.id));
+        }
+    }
     let progress = &scan.progress;
-    let path = if progress.current_path.is_empty() {
-        scan.target_path.to_string_lossy()
+    let raw_path = if progress.current_path.is_empty() {
+        scan.target_path.to_string_lossy().into_owned()
     } else {
-        progress.current_path.as_str().into()
+        progress.current_path.clone()
+    };
+    let path = if host.streamer_mode {
+        mask_path_for_streamer(&raw_path, s.streamer_hidden_label().as_ref())
+    } else {
+        raw_path
     };
     line(
         &p,
@@ -163,12 +215,12 @@ fn render_scan_card(
     );
     let stats = [
         (
-            "Space analyzed",
+            s.stat_space_analyzed(),
             format_size(progress.allocated_bytes, state.size_unit),
         ),
-        ("Files scanned", progress.scanned_files.to_string()),
+        (s.stat_files_scanned(), format_count(progress.scanned_files)),
         (
-            "Scan speed",
+            s.stat_scan_speed(),
             format_rate_files_per_sec(progress.files_per_sec),
         ),
     ];
@@ -177,7 +229,7 @@ fn render_scan_card(
         p.text(
             pos2(sx, y + 31.),
             Align2::CENTER_CENTER,
-            label,
+            label.as_ref(),
             FontId::proportional(14.),
             muted,
         );

@@ -21,6 +21,16 @@ impl FileIdentity {
     pub const fn new(dev: u64, ino: u128) -> Self {
         Self { dev, ino }
     }
+
+    /// Returns `true` when this identity is valid for hard-link deduplication.
+    ///
+    /// Many Samba / NAS SMB implementations and virtual filesystems report
+    /// `FileId == 0` (or `st_ino == 0`) for every entry; deduplicating on `0`
+    /// would falsely zero out every file on the share after the first one.
+    #[must_use]
+    pub const fn is_valid_for_hardlink_dedup(self) -> bool {
+        self.ino != 0
+    }
 }
 
 /// Errors produced by [`FsBackend`] implementations and the scan engine.
@@ -248,6 +258,24 @@ impl DirListingBatch {
     }
 }
 
+/// Locality hints for a scan confined to one filesystem.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DirReadOptions {
+    pub volume_hint: Option<u64>,
+    pub order: MetadataOrder,
+    pub parallel_stat: bool,
+    pub is_network: bool,
+}
+
+/// Only use file identifiers for scheduling where the filesystem layout is known.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MetadataOrder {
+    #[default]
+    Native,
+    NtfsMft,
+    Inode,
+}
+
 /// Thread-safe filesystem backend used by the scan engine.
 pub trait FsBackend: Send + Sync {
     /// Lists direct children of directory `path`.
@@ -259,6 +287,24 @@ pub trait FsBackend: Send + Sync {
     fn read_dir_batch(&self, path: &Path) -> Result<DirListingBatch, ScanError> {
         let entries = self.read_dir(path)?;
         Ok(DirListingBatch::from_entries(&entries))
+    }
+
+    /// Called once before a single-filesystem traversal.
+    fn read_options(&self, _root: &DirEntryMeta, _media: DriveMediaType) -> DirReadOptions {
+        DirReadOptions::default()
+    }
+
+    /// Sends complete chunks of a large directory as they become available and
+    /// returns the last batch. Small directories only need the return value.
+    /// A backend may reuse the root device ID when it knows descent cannot
+    /// cross volumes. Stop enumeration on a callback error.
+    fn read_dir_chunked(
+        &self,
+        path: &Path,
+        _options: DirReadOptions,
+        _on_chunk: &mut dyn FnMut(DirListingBatch) -> Result<(), ScanError>,
+    ) -> Result<DirListingBatch, ScanError> {
+        self.read_dir_batch(path)
     }
 
     /// Returns metadata for the scan root `path`.
@@ -277,6 +323,11 @@ pub trait FsBackend: Send + Sync {
     /// the scan engine avoids constructing full child paths for regular files.
     fn has_virtual_fs_paths(&self) -> bool {
         true
+    }
+
+    /// Whether a child of this particular directory needs a virtual-path check.
+    fn may_have_virtual_children(&self, _dir: &Path) -> bool {
+        self.has_virtual_fs_paths()
     }
 }
 

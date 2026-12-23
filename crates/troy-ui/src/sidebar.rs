@@ -2,6 +2,7 @@
 //! proportional bars, type markers, `…smaller objects…` expansion, and context menu.
 
 use crate::selection;
+use crate::strings::{DefaultEnglishStrings, TroyStrings};
 use crate::widgets::{hover, icon, line, title, Icon};
 use egui::{pos2, vec2, Align2, FontId, Rect, ScrollArea, Sense, Stroke, Ui, Vec2};
 use troy_model::{format_size, NodeId, ThemePalette};
@@ -27,22 +28,24 @@ pub enum SidebarAction {
 
 /// Renders the synchronized Sidebar panel (minimum 280 px wide).
 pub fn show_sidebar(ui: &mut Ui, state: &AppState, palette: &ThemePalette) -> Vec<SidebarAction> {
-    show_sidebar_with_policy(ui, state, palette, None)
+    show_sidebar_with_policy_and_strings(ui, state, palette, None, &DefaultEnglishStrings)
 }
 
-pub(crate) fn show_sidebar_with_policy(
+pub(crate) fn show_sidebar_with_policy_and_strings(
     ui: &mut Ui,
     state: &AppState,
     palette: &ThemePalette,
     policy: Option<&dyn troy_platform::SystemPathsPolicy>,
+    strings: &dyn TroyStrings,
 ) -> Vec<SidebarAction> {
     let mut actions = Vec::new();
     let items = state.sidebar_items();
 
+    let fallback = strings.folder_fallback();
     let root = state
         .tree
         .as_ref()
-        .map_or("Folder", |t| t.name(state.current_root));
+        .map_or(fallback.as_ref(), |t| t.name(state.current_root));
     let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::hover());
     let expanded = state.smaller_objects_parent == Some(state.current_root);
     line(
@@ -55,7 +58,10 @@ pub(crate) fn show_sidebar_with_policy(
     );
     if expanded {
         let btn = Rect::from_center_size(header.right_center() - vec2(70., 0.), vec2(140., 30.));
-        if ui.put(btn, egui::Button::new("Collapse smaller")).clicked() {
+        if ui
+            .put(btn, egui::Button::new(strings.collapse_smaller().as_ref()))
+            .clicked()
+        {
             actions.push(SidebarAction::CloseSmallerObjects);
         }
     }
@@ -64,7 +70,8 @@ pub(crate) fn show_sidebar_with_policy(
         ui.add_space(24.);
         ui.vertical_centered(|ui| {
             ui.label(
-                egui::RichText::new("Empty folder (0 B)").color(to_color32(palette.text_secondary)),
+                egui::RichText::new(strings.empty_folder().as_ref())
+                    .color(to_color32(palette.text_secondary)),
             );
         });
         return actions;
@@ -96,6 +103,7 @@ pub(crate) fn show_sidebar_with_policy(
                     palette,
                     color_index,
                     policy,
+                    strings,
                     &mut actions,
                     &mut gesture,
                 );
@@ -191,6 +199,7 @@ fn render_sidebar_row(
     palette: &ThemePalette,
     color_index: usize,
     policy: Option<&dyn troy_platform::SystemPathsPolicy>,
+    strings: &dyn TroyStrings,
     actions: &mut Vec<SidebarAction>,
     gesture: &mut RowGesture,
 ) -> bool {
@@ -211,20 +220,22 @@ fn render_sidebar_row(
         .to_srgba8(),
     );
     let (glyph, tint, kind) = match item.marker {
-        SidebarMarker::Folder => (Icon::Folder, entry_tint, "Folder"),
-        SidebarMarker::File => (Icon::File, entry_tint, category.label()),
-        SidebarMarker::HardLinkPrimary => (Icon::Link, entry_tint, "Hard link"),
-        SidebarMarker::HardLinkSecondary => (Icon::Link, muted, "Additional hard link"),
-        SidebarMarker::Symlink => (Icon::Link, entry_tint, "Symbolic link"),
+        SidebarMarker::Folder => (Icon::Folder, entry_tint, strings.marker_folder()),
+        SidebarMarker::File => (Icon::File, entry_tint, strings.file_category_label(category)),
+        SidebarMarker::HardLinkPrimary => (Icon::Link, entry_tint, strings.marker_hard_link()),
+        SidebarMarker::HardLinkSecondary => {
+            (Icon::Link, muted, strings.marker_additional_hard_link())
+        }
+        SidebarMarker::Symlink => (Icon::Link, entry_tint, strings.marker_symlink()),
         SidebarMarker::Restricted => (
             Icon::Lock,
             to_color32(ThemePalette::admin_overlay(palette.is_dark).accent_primary),
-            "Restricted",
+            strings.marker_restricted(),
         ),
         SidebarMarker::HiddenSpace => (
             Icon::Lock,
             to_color32(ThemePalette::admin_overlay(palette.is_dark).accent_primary),
-            "Hidden space",
+            strings.marker_hidden_space(),
         ),
         SidebarMarker::SmallerObjectsGroup => (
             Icon::More,
@@ -233,7 +244,7 @@ fn render_sidebar_row(
                     .grouped_color(troy_model::top_level_hue(0))
                     .to_srgba8(),
             ),
-            "Smaller items",
+            strings.marker_smaller_items(),
         ),
     };
     let over = row.contains_pointer();
@@ -244,32 +255,51 @@ fn render_sidebar_row(
         .as_ref()
         .and_then(|t| state.collector.covering_node(t, state.current_root))
         .is_some();
-    let staged = item.is_staged || covered;
+    let in_flight = state
+        .tree
+        .as_ref()
+        .and_then(|t| {
+            item.node_id
+                .and_then(|id| state.collector.covering_in_flight_node(t, id))
+                .or_else(|| state.collector.covering_in_flight_node(t, state.current_root))
+        })
+        .is_some();
+    let staged = !in_flight && (item.is_staged || covered);
     let orange = crate::theme::staged_color(palette);
-    let tint = if staged { orange } else { tint };
+    let pale_orange = crate::theme::in_flight_color(palette);
+    let tint = if staged {
+        orange
+    } else if in_flight {
+        pale_orange
+    } else {
+        tint
+    };
     let protected =
         if let (Some(tree), Some(id), Some(policy)) = (&state.tree, item.node_id, policy) {
             policy.check(&tree.full_path(id)).is_err()
         } else {
             false
         };
-    let may_toggle = !covered
+    let may_toggle = !in_flight
+        && !covered
         && !state.collector.is_countdown_active()
         && (item.is_staged
             || !(protected
                 || item.flags.is_hidden_space()
                 || item.flags.is_protected()
                 || item.flags.is_hardlink_secondary()));
-    let toggle_label = if covered {
-        "Included with a marked parent"
+    let toggle_label = if in_flight {
+        strings.tooltip_busy_in_task()
+    } else if covered {
+        strings.tooltip_included_with_parent()
     } else if item.is_staged {
-        "Remove from Collector"
+        strings.tooltip_remove_from_collector()
     } else if protected {
-        "Protected path"
+        strings.tooltip_protected_path()
     } else if !may_toggle {
-        "Cannot add to Collector"
+        strings.tooltip_cannot_add_collector()
     } else {
-        "Mark for deletion"
+        strings.tooltip_mark_for_deletion()
     };
     let mut body = rect;
     body.max.x -= if item.is_smaller_group {
@@ -279,12 +309,24 @@ fn render_sidebar_row(
     } else {
         34.
     };
-    let resp = ui.interact(body, row.id.with("body"), Sense::click_and_drag());
-    let active = hover(
-        ui,
-        resp.id,
-        item.is_hovered || item.is_selected || over || resp.has_focus(),
+    let resp = ui.interact(
+        body,
+        row.id.with("body"),
+        if in_flight {
+            Sense::hover()
+        } else {
+            Sense::click_and_drag()
+        },
     );
+    let active = if in_flight {
+        0.0
+    } else {
+        hover(
+            ui,
+            resp.id,
+            item.is_hovered || item.is_selected || over || resp.has_focus(),
+        )
+    };
     let p = ui.painter();
     p.rect_filled(
         rect,
@@ -293,6 +335,8 @@ fn render_sidebar_row(
             tint,
             if staged {
                 0.18 + 0.10 * active
+            } else if in_flight {
+                0.11
             } else {
                 0.13 * active
             },
@@ -303,6 +347,13 @@ fn render_sidebar_row(
             rect,
             8,
             Stroke::new(1., scale_alpha(orange, 0.65)),
+            egui::StrokeKind::Inside,
+        );
+    } else if in_flight {
+        p.rect_stroke(
+            rect,
+            8,
+            Stroke::new(1., scale_alpha(pale_orange, 0.42)),
             egui::StrokeKind::Inside,
         );
     }
@@ -326,7 +377,7 @@ fn render_sidebar_row(
     );
     let x = rect.left() + 36.;
     let name = if item.is_smaller_group {
-        format!("Smaller items ({})", item.smaller_count)
+        strings.smaller_items_count(item.smaller_count)
     } else {
         item.name.clone()
     };
@@ -351,15 +402,21 @@ fn render_sidebar_row(
     resp.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{name}, {size_text}"))
     });
-    let hint = if directory && may_toggle {
-        toggle_label
+    let hint = if in_flight {
+        strings.tooltip_busy_in_task()
+    } else if directory && may_toggle {
+        toggle_label.clone()
     } else if directory {
-        "Open folder"
+        strings.open_folder()
     } else {
-        "Select"
+        strings.select_action()
     };
     let resp = resp
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_cursor(if in_flight {
+            egui::CursorIcon::Default
+        } else {
+            egui::CursorIcon::PointingHand
+        })
         .on_hover_text(format!(
             "{kind}  ·  {name}  ·  {:.1}%  ·  {hint}",
             item.fraction_of_root * 100.
@@ -408,6 +465,8 @@ fn render_sidebar_row(
             },
             if staged {
                 orange
+            } else if in_flight {
+                pale_orange
             } else {
                 muted.lerp_to_gamma(accent, k)
             },
@@ -431,9 +490,12 @@ fn render_sidebar_row(
             } else {
                 egui::CursorIcon::Default
             })
-            .on_hover_text(toggle_label);
+            .on_hover_text(toggle_label.as_ref());
 
-        if directory {
+        let can_open = directory
+            && !in_flight
+            && (!state.is_owner_filter_active() || state.has_visible_children(node_id));
+        if can_open {
             let arrow = plus.translate(vec2(-32., 0.));
             let open = ui
                 .interact(arrow, row.id.with("open"), Sense::click())
@@ -452,29 +514,37 @@ fn render_sidebar_row(
             if open.clicked() || (!may_toggle && resp.clicked() && !selection::modified(ui)) {
                 actions.push(SidebarAction::DrillDown(node_id));
             }
-            open.on_hover_text("Open folder");
+            open.on_hover_text(strings.open_folder().as_ref());
+        } else if directory && !in_flight && !may_toggle && resp.clicked() && !selection::modified(ui) {
+            actions.push(SidebarAction::Select(Some(node_id)));
         }
         resp.context_menu(|ui| {
-            if directory && ui.button("Open folder").clicked() {
+            if directory && ui.button(strings.open_folder().as_ref()).clicked() {
                 actions.push(SidebarAction::DrillDown(node_id));
                 ui.close();
             }
             if ui
-                .add_enabled(may_toggle, egui::Button::new(toggle_label))
+                .add_enabled(may_toggle, egui::Button::new(toggle_label.as_ref()))
                 .clicked()
             {
                 actions.push(toggle);
                 ui.close();
             }
-            if !item.flags.is_hidden_space() && ui.button("Quick Preview").clicked() {
+            if !item.flags.is_hidden_space()
+                && ui.button(strings.quick_preview_action().as_ref()).clicked()
+            {
                 actions.push(SidebarAction::QuickPreview(node_id));
                 ui.close();
             }
-            if !item.flags.is_hidden_space() && ui.button("Reveal in File Manager").clicked() {
+            if !item.flags.is_hidden_space()
+                && ui
+                    .button(strings.reveal_in_file_manager().as_ref())
+                    .clicked()
+            {
                 actions.push(SidebarAction::RevealInFileManager(node_id));
                 ui.close();
             }
-            if item.flags.is_dir() && ui.button("Rescan Folder").clicked() {
+            if item.flags.is_dir() && ui.button(strings.rescan_folder_action().as_ref()).clicked() {
                 actions.push(SidebarAction::RescanFolder(node_id));
                 ui.close();
             }

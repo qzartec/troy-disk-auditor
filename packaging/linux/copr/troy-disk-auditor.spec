@@ -1,5 +1,5 @@
 Name:           troy-disk-auditor
-Version:        0.5.0
+Version:        0.6.0
 Release:        1%{?dist}
 Summary:        Troy Disk Auditor - fast native Rust disk space analyzer
 
@@ -74,6 +74,9 @@ gtk-update-icon-cache -q %{_datadir}/icons/hicolor &>/dev/null || :
 %license %{_licensedir}/%{name}/
 
 %changelog
+* Wed Dec 23 2026 Andrey Filatov <druid123@users.noreply.github.com> - 0.6.0-1
+- Release Troy Disk Auditor 0.6.0 for Fedora COPR with proportional radial folder coloring, cascading descendant highlight, interactive sunburst zoom/pan, dynamic 2x legend, and updated screenshots (Apache-2.0).
+
 * Wed Dec 23 2026 Andrey Filatov <druid123@users.noreply.github.com> - 0.5.0-1
 - Release Troy Disk Auditor 0.5.0 for Fedora COPR with full THIRD-PARTY-NOTICES.txt compliance (Apache-2.0).
 

@@ -730,6 +730,11 @@ impl AppState {
                     }
                 }
             }
+            if tree_mutated && tree.volume_total_bytes > 0 && report.total_freed_bytes > 0 {
+                tree.volume_used_bytes = tree
+                    .volume_used_bytes
+                    .saturating_sub(report.total_freed_bytes);
+            }
         }
 
         if tree_mutated {

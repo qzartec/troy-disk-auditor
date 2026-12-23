@@ -1,6 +1,6 @@
 //! Compact arena-backed scan tree designed for ≤ 120 MB RAM at 1,000,000 nodes.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -307,11 +307,84 @@ pub struct ScanTree {
 /// Sentinel value in `node_owners` indicating an unassigned/unknown owner.
 pub const OWNER_UNKNOWN: u16 = u16::MAX;
 
+/// Returns `true` when `raw` uses POSIX or URI forward-slash path semantics
+/// (`/home/user`, `/`, `~/dir`, `s3://bucket/prefix`, or `SourceKind::CloudRemote`
+/// without a Windows drive letter or UNC prefix) and therefore must always join with `/`.
+#[must_use]
+pub fn is_posix_path_str(raw: &str, source_kind: SourceKind) -> bool {
+    let bytes = raw.as_bytes();
+    let is_windows_drive =
+        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let is_windows_unc = raw.starts_with("\\\\");
+    if is_windows_drive || is_windows_unc {
+        return false;
+    }
+    if raw.contains("://")
+        || raw.starts_with('/')
+        || raw == "~"
+        || raw.starts_with("~/")
+        || source_kind == SourceKind::CloudRemote
+    {
+        return true;
+    }
+    raw.contains('/') && !raw.contains('\\')
+}
+
+/// Joins path `segments` onto `base`, preserving POSIX `/` separators for POSIX/URI/remote
+/// paths even on Windows while keeping native separators for Windows local and UNC paths.
+#[must_use]
+pub fn join_path_segments_preserving_style<'a>(
+    base: &Path,
+    segments: impl IntoIterator<Item = &'a str>,
+    source_kind: SourceKind,
+) -> PathBuf {
+    if let Some(raw) = base.to_str() {
+        if is_posix_path_str(raw, source_kind) {
+            let mut out = raw.replace('\\', "/");
+            for seg in segments {
+                let clean = seg.trim_matches('/');
+                if clean.is_empty() {
+                    continue;
+                }
+                if !out.is_empty() && !out.ends_with('/') {
+                    out.push('/');
+                }
+                out.push_str(clean);
+            }
+            return PathBuf::from(out);
+        }
+    }
+    let mut path = base.to_path_buf();
+    for seg in segments {
+        if !seg.is_empty() {
+            path.push(seg);
+        }
+    }
+    path
+}
+
+/// Joins a single `segment` onto `base`, preserving POSIX `/` separators for POSIX/URI/remote
+/// paths even on Windows while keeping native separators for Windows local and UNC paths.
+#[must_use]
+pub fn join_path_preserving_style(
+    base: &Path,
+    segment: &str,
+    source_kind: SourceKind,
+) -> PathBuf {
+    join_path_segments_preserving_style(base, std::iter::once(segment), source_kind)
+}
+
 impl ScanTree {
     /// Creates a new tree with a single root directory node at [`NodeId::ROOT`].
     #[must_use]
     pub fn new(root_path: impl Into<PathBuf>, source_kind: SourceKind) -> Self {
-        let root_path = root_path.into();
+        let raw_root = root_path.into();
+        let root_path = match raw_root.to_str() {
+            Some(s) if is_posix_path_str(s, source_kind) && s.contains('\\') => {
+                PathBuf::from(s.replace('\\', "/"))
+            }
+            _ => raw_root,
+        };
         let mut names = StringArena::new();
         let root_label = root_path
             .file_name()
@@ -446,11 +519,27 @@ impl ScanTree {
         Ok(())
     }
 
+    /// Returns `true` when this tree uses POSIX `/` path separators (e.g. SSH/SFTP/FTP/S3
+    /// or Unix root paths) regardless of host OS.
+    #[must_use]
+    pub fn uses_posix_separators(&self) -> bool {
+        self.root_path
+            .to_str()
+            .is_some_and(|s| is_posix_path_str(s, self.source_kind))
+    }
+
     /// Reconstructs the full filesystem path for `id` by walking parent links.
+    ///
+    /// Uses `/` separators for POSIX, URI (`s3://...`), and [`SourceKind::CloudRemote`]
+    /// trees even on Windows, while keeping native separators for Windows local/UNC paths.
     #[must_use]
     pub fn full_path(&self, id: NodeId) -> PathBuf {
         if id == NodeId::ROOT || id.index() >= self.nodes.len() {
-            return self.root_path.clone();
+            return join_path_segments_preserving_style(
+                &self.root_path,
+                std::iter::empty::<&str>(),
+                self.source_kind,
+            );
         }
         let mut segments = Vec::new();
         let mut cursor = Some(id);
@@ -462,11 +551,11 @@ impl ScanTree {
             segments.push(self.names.get(node.name));
             cursor = node.parent;
         }
-        let mut path = self.root_path.clone();
-        for seg in segments.into_iter().rev() {
-            path.push(seg);
-        }
-        path
+        join_path_segments_preserving_style(
+            &self.root_path,
+            segments.into_iter().rev(),
+            self.source_kind,
+        )
     }
 
     /// Iterates over the direct non-removed children of `parent`.

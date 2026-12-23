@@ -48,24 +48,14 @@ struct Symbol {
     radius: f32,
 }
 
-#[derive(Debug, Clone, Copy, Hash)]
-enum Group {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum LegendGroup {
     Folders,
     Files,
     Type(FileCategory),
 }
 
-impl Group {
-    fn matches(self, sector: &SunburstSector) -> bool {
-        match self {
-            Self::Folders => sector.kind == SectorKind::Folder,
-            Self::Files => sector.kind == SectorKind::File,
-            Self::Type(category) => sector.file_category == Some(category),
-        }
-    }
-}
-
-const ALL_FILE_CATEGORIES: &[FileCategory] = &[
+pub(crate) const ALL_FILE_CATEGORIES: [FileCategory; 8] = [
     FileCategory::Video,
     FileCategory::Image,
     FileCategory::Audio,
@@ -76,16 +66,238 @@ const ALL_FILE_CATEGORIES: &[FileCategory] = &[
     FileCategory::Other,
 ];
 
+/// Returns the canonical index of `category` in [`ALL_FILE_CATEGORIES`] (legend order).
+#[must_use]
+pub(crate) const fn file_category_index(category: FileCategory) -> usize {
+    match category {
+        FileCategory::Video => 0,
+        FileCategory::Image => 1,
+        FileCategory::Audio => 2,
+        FileCategory::Archive => 3,
+        FileCategory::Document => 4,
+        FileCategory::Code => 5,
+        FileCategory::Application => 6,
+        FileCategory::Other => 7,
+    }
+}
+
+/// Active hover state passed from the sunburst to [`MapKey::paint_legend`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct HoveredLegendState {
+    pub kind: Option<SectorKind>,
+    /// Normalized `[0.0, 1.0]` share per [`FileCategory`] in [`ALL_FILE_CATEGORIES`] order.
+    pub category_shares: [f32; 8],
+}
+
+impl HoveredLegendState {
+    #[must_use]
+    pub(crate) fn for_file(category: Option<FileCategory>) -> Self {
+        let mut shares = [0.0f32; 8];
+        if let Some(cat) = category {
+            shares[file_category_index(cat)] = 1.0;
+        }
+        Self {
+            kind: Some(SectorKind::File),
+            category_shares: shares,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn for_folder(category_shares: [f32; 8]) -> Self {
+        Self {
+            kind: Some(SectorKind::Folder),
+            category_shares,
+        }
+    }
+}
+
+/// Returns Original Troy's canonical dark or light theme palette for the sunburst
+/// legend, selected from canvas darkness so embedded host themes (e.g. terminal green
+/// or custom palettes) never alter the legend's colors.
+#[must_use]
+pub(crate) fn canonical_legend_palette(pal: &ThemePalette) -> ThemePalette {
+    if pal.canvas.relative_luminance() < 0.35 {
+        ThemePalette::obsidian_dark()
+    } else {
+        ThemePalette::daylight_light()
+    }
+}
+
+/// Returns Original Troy's canonical sky-blue swatch tint for the `Folders` and
+/// `Files` legend entries.
+#[must_use]
+pub(crate) fn legend_swatch_tint(is_dark: bool) -> Color32 {
+    if is_dark {
+        Color32::from_rgb(116, 201, 255)
+    } else {
+        Color32::from_rgb(144, 207, 255)
+    }
+}
+
+/// Computes the logical width required by the vertical sunburst legend column for the
+/// active localization so the sunburst stays clear of long category names without
+/// shifting wide Original Troy layouts unnecessarily.
+#[must_use]
+pub(crate) fn vertical_legend_width(ui: &Ui, strings: &dyn TroyStrings) -> f32 {
+    let p = ui.painter();
+    let header_font = title(ui, 13.0);
+    let sub_font = FontId::proportional(12.0);
+    let cat_font = FontId::proportional(12.0);
+
+    let mut max_right = 132.0_f32;
+    for label in [strings.legend_folders(), strings.legend_files()] {
+        let w = p
+            .layout_no_wrap(label.into_owned(), header_font.clone(), Color32::WHITE)
+            .size()
+            .x;
+        max_right = max_right.max(41.0 + w + 8.0);
+    }
+    for sub in [strings.legend_by_branch(), strings.legend_by_extension()] {
+        let w = p
+            .layout_no_wrap(sub.into_owned(), sub_font.clone(), Color32::WHITE)
+            .size()
+            .x;
+        max_right = max_right.max(41.0 + w + 8.0);
+    }
+    for category in ALL_FILE_CATEGORIES {
+        let w = p
+            .layout_no_wrap(
+                strings.file_category_label(category).into_owned(),
+                cat_font.clone(),
+                Color32::WHITE,
+            )
+            .size()
+            .x;
+        max_right = max_right.max(33.0 + w + 8.0);
+    }
+    max_right.clamp(132.0, 196.0)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct VerticalLegendMetrics {
+    top_pad: f32,
+    swatch_size: egui::Vec2,
+    subtitle_dy: f32,
+    files_gap: f32,
+    cat_start: f32,
+    cat_step: f32,
+    header_font: f32,
+    sub_font: f32,
+    cat_font: f32,
+    dot_r: f32,
+    header_hit_top: f32,
+    header_hit_h: f32,
+    cat_hit_h: f32,
+}
+
+impl VerticalLegendMetrics {
+    /// Default Original Troy vertical legend height (`25 + 58 + 49 + 7*23 + 11`).
+    const FULL_HEIGHT_PX: f32 = 304.0;
+    /// Tightest vertical legend height where all 8 file categories still fit cleanly.
+    const MIN_HEIGHT_PX: f32 = 192.0;
+
+    fn for_height(avail_h: f32) -> Self {
+        let t = ((avail_h - Self::MIN_HEIGHT_PX) / (Self::FULL_HEIGHT_PX - Self::MIN_HEIGHT_PX))
+            .clamp(0.0, 1.0);
+        let lerp = |a: f32, b: f32| a + (b - a) * t;
+        Self {
+            top_pad: lerp(13.0, 25.0),
+            swatch_size: vec2(lerp(22.0, 26.0), lerp(18.0, 22.0)),
+            subtitle_dy: lerp(14.0, 18.0),
+            files_gap: lerp(38.0, 58.0),
+            cat_start: lerp(30.0, 49.0),
+            cat_step: lerp(14.8, 23.0),
+            header_font: lerp(12.0, 13.0),
+            sub_font: lerp(10.5, 12.0),
+            cat_font: lerp(11.0, 12.0),
+            dot_r: lerp(3.8, 4.5),
+            header_hit_top: lerp(11.0, 14.0),
+            header_hit_h: lerp(32.0, 45.0),
+            cat_hit_h: lerp(14.5, 22.0),
+        }
+    }
+}
+
+fn paint_clamped_text(
+    p: &Painter,
+    pos: Pos2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> f32 {
+    let full = p.layout_no_wrap(text.to_owned(), font.clone(), color);
+    let full_w = full.size().x;
+    if max_width <= 0.0 || full_w <= max_width {
+        let rect = Align2::LEFT_CENTER.anchor_size(pos, full.size());
+        p.galley(rect.min, full, color);
+        return full_w;
+    }
+
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    let mut best = String::from("…");
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let mut candidate: String = chars[..mid].iter().collect();
+        candidate.push('…');
+        let w = p
+            .layout_no_wrap(candidate.clone(), font.clone(), color)
+            .size()
+            .x;
+        if w <= max_width {
+            best = candidate;
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let galley = p.layout_no_wrap(best, font, color);
+    let drawn_w = galley.size().x;
+    let rect = Align2::LEFT_CENTER.anchor_size(pos, galley.size());
+    p.galley(rect.min, galley, color);
+    drawn_w
+}
+
+/// Smooth continuous animation toward `target ∈ [0.0, 1.0]` for proportional 1x..2x legend scaling.
+fn legend_scale_anim(ui: &Ui, id: egui::Id, target: f32) -> f32 {
+    let target = target.clamp(0.0, 1.0);
+    let base = ui.style().animation_time;
+    if base <= 0.0 {
+        return target;
+    }
+    let duration = (base * 1.4).clamp(0.08, 0.24);
+    ui.ctx()
+        .animate_value_with_time(id, target, duration)
+        .clamp(0.0, 1.0)
+}
+
 #[derive(Default)]
 pub struct MapKey {
     symbols: Vec<Symbol>,
-    highlights: Vec<(Group, f32)>,
+    highlights: Vec<(LegendGroup, f32)>,
+    pinned: Option<LegendGroup>,
+    active_group: Option<LegendGroup>,
+    pointer_over_legend: bool,
 }
 
 impl MapKey {
     pub fn clear(&mut self) {
         self.symbols.clear();
         self.highlights.clear();
+    }
+
+    pub(crate) fn active_group(&self) -> Option<LegendGroup> {
+        self.active_group
+    }
+
+    pub(crate) fn clear_pinned(&mut self) {
+        self.pinned = None;
+    }
+
+    pub(crate) fn pointer_over_legend(&self) -> bool {
+        self.pointer_over_legend
     }
 
     pub fn record(&mut self, sector: &SunburstSector) {
@@ -131,12 +343,43 @@ impl MapKey {
         !self.highlights.is_empty()
     }
 
-    pub fn dim(&self, sector: &SunburstSector) -> f32 {
+    /// Computes legend-driven dimming using a custom matcher so selecting a file category
+    /// keeps folders and `…smaller objects…` sectors containing that category highlighted.
+    pub(crate) fn dim_with(
+        &self,
+        sector: &SunburstSector,
+        matches_fn: impl Fn(LegendGroup, &SunburstSector) -> bool,
+    ) -> f32 {
         self.highlights
             .iter()
-            .filter(|(group, _)| !group.matches(sector))
+            .filter(|(group, _)| !matches_fn(*group, sector))
             .map(|(_, amount)| 0.69 * amount)
             .fold(0., f32::max)
+    }
+
+    /// Returns `(group, color, strength)` for the strongest active legend highlight matching `sector`.
+    pub(crate) fn active_highlight_match(
+        &self,
+        sector: &SunburstSector,
+        pal: &ThemePalette,
+        matches_fn: impl Fn(LegendGroup, &SunburstSector) -> bool,
+    ) -> Option<(LegendGroup, Color32, f32)> {
+        let legend_pal = canonical_legend_palette(pal);
+        self.highlights
+            .iter()
+            .filter(|(group, amount)| *amount > 0.01 && matches_fn(*group, sector))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|&(group, amount)| {
+                let col = match group {
+                    LegendGroup::Folders | LegendGroup::Files => {
+                        legend_swatch_tint(legend_pal.is_dark)
+                    }
+                    LegendGroup::Type(cat) => {
+                        to_color32(legend_pal.map_file_color(cat, 0, 0).to_srgba8())
+                    }
+                };
+                (group, col, amount)
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -148,95 +391,183 @@ impl MapKey {
         pal: &ThemePalette,
         texture: &TextureHandle,
         compact: bool,
-        hovered_sector: Option<(SectorKind, Option<FileCategory>)>,
+        hovered: HoveredLegendState,
+        present_categories: [bool; 8],
         strings: &dyn TroyStrings,
     ) {
-        let text = to_color32(pal.text_primary);
-        let muted = to_color32(pal.text_secondary);
-        let origin = area.min + vec2(20., if compact { 13. } else { 25. });
+        if let Some(LegendGroup::Type(cat)) = self.pinned {
+            if !present_categories[file_category_index(cat)] {
+                self.pinned = None;
+            }
+        }
+        let legend_pal = canonical_legend_palette(pal);
+        let text = to_color32(legend_pal.text_primary);
+        let muted = to_color32(legend_pal.text_secondary);
+        let tint = legend_swatch_tint(legend_pal.is_dark);
+        let metrics = VerticalLegendMetrics::for_height(area.height());
+        let origin = area.min + vec2(20., if compact { 13. } else { metrics.top_pad });
         self.highlights.clear();
+        self.pointer_over_legend = false;
+        let mut hovered_legend_group: Option<LegendGroup> = None;
+        let primary_clicked = ui.input(|i| i.pointer.primary_clicked());
 
-        let sector_matches = |group: Group| -> bool {
-            let Some((kind, cat)) = hovered_sector else {
-                return false;
-            };
+        let sector_weight = |group: LegendGroup| -> f32 {
             match group {
-                Group::Folders => kind == SectorKind::Folder,
-                // Hovering a file sector scales only the specific file category, not "Files".
-                Group::Files => false,
-                Group::Type(c) => cat == Some(c),
+                LegendGroup::Folders => f32::from(hovered.kind == Some(SectorKind::Folder)),
+                LegendGroup::Files => f32::from(hovered.kind == Some(SectorKind::File)),
+                LegendGroup::Type(c) => hovered.category_shares[file_category_index(c)].clamp(0.0, 1.0),
             }
         };
 
-        // Direct legend hover highlights the legend item and dims unrelated sunburst wedges;
-        // sunburst sector hover smoothly scales only "Folders" (text) or the matching file type.
-        let mut interact_group = |group: Group, hit: Rect, color: Color32| -> f32 {
-            let over_legend =
-                ui.rect_contains_pointer(hit) && !ui.input(|i| i.pointer.any_down());
-            let legend_k = hover(ui, ui.make_persistent_id(("map-legend", group)), over_legend);
-            if legend_k > 0.001 {
-                self.highlights.push((group, legend_k));
-                p.rect_filled(hit, 6, scale_alpha(color, 0.16 * legend_k));
+        // Direct legend hover or click highlights the legend item and dims unrelated sunburst wedges;
+        // clicking toggles a pinned category filter preview (with exact 0 B hub readout when absent).
+        let mut interact_group = |group: LegendGroup, hit: Rect, color: Color32| -> f32 {
+            let inside = ui.rect_contains_pointer(hit);
+            if inside {
+                self.pointer_over_legend = true;
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                if primary_clicked {
+                    if self.pinned == Some(group) {
+                        self.pinned = None;
+                    } else {
+                        self.pinned = Some(group);
+                    }
+                }
             }
-            hover(
+            let over_legend = inside && !ui.input(|i| i.pointer.any_down());
+            if over_legend {
+                hovered_legend_group = Some(group);
+            }
+            let is_pinned = self.pinned == Some(group);
+            let legend_k = hover(
+                ui,
+                ui.make_persistent_id(("map-legend", group)),
+                over_legend || is_pinned,
+            );
+            let eff_k = if is_pinned { 1.0 } else { legend_k };
+            if eff_k > 0.001 {
+                self.highlights.push((group, eff_k));
+                p.rect_filled(
+                    hit,
+                    6,
+                    scale_alpha(color, if is_pinned { 0.24 } else { 0.16 * eff_k }),
+                );
+                if is_pinned {
+                    p.rect_stroke(
+                        hit,
+                        6,
+                        egui::Stroke::new(1.0, scale_alpha(color, 0.78)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+            let target_weight = if is_pinned { 1.0 } else { sector_weight(group) };
+            legend_scale_anim(
                 ui,
                 ui.make_persistent_id(("map-legend-sync", group)),
-                sector_matches(group),
+                target_weight,
             )
         };
 
-        let mut label = |at: Pos2, name: &str, group: Group| {
-            let swatch = Rect::from_center_size(at, vec2(26., 22.));
-            let tint = if pal.is_dark {
-                Color32::from_rgb(116, 201, 255)
+        let max_header_hit_w = (area.width() - 4.0).max(96.0);
+        let mut label = |at: Pos2, name: &str, subtitle: Option<&str>, group: LegendGroup| {
+            let swatch_size = if compact {
+                vec2(26., 22.)
             } else {
-                Color32::from_rgb(144, 207, 255)
+                metrics.swatch_size
             };
-            let hit = Rect::from_min_size(
-                at - vec2(18., 14.),
-                if compact {
-                    vec2(96., 28.)
-                } else {
-                    vec2(126., 45.)
-                },
-            );
+            let hit = if compact {
+                Rect::from_min_size(at - vec2(18., 14.), vec2(96., 28.))
+            } else {
+                let name_w = p
+                    .layout_no_wrap(name.to_owned(), title(ui, metrics.header_font), text)
+                    .size()
+                    .x;
+                let sub_w = subtitle.map_or(0.0, |sub| {
+                    p.layout_no_wrap(sub.to_owned(), FontId::proportional(metrics.sub_font), muted)
+                        .size()
+                        .x
+                });
+                let hit_w = (39.0 + name_w.max(sub_w) + 8.0)
+                    .clamp(126.0_f32.min(max_header_hit_w), max_header_hit_w);
+                Rect::from_min_size(
+                    at - vec2(18., metrics.header_hit_top),
+                    vec2(hit_w, metrics.header_hit_h),
+                )
+            };
             let sync_k = interact_group(group, hit, tint);
-            if matches!(group, Group::Folders) {
-                paint_folder_swatch(p, swatch, texture, tint);
+            let draw_swatch = Rect::from_center_size(at, swatch_size * (1.0 + 0.14 * sync_k));
+            if matches!(group, LegendGroup::Folders) {
+                paint_folder_swatch(p, draw_swatch, texture, tint);
             } else {
-                p.rect_filled(swatch, 2, tint);
+                p.rect_filled(draw_swatch, 2, tint);
             }
-            let text_size = if matches!(group, Group::Folders) {
-                13. + 4.5 * sync_k
+            let base_size = if compact { 13.0 } else { metrics.header_font };
+            let text_size = base_size * (1.0 + sync_k);
+            let text_pos = if compact {
+                at + vec2(21. + 2.0 * sync_k, 0.)
             } else {
-                13.
+                at + vec2(21. + 2.0 * sync_k, -2.5 * sync_k)
             };
-            p.text(
-                at + vec2(21., 0.),
-                Align2::LEFT_CENTER,
-                name,
-                title(ui, text_size),
-                text,
-            );
+            if compact {
+                p.text(text_pos, Align2::LEFT_CENTER, name, title(ui, text_size), text);
+            } else {
+                let avail_w = (area.right() - text_pos.x - 2.0).max(40.0);
+                let _ = paint_clamped_text(
+                    p,
+                    text_pos,
+                    name,
+                    title(ui, text_size),
+                    text,
+                    avail_w * (1.0 + 1.35 * sync_k),
+                );
+                if let Some(sub) = subtitle {
+                    let _ = paint_clamped_text(
+                        p,
+                        at + vec2(21., metrics.subtitle_dy + 5.0 * sync_k),
+                        sub,
+                        FontId::proportional(metrics.sub_font),
+                        muted,
+                        avail_w,
+                    );
+                }
+            }
         };
-        label(origin, strings.legend_folders().as_ref(), Group::Folders);
+
+        let folders_sub = strings.legend_by_branch();
+        let files_sub = strings.legend_by_extension();
+        label(
+            origin,
+            strings.legend_folders().as_ref(),
+            (!compact).then_some(folders_sub.as_ref()),
+            LegendGroup::Folders,
+        );
         let files = origin
             + if compact {
                 vec2(100., 0.)
             } else {
-                vec2(0., 58.)
+                vec2(0., metrics.files_gap)
             };
-        label(files, strings.legend_files().as_ref(), Group::Files);
+        label(
+            files,
+            strings.legend_files().as_ref(),
+            (!compact).then_some(files_sub.as_ref()),
+            LegendGroup::Files,
+        );
         if compact {
-            for (index, &category) in ALL_FILE_CATEGORIES.iter().enumerate() {
-                let at = files + vec2(98. + index as f32 * 24., 0.);
+            for (visible_idx, category) in ALL_FILE_CATEGORIES
+                .into_iter()
+                .filter(|&cat| present_categories[file_category_index(cat)])
+                .enumerate()
+            {
+                let at = files + vec2(98. + visible_idx as f32 * 24., 0.);
                 if at.x + 12. > area.right() {
                     break;
                 }
-                let color = to_color32(pal.map_file_color(category, 0, 0).to_srgba8());
+                let color = to_color32(legend_pal.map_file_color(category, 0, 0).to_srgba8());
                 let hit = Rect::from_center_size(at, vec2(23., 24.));
-                let sync_k = interact_group(Group::Type(category), hit, color);
-                p.circle_filled(at, 5.0 + 3.0 * sync_k, color);
+                let sync_k = interact_group(LegendGroup::Type(category), hit, color);
+                p.circle_filled(at, 5.0 * (1.0 + 0.8 * sync_k), color);
                 ui.interact(
                     hit,
                     ui.make_persistent_id(("type-dot", category)),
@@ -244,42 +575,71 @@ impl MapKey {
                 )
                 .on_hover_text(strings.file_category_label(category).as_ref());
             }
+            self.active_group = hovered_legend_group.or(self.pinned);
             return;
         }
-        for (at, name) in [
-            (origin, strings.legend_by_branch()),
-            (files, strings.legend_by_extension()),
-        ] {
-            p.text(
-                at + vec2(21., 18.),
-                Align2::LEFT_CENTER,
-                name.as_ref(),
-                FontId::proportional(12.),
-                muted,
-            );
-        }
-        for (index, &category) in ALL_FILE_CATEGORIES.iter().enumerate() {
-            let at = files + vec2(0., 49. + index as f32 * 23.);
-            if at.y + 10. > area.bottom() {
+        let max_cat_hit_w = (area.width() - 8.0).max(96.0);
+        let mut deferred_enlarged: Vec<(Pos2, Color32, std::borrow::Cow<'_, str>, f32)> =
+            Vec::new();
+        for (visible_idx, category) in ALL_FILE_CATEGORIES
+            .into_iter()
+            .filter(|&cat| present_categories[file_category_index(cat)])
+            .enumerate()
+        {
+            let at = files + vec2(0., metrics.cat_start + visible_idx as f32 * metrics.cat_step);
+            if at.y + metrics.cat_hit_h * 0.45 > area.bottom() + 1.0 {
                 break;
             }
-            let color = to_color32(pal.map_file_color(category, 0, 0).to_srgba8());
-            let hit = Rect::from_min_size(at - vec2(12., 11.), vec2(132., 22.));
-            let sync_k = interact_group(Group::Type(category), hit, color);
-            p.circle_filled(at, 4.5 + 2.5 * sync_k, color);
-            let font = if sync_k > 0.15 {
-                title(ui, 12. + 4.0 * sync_k)
-            } else {
-                FontId::proportional(12. + 4.0 * sync_k)
-            };
-            p.text(
-                at + vec2(13. + 2.5 * sync_k, 0.),
-                Align2::LEFT_CENTER,
-                strings.file_category_label(category).as_ref(),
-                font,
-                text,
+            let color = to_color32(legend_pal.map_file_color(category, 0, 0).to_srgba8());
+            let cat_label = strings.file_category_label(category);
+            let resting_w = p
+                .layout_no_wrap(
+                    cat_label.as_ref().to_owned(),
+                    FontId::proportional(metrics.cat_font),
+                    text,
+                )
+                .size()
+                .x;
+            let hit_w = (25.0 + resting_w + 8.0)
+                .clamp(132.0_f32.min(max_cat_hit_w), max_cat_hit_w);
+            let hit = Rect::from_min_size(
+                at - vec2(12., metrics.cat_hit_h * 0.5),
+                vec2(hit_w, metrics.cat_hit_h),
             );
+            let sync_k = interact_group(LegendGroup::Type(category), hit, color);
+            if sync_k > 0.01 {
+                deferred_enlarged.push((at, color, cat_label, sync_k));
+            } else {
+                p.circle_filled(at, metrics.dot_r, color);
+                let text_pos = at + vec2(13., 0.);
+                let avail_cat_w = (area.right() - text_pos.x - 2.0).max(40.0);
+                let _ = paint_clamped_text(
+                    p,
+                    text_pos,
+                    cat_label.as_ref(),
+                    FontId::proportional(metrics.cat_font),
+                    text,
+                    avail_cat_w,
+                );
+            }
         }
+        // Paint enlarged category labels in ascending weight order so the dominant category sits on top.
+        deferred_enlarged.sort_by(|a, b| a.3.total_cmp(&b.3));
+        for (at, color, cat_label, sync_k) in deferred_enlarged {
+            let dot_r = metrics.dot_r * (1.0 + 0.65 * sync_k);
+            p.circle_filled(at, dot_r, color);
+            let text_size = metrics.cat_font * (1.0 + sync_k);
+            let font = if sync_k > 0.05 {
+                title(ui, text_size)
+            } else {
+                FontId::proportional(text_size)
+            };
+            let text_pos = at + vec2(13. + 3.5 * sync_k, 0.);
+            let base_avail = (area.right() - text_pos.x - 2.0).max(40.0);
+            let avail_cat_w = base_avail * (1.0 + 1.35 * sync_k);
+            let _ = paint_clamped_text(p, text_pos, cat_label.as_ref(), font, text, avail_cat_w);
+        }
+        self.active_group = hovered_legend_group.or(self.pinned);
     }
 }
 

@@ -48,18 +48,38 @@ pub(crate) fn show_sidebar_with_policy_and_strings(
         .map_or(fallback.as_ref(), |t| t.name(state.current_root));
     let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::hover());
     let expanded = state.smaller_objects_parent == Some(state.current_root);
+    let collapse_text = strings.collapse_smaller();
+    let collapse_btn_w = if expanded {
+        let text_w = ui
+            .painter()
+            .layout_no_wrap(
+                collapse_text.as_ref().to_owned(),
+                egui::TextStyle::Button.resolve(ui.style()),
+                to_color32(palette.text_primary),
+            )
+            .size()
+            .x;
+        (text_w + 24.0)
+            .ceil()
+            .clamp(78.0, (header.width() * 0.48).max(78.0))
+    } else {
+        0.0
+    };
     line(
         ui.painter(),
         header.left_center() + vec2(7., 0.),
-        header.width() - if expanded { 152. } else { 12. },
+        (header.width() - if expanded { collapse_btn_w + 16. } else { 12. }).max(24.0),
         root,
         title(ui, 19.),
         to_color32(palette.text_primary),
     );
     if expanded {
-        let btn = Rect::from_center_size(header.right_center() - vec2(70., 0.), vec2(140., 30.));
+        let btn = Rect::from_center_size(
+            header.right_center() - vec2(collapse_btn_w * 0.5, 0.),
+            vec2(collapse_btn_w, 30.),
+        );
         if ui
-            .put(btn, egui::Button::new(strings.collapse_smaller().as_ref()))
+            .put(btn, egui::Button::new(collapse_text.as_ref()))
             .clicked()
         {
             actions.push(SidebarAction::CloseSmallerObjects);

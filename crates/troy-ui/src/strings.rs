@@ -47,7 +47,7 @@ pub trait TroyStrings: Send + Sync {
         Cow::Borrowed("Rescan")
     }
     fn admin_badge(&self) -> Cow<'static, str> {
-        Cow::Borrowed("Administrator")
+        Cow::Borrowed("Admin")
     }
     fn partial_badge(&self) -> Cow<'static, str> {
         Cow::Borrowed("Partial")
@@ -134,7 +134,7 @@ pub trait TroyStrings: Send + Sync {
         Cow::Borrowed("Cancel")
     }
     fn stop_and_show_collected(&self) -> Cow<'static, str> {
-        Cow::Borrowed("Stop & Show Collected")
+        Cow::Borrowed("Stop & Show")
     }
     fn stop_and_show_collected_tooltip(&self) -> Cow<'static, str> {
         Cow::Borrowed("Stop scanning now and inspect all items already gathered")
@@ -154,7 +154,7 @@ pub trait TroyStrings: Send + Sync {
         Cow::Borrowed("Folder")
     }
     fn collapse_smaller(&self) -> Cow<'static, str> {
-        Cow::Borrowed("Collapse smaller")
+        Cow::Borrowed("Collapse")
     }
     fn empty_folder(&self) -> Cow<'static, str> {
         Cow::Borrowed("Empty folder (0 B)")
@@ -219,6 +219,18 @@ pub trait TroyStrings: Send + Sync {
     fn tooltip_mark_for_deletion(&self) -> Cow<'static, str> {
         Cow::Borrowed("Mark for deletion")
     }
+    fn ctx_add_to_collector(&self) -> Cow<'static, str> {
+        Cow::Borrowed("Add to Collector")
+    }
+    fn volume_total_label(&self) -> Cow<'static, str> {
+        Cow::Borrowed("Total")
+    }
+    fn volume_free_label(&self) -> Cow<'static, str> {
+        Cow::Borrowed("Free")
+    }
+    fn volume_used_label(&self) -> Cow<'static, str> {
+        Cow::Borrowed("Used")
+    }
     fn open_folder(&self) -> Cow<'static, str> {
         Cow::Borrowed("Open folder")
     }
@@ -230,6 +242,9 @@ pub trait TroyStrings: Send + Sync {
     }
     fn rescan_folder_action(&self) -> Cow<'static, str> {
         Cow::Borrowed("Rescan Folder")
+    }
+    fn reset_zoom_action(&self) -> Cow<'static, str> {
+        Cow::Borrowed("Reset Zoom")
     }
 
     // ── Collector & Delete Confirmation ────────────────────────────────────
@@ -329,7 +344,7 @@ pub trait TroyStrings: Send + Sync {
         Cow::Borrowed("Owners")
     }
     fn show_all_button(&self) -> Cow<'static, str> {
-        Cow::Borrowed("Show All")
+        Cow::Borrowed("All")
     }
     fn show_all_owners_tooltip(&self) -> Cow<'static, str> {
         Cow::Borrowed("Clear owner filter and show all files")

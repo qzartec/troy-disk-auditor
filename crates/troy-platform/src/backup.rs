@@ -352,9 +352,21 @@ pub fn query_available_space(path: &Path) -> Result<u64, String> {
     }
 }
 
-/// Resolves the final target path for `req` purely in memory without touching the filesystem.
+/// Resolves the final target path for `req` purely in memory without touching the filesystem,
+/// preserving POSIX `/` separators for POSIX/URI remote destinations even on Windows.
 #[must_use]
 pub fn resolve_backup_target_path(req: &BackupRequest) -> PathBuf {
+    resolve_backup_target_path_for_kind(req, troy_model::SourceKind::Folder)
+}
+
+/// Resolves the final target path for `req` using `source_kind` to preserve POSIX `/`
+/// separators for remote destinations (including bare S3 prefixes) while keeping native
+/// separators for Windows local/UNC paths.
+#[must_use]
+pub fn resolve_backup_target_path_for_kind(
+    req: &BackupRequest,
+    source_kind: troy_model::SourceKind,
+) -> PathBuf {
     let clean_name = req.target_name.trim();
     let final_name = match req.mode {
         BackupMode::Copy => clean_name.to_string(),
@@ -368,7 +380,7 @@ pub fn resolve_backup_target_path(req: &BackupRequest) -> PathBuf {
             }
         }
     };
-    req.destination_dir.join(final_name)
+    troy_model::join_path_preserving_style(&req.destination_dir, &final_name, source_kind)
 }
 
 /// Validates a [`BackupRequest`] purely in memory using pre-probed disk information
@@ -402,7 +414,7 @@ pub fn validate_backup_request_with_disk_info(
             }
         }
     };
-    let resolved_target_path = req.destination_dir.join(&final_name);
+    let resolved_target_path = resolve_backup_target_path(req);
 
     let mut error = None;
     let mut warning = None;
@@ -3033,8 +3045,24 @@ fn run_backend_backup_job(
                 if ctx.check_control().is_err() {
                     return Err(());
                 }
-                let dst_path = target_path.join(&entry.relative_path);
-                let display_name = entry.relative_path.to_string_lossy().into_owned();
+                let rel_str = entry.relative_path.to_string_lossy();
+                let rel_segments: Vec<&str> = rel_str
+                    .split(['/', '\\'])
+                    .filter(|s| !s.is_empty() && *s != ".")
+                    .collect();
+                let dst_path = troy_model::join_path_segments_preserving_style(
+                    &target_path,
+                    rel_segments.iter().copied(),
+                    troy_model::SourceKind::Folder,
+                );
+                let display_name = if troy_model::is_posix_path_str(
+                    &target_path.to_string_lossy(),
+                    troy_model::SourceKind::Folder,
+                ) {
+                    rel_segments.join("/")
+                } else {
+                    entry.relative_path.to_string_lossy().into_owned()
+                };
                 ctx.update(|s| {
                     s.current_file_name = display_name.clone();
                     s.current_file_bytes = 0;

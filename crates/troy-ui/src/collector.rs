@@ -15,7 +15,7 @@ use troy_state::{AppState, CollectorSortColumn, DELETE_COUNTDOWN_SECS};
 
 use crate::strings::{DefaultEnglishStrings, TroyStrings};
 use crate::theme::{paint_ambient_glow, scale_alpha, to_color32};
-use crate::widgets::{button, icon, title, Icon, Kind};
+use crate::widgets::{button, icon, measure_button_width, title, Icon, Kind};
 
 /// User action emitted by [`show_collector`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,12 +72,18 @@ pub fn show_delete_confirm_dialog_with_strings(
     let muted = to_color32(palette.text_secondary);
     let critical = to_color32(palette.critical);
 
+    let vp = ctx.input(|i| i.viewport_rect());
+    let max_w = 460.0_f32.min((vp.width() - 24.0).max(280.0));
+    let max_h = (vp.height() - 24.0).max(200.0);
+
     Window::new(strings.confirm_deletion_title().as_ref())
         .collapsible(false)
         .resizable(false)
         .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .fixed_size([460.0, 290.0])
+        .default_size([max_w, 290.0_f32.min(max_h)])
+        .max_width(max_w)
+        .max_height(max_h)
         .frame(
             egui::Frame::NONE
                 .fill(to_color32(palette.surface))
@@ -86,6 +92,11 @@ pub fn show_delete_confirm_dialog_with_strings(
                 .inner_margin(egui::Margin::same(16)),
         )
         .show(ctx, |ui| {
+            ScrollArea::vertical()
+                .id_salt("delete_confirm_body_scroll")
+                .max_height((max_h - 104.0).max(80.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
             let prompt = match delete_mode {
                 DeleteMode::Permanent => strings.confirm_delete_permanent_prompt(),
                 DeleteMode::SystemTrash => strings.confirm_delete_trash_prompt(),
@@ -152,6 +163,7 @@ pub fn show_delete_confirm_dialog_with_strings(
                 DeleteMode::SystemTrash => (strings.confirm_delete_trash_note(), muted),
             };
             ui.label(RichText::new(note.0.as_ref()).small().color(note.1));
+                });
 
             ui.add_space(10.0);
             ui.separator();
@@ -237,104 +249,127 @@ pub fn show_collector_with_strings(
             ui.separator();
         }
 
-        // Compact pill row (with spring bounce indicator)
+        // Compact pill row (with spring bounce indicator):
+        // Lay out right-aligned action buttons first so long localized hints on the left
+        // truncate cleanly and never clip or squash Backup / Delete / Expand buttons.
         let scale = state.clock.motion.pill_scale();
-        ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width().max(1.0), 36.0),
+            Layout::right_to_left(Align::Center),
+            |ui| {
             let accent = crate::theme::staged_color(palette);
             let primary_accent = to_color32(palette.accent_primary);
             let muted = to_color32(palette.text_secondary);
             let empty = state.collector.is_empty();
-            let (tray, _) = ui.allocate_exact_size(Vec2::splat(36.), Sense::hover());
-            ui.painter()
-                .circle_filled(tray.center(), 17. * scale, scale_alpha(accent, 0.12));
-            icon(
-                ui.painter(),
-                tray.center(),
-                Icon::Tray,
-                if empty { muted } else { accent },
-            );
-            ui.label(RichText::new(strings.collector_title().as_ref()).font(title(ui, 16.)));
-            if empty {
-                ui.label(RichText::new(strings.collector_empty_hint().as_ref()).color(muted));
-            } else {
-                let total = format_size(summary.total_allocated_bytes, state.size_unit);
-                ui.label(
-                    RichText::new(strings.item_count_summary(summary.item_count, &total))
-                        .color(accent),
-                );
-            }
-            if let Some(reason) = state.collector.last_rejected_reason() {
-                ui.label(
-                    RichText::new(reason.description())
-                        .small()
-                        .color(to_color32(palette.critical)),
-                );
-            }
+            let has_items = !empty;
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let has_items = !state.collector.is_empty();
-                // Rightmost: Delete
-                if ui
-                    .add_enabled(
-                        has_items,
-                        egui::Button::new(
-                            RichText::new(strings.delete_button().as_ref()).color(if has_items {
-                                to_color32(palette.critical)
-                            } else {
-                                muted
-                            }),
-                        )
-                        .min_size(Vec2::new(92., 34.))
-                        .fill(scale_alpha(
-                            to_color32(if has_items {
-                                palette.critical
-                            } else {
-                                palette.text_secondary
-                            }),
-                            0.12,
-                        )),
+            // Rightmost: Delete
+            if ui
+                .add_enabled(
+                    has_items,
+                    egui::Button::new(
+                        RichText::new(strings.delete_button().as_ref()).color(if has_items {
+                            to_color32(palette.critical)
+                        } else {
+                            muted
+                        }),
                     )
-                    .clicked()
-                {
-                    actions.push(CollectorAction::StartDelete);
-                }
+                    .min_size(Vec2::new(84., 34.))
+                    .fill(scale_alpha(
+                        to_color32(if has_items {
+                            palette.critical
+                        } else {
+                            palette.text_secondary
+                        }),
+                        0.12,
+                    )),
+                )
+                .clicked()
+            {
+                actions.push(CollectorAction::StartDelete);
+            }
 
-                // Immediately before Delete: Backup
-                if ui
-                    .add_enabled(
-                        has_items,
-                        egui::Button::new(
-                            RichText::new(strings.backup_button().as_ref()).color(if has_items {
-                                primary_accent
-                            } else {
-                                muted
-                            }),
-                        )
-                        .min_size(Vec2::new(92., 34.))
-                        .fill(scale_alpha(
-                            if has_items { primary_accent } else { muted },
-                            0.14,
-                        )),
+            // Immediately before Delete: Backup
+            if ui
+                .add_enabled(
+                    has_items,
+                    egui::Button::new(
+                        RichText::new(strings.backup_button().as_ref()).color(if has_items {
+                            primary_accent
+                        } else {
+                            muted
+                        }),
                     )
-                    .on_hover_text(strings.backup_tooltip().as_ref())
-                    .clicked()
-                {
-                    actions.push(CollectorAction::OpenBackupDialog);
-                }
+                    .min_size(Vec2::new(84., 34.))
+                    .fill(scale_alpha(
+                        if has_items { primary_accent } else { muted },
+                        0.14,
+                    )),
+                )
+                .on_hover_text(strings.backup_tooltip().as_ref())
+                .clicked()
+            {
+                actions.push(CollectorAction::OpenBackupDialog);
+            }
 
-                if has_items {
-                    let expanded = state.collector.is_expanded();
-                    let (label, arrow) = if expanded {
-                        (strings.hide_button(), Icon::Down)
+            if has_items {
+                let expanded = state.collector.is_expanded();
+                let (label, arrow) = if expanded {
+                    (strings.hide_button(), Icon::Down)
+                } else {
+                    (strings.expand_button(), Icon::Up)
+                };
+                let expand_w = measure_button_width(ui, &label, true, 34.0, 88.0);
+                let (btn_rect, _) = ui.allocate_exact_size(Vec2::new(expand_w, 34.), Sense::hover());
+                if button(ui, palette, btn_rect, &label, Some(arrow), Kind::Quiet).clicked() {
+                    actions.push(CollectorAction::ToggleExpanded);
+                }
+            }
+
+            let left_w = ui.available_width().max(40.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, 36.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_max_width(left_w);
+                    let (tray, _) = ui.allocate_exact_size(Vec2::splat(36.), Sense::hover());
+                    ui.painter()
+                        .circle_filled(tray.center(), 17. * scale, scale_alpha(accent, 0.12));
+                    icon(
+                        ui.painter(),
+                        tray.center(),
+                        Icon::Tray,
+                        if empty { muted } else { accent },
+                    );
+                    ui.label(
+                        RichText::new(strings.collector_title().as_ref()).font(title(ui, 16.)),
+                    );
+                    if let Some(reason) = state.collector.last_rejected_reason() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(reason.description())
+                                    .small()
+                                    .color(to_color32(palette.critical)),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(reason.description());
+                    } else if empty {
+                        let hint = strings.collector_empty_hint();
+                        ui.add(
+                            egui::Label::new(RichText::new(hint.as_ref()).color(muted)).truncate(),
+                        )
+                        .on_hover_text(hint.as_ref());
                     } else {
-                        (strings.expand_button(), Icon::Up)
-                    };
-                    let (btn_rect, _) = ui.allocate_exact_size(Vec2::new(98., 34.), Sense::hover());
-                    if button(ui, palette, btn_rect, &label, Some(arrow), Kind::Quiet).clicked() {
-                        actions.push(CollectorAction::ToggleExpanded);
+                        let total = format_size(summary.total_allocated_bytes, state.size_unit);
+                        let summary_text = strings.item_count_summary(summary.item_count, &total);
+                        ui.add(
+                            egui::Label::new(RichText::new(&summary_text).color(accent)).truncate(),
+                        )
+                        .on_hover_text(&summary_text);
                     }
-                }
-            });
+                },
+            );
         });
     });
 
@@ -419,24 +454,49 @@ fn render_expanded_table(
     let primary = to_color32(palette.text_primary);
     let accent = to_color32(palette.accent_primary);
 
-    // Top controls row: title, search box, Export XLSX, Clear, Hide
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(format!(
-                "{} — {}",
-                strings.collector_title(),
-                strings.item_count_summary(
-                    summary.item_count,
-                    &format_size(summary.total_allocated_bytes, state.size_unit)
-                )
-            ))
-            .strong(),
-        );
-        ui.add_space(10.0);
+    // Top controls row: title, search box, Export XLSX, Clear, Collapse.
+    // Wraps search onto a second row on narrow / high-DPI viewports so buttons never collide.
+    let header_title = format!(
+        "{} — {}",
+        strings.collector_title(),
+        strings.item_count_summary(
+            summary.item_count,
+            &format_size(summary.total_allocated_bytes, state.size_unit)
+        )
+    );
+    let avail_header_w = ui.available_width().max(120.0);
+    let collapse_label = strings.collapse_button();
+    let collapse_w = measure_button_width(ui, &collapse_label, true, 26.0, 88.0);
+    let btn_font = egui::TextStyle::Button.resolve(ui.style());
+    let small_font = egui::TextStyle::Small.resolve(ui.style());
+    let clear_w = ui
+        .painter()
+        .layout_no_wrap(strings.clear_button().into_owned(), btn_font.clone(), primary)
+        .size()
+        .x
+        + 24.0;
+    let export_w = ui
+        .painter()
+        .layout_no_wrap(strings.export_xlsx_button().into_owned(), small_font, accent)
+        .size()
+        .x
+        + 28.0;
+    let title_w = ui
+        .painter()
+        .layout_no_wrap(
+            header_title.clone(),
+            egui::TextStyle::Body.resolve(ui.style()),
+            primary,
+        )
+        .size()
+        .x;
+    let right_btns_w = collapse_w + clear_w + export_w + 24.0;
+    let single_row_header = avail_header_w >= title_w.min(260.0) + 170.0 + right_btns_w + 24.0;
 
+    let render_search_box = |ui: &mut Ui, desired_w: f32, actions: &mut Vec<CollectorAction>| {
         let mut query = state.collector.search_query.clone();
         let search_resp = ui.add_sized(
-            [210.0, 24.0],
+            [desired_w.max(90.0), 24.0],
             egui::TextEdit::singleline(&mut query).hint_text(strings.search_hint().as_ref()),
         );
         if search_resp.changed() {
@@ -445,14 +505,19 @@ fn render_expanded_table(
         if !state.collector.search_query.is_empty() && ui.small_button("×").clicked() {
             actions.push(CollectorAction::SetSearchQuery(String::new()));
         }
+    };
 
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let (collapse_rect, _) = ui.allocate_exact_size(Vec2::new(98.0, 26.0), Sense::hover());
+    ui.allocate_ui_with_layout(
+        Vec2::new(avail_header_w, 28.0),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            let (collapse_rect, _) =
+                ui.allocate_exact_size(Vec2::new(collapse_w, 26.0), Sense::hover());
             if button(
                 ui,
                 palette,
                 collapse_rect,
-                &strings.collapse_button(),
+                &collapse_label,
                 Some(Icon::Down),
                 Kind::Quiet,
             )
@@ -477,8 +542,57 @@ fn render_expanded_table(
             {
                 actions.push(CollectorAction::ExportXlsx);
             }
+
+            let left_w = ui.available_width().max(40.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, 26.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_max_width(left_w);
+                    if single_row_header {
+                        let max_title = (left_w - 196.0).max(80.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(title_w.min(max_title) + 8.0, 24.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(&header_title).strong())
+                                        .truncate(),
+                                );
+                            },
+                        );
+                        ui.add_space(6.0);
+                        let sw = (ui.available_width()
+                            - if state.collector.search_query.is_empty() {
+                                4.0
+                            } else {
+                                30.0
+                            })
+                        .clamp(120.0, 210.0);
+                        render_search_box(ui, sw, actions);
+                    } else {
+                        ui.add(
+                            egui::Label::new(RichText::new(&header_title).strong()).truncate(),
+                        );
+                    }
+                },
+            );
+        },
+    );
+
+    if !single_row_header {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let sw = (ui.available_width()
+                - if state.collector.search_query.is_empty() {
+                    4.0
+                } else {
+                    30.0
+                })
+            .max(100.0);
+            render_search_box(ui, sw, actions);
         });
-    });
+    }
 
     ui.add_space(6.0);
     let rows = state.collector.filtered_sorted_entries();
@@ -488,9 +602,31 @@ fn render_expanded_table(
     let created_w = 152.0;
     let modified_w = 152.0;
     let size_w = 88.0;
-    let act_w = 104.0;
-    let content_w = (ui.available_width() - row_pad_x * 2.0 - scrollbar_reserve).max(540.0);
-    let path_w = (content_w - created_w - modified_w - size_w - act_w - col_gap * 4.0).max(120.0);
+    let preview_w = ui
+        .painter()
+        .layout_no_wrap(
+            strings.preview_button().into_owned(),
+            btn_font,
+            primary,
+        )
+        .size()
+        .x;
+    let act_w = (preview_w + 52.0).ceil().max(104.0);
+    let avail_content_w = (ui.available_width() - row_pad_x * 2.0 - scrollbar_reserve).max(220.0);
+    let min_path_w = 140.0;
+    let show_created =
+        avail_content_w >= min_path_w + created_w + modified_w + size_w + act_w + col_gap * 4.0;
+    let show_modified =
+        avail_content_w >= min_path_w + modified_w + size_w + act_w + col_gap * 3.0;
+    let mut fixed_w = size_w + act_w + col_gap * 2.0;
+    if show_created {
+        fixed_w += created_w + col_gap;
+    }
+    if show_modified {
+        fixed_w += modified_w + col_gap;
+    }
+    let path_w = (avail_content_w - fixed_w).max(80.0);
+    let content_w = path_w + fixed_w;
 
     // Sortable table header (exact same column geometry as every row below).
     let sort_col = state.collector.sort_column;
@@ -517,45 +653,51 @@ fn render_expanded_table(
                         actions.push(CollectorAction::ToggleSort(CollectorSortColumn::FullPath));
                     }
                 });
-                table_cell(
-                    ui,
-                    created_w,
-                    22.0,
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        if sort_header_button(
-                            ui,
-                            strings.col_created().as_ref(),
-                            sort_col == CollectorSortColumn::Created,
-                            sort_asc,
-                            false,
-                            primary,
-                            accent,
-                        ) {
-                            actions.push(CollectorAction::ToggleSort(CollectorSortColumn::Created));
-                        }
-                    },
-                );
-                table_cell(
-                    ui,
-                    modified_w,
-                    22.0,
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        if sort_header_button(
-                            ui,
-                            strings.col_modified().as_ref(),
-                            sort_col == CollectorSortColumn::Modified,
-                            sort_asc,
-                            false,
-                            primary,
-                            accent,
-                        ) {
-                            actions
-                                .push(CollectorAction::ToggleSort(CollectorSortColumn::Modified));
-                        }
-                    },
-                );
+                if show_created {
+                    table_cell(
+                        ui,
+                        created_w,
+                        22.0,
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            if sort_header_button(
+                                ui,
+                                strings.col_created().as_ref(),
+                                sort_col == CollectorSortColumn::Created,
+                                sort_asc,
+                                false,
+                                primary,
+                                accent,
+                            ) {
+                                actions
+                                    .push(CollectorAction::ToggleSort(CollectorSortColumn::Created));
+                            }
+                        },
+                    );
+                }
+                if show_modified {
+                    table_cell(
+                        ui,
+                        modified_w,
+                        22.0,
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            if sort_header_button(
+                                ui,
+                                strings.col_modified().as_ref(),
+                                sort_col == CollectorSortColumn::Modified,
+                                sort_asc,
+                                false,
+                                primary,
+                                accent,
+                            ) {
+                                actions.push(CollectorAction::ToggleSort(
+                                    CollectorSortColumn::Modified,
+                                ));
+                            }
+                        },
+                    );
+                }
                 table_cell(
                     ui,
                     size_w,
@@ -636,44 +778,48 @@ fn render_expanded_table(
                                     .on_hover_text(full_path.as_ref());
                                 },
                             );
-                            table_cell(
-                                ui,
-                                created_w,
-                                24.0,
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format_unix_timestamp(
-                                                entry.created_unix_secs,
-                                            ))
-                                            .small()
-                                            .monospace()
-                                            .color(muted),
-                                        )
-                                        .truncate(),
-                                    );
-                                },
-                            );
-                            table_cell(
-                                ui,
-                                modified_w,
-                                24.0,
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format_unix_timestamp(
-                                                entry.modified_unix_secs,
-                                            ))
-                                            .small()
-                                            .monospace()
-                                            .color(muted),
-                                        )
-                                        .truncate(),
-                                    );
-                                },
-                            );
+                            if show_created {
+                                table_cell(
+                                    ui,
+                                    created_w,
+                                    24.0,
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format_unix_timestamp(
+                                                    entry.created_unix_secs,
+                                                ))
+                                                .small()
+                                                .monospace()
+                                                .color(muted),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+                            }
+                            if show_modified {
+                                table_cell(
+                                    ui,
+                                    modified_w,
+                                    24.0,
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format_unix_timestamp(
+                                                    entry.modified_unix_secs,
+                                                ))
+                                                .small()
+                                                .monospace()
+                                                .color(muted),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+                            }
                             table_cell(
                                 ui,
                                 size_w,
@@ -753,7 +899,13 @@ fn render_orbital_fuse_bar(
         });
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let base_size = Vec2::new(148.0, 34.0);
+            let label = strings.cancel_countdown_label(rem);
+            let label_w = ui
+                .painter()
+                .layout_no_wrap(label.clone(), egui::FontId::proportional(14.0), Color32::WHITE)
+                .size()
+                .x;
+            let base_size = Vec2::new((label_w + 34.0).ceil().max(136.0), 34.0);
             let (slot, _) = ui.allocate_exact_size(base_size, Sense::hover());
             let scaled_size = base_size * scale;
             // Expand upward & leftward from the bottom-right corner like a dock icon
@@ -763,7 +915,6 @@ fn render_orbital_fuse_bar(
                 scaled_size,
             );
             let critical = to_color32(palette.critical);
-            let label = strings.cancel_countdown_label(rem);
             egui::Area::new(ui.scope_id().with("cancel_delete_pulse_btn"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(btn_rect.min)

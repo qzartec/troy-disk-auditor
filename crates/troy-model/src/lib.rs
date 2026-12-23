@@ -23,6 +23,7 @@ pub use ipc::{
     HelperNodeBatchItem, HelperRequest, ScanErrorKind, ScanProgress, ScanStreamEvent,
 };
 pub use tree::{
-    ChildIter, NameSpan, NewNodeSpec, Node, NodeFlags, NodeId, ScanTree, StringArena, TreeError,
+    is_posix_path_str, join_path_preserving_style, join_path_segments_preserving_style, ChildIter,
+    NameSpan, NewNodeSpec, Node, NodeFlags, NodeId, ScanTree, StringArena, TreeError,
     OWNER_UNKNOWN,
 };

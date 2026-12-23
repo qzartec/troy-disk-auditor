@@ -39,9 +39,10 @@ Built for speed, safety, and clarity — single standalone native executable, hi
   - **Local & SMB/UNC network folders with credentials:** Pick any local folder or connect directly to network shares (`\\server\share`) from Storage overview using non-blocking SMB username/password authentication, tuned with a bounded 6-worker network pool, query-class caching, and automatic transient-error retries.
 - **Accurate disk accounting:** Measures real on-disk allocated footprint, deduplicates hard links accurately, safely skips symlinks/reparse points and external mount boundaries, and reports hidden volume space.
 - **Interactive sunburst map & direct Owner filtering:**
-  - Fine 45° cross-hatched folders vs. flat semantic category-colored file wedges across 8 categories (Video, Image, Audio, Archive/ISO, Document, Code/config, App/library, Other).
-  - Smooth ~2× radial-lens narrow-sector magnification on hover/selection, synchronized right sidebar, live full-path readout bar, Quick Preview, and breadcrumb navigation.
-  - Compact vertical **Owners** filter right above the legend — select one or multiple owners to isolate their exact files and sizes immediately, or click **Show All** to restore the full tree.
+  - **Proportional radial folder coloring:** Folder wedges display inner-to-outer radial color bands in legend order matching the exact byte composition of files inside each folder, overlaid with subtle 45° cross-hatching, while files render as crisp flat fills across 8 semantic categories (Video, Image, Audio, Archive/ISO, Document, Code/config, App/library, Other).
+  - **Cascading descendant highlight & stable lens magnification:** Highlighting a folder lifts and highlights all descendant folders and files across every deeper ring; moving into magnified subsectors tracks lifted coordinates smoothly without jumping.
+  - **Interactive zoom, pan & context menu:** Zoom with `Ctrl + Mouse Wheel` or `Ctrl + +`/`-` (`Ctrl + 0`, double-click empty space, or right-click `Reset Zoom` to reset), pan by dragging, and right-click any sector for instant Collector staging, Quick Preview, Reveal, or Rescan actions.
+  - **Smart dynamic legend, volume capacity card & Owner filtering:** Automatically hides file categories not present in the current scope, smoothly scales legend labels up to 2× in proportion to the hovered file or folder's contents, highlights every folder and grouped slice containing a selected category, displays a live volume capacity gauge above the sunburst, and offers a compact vertical **Owners** filter right above the legend.
 - **Topology-aware RAM-buffered Backup (Copy & Parallel SIMD ZIP):**
   - Back up staged Collector files and folders as a direct copy or a multi-threaded SIMD Deflate `.zip` archive (with automatic stored-block fast-skip for already-compressed media/archives) to local drives or authenticated UNC network shares.
   - **Smart transfer engine:** Automatically chooses strict alternating read-then-write RAM waves ONLY when source and destination share the exact same physical rotational HDD (preventing head thrashing), and switches to an overlapped parallel producer-consumer RAM pipeline with per-media workers and recycled large-file buffers across distinct drives, SSDs, or network shares — with safe automatic fallback to direct streaming under low-memory conditions.
@@ -61,7 +62,7 @@ Download the latest release from [GitHub Releases](https://github.com/qzartec/tr
 
 - **Windows x64:**
   - Single-file executable: download `troy-disk-auditor.exe` and run directly (zero external DLLs required).
-  - Full portable archive: download `TroyDiskAuditor-0.5.0.1-win64.zip` (includes `troy-disk-auditor.exe`, SHA-256 `manifest.json`, CycloneDX SBOM, and licenses).
+  - Full portable archive: download `TroyDiskAuditor-0.6.0.1-win64.zip` (includes `troy-disk-auditor.exe`, SHA-256 `manifest.json`, CycloneDX SBOM, and licenses).
   - **Scoop:**
     ```powershell
     scoop bucket add qzartec https://github.com/qzartec/scoop-bucket
@@ -81,20 +82,20 @@ Download the latest release from [GitHub Releases](https://github.com/qzartec/tr
   sudo dnf install troy-disk-auditor
   ```
 - **Fedora Linux x86_64 (direct RPM):**
-  Download `troy-disk-auditor-0.5.0-1.fc45.x86_64.rpm` from [GitHub Releases](https://github.com/qzartec/troy-disk-auditor/releases) and install:
+  Download `troy-disk-auditor-0.6.0-1.fc45.x86_64.rpm` from [GitHub Releases](https://github.com/qzartec/troy-disk-auditor/releases) and install:
   ```bash
-  sudo dnf install ./troy-disk-auditor-0.5.0-1.fc45.x86_64.rpm
+  sudo dnf install ./troy-disk-auditor-0.6.0-1.fc45.x86_64.rpm
   ```
 - **Debian / Ubuntu (amd64 `.deb`):**
-  Download `troy-disk-auditor_0.5.0_amd64.deb` from [GitHub Releases](https://github.com/qzartec/troy-disk-auditor/releases) and install:
+  Download `troy-disk-auditor_0.6.0_amd64.deb` from [GitHub Releases](https://github.com/qzartec/troy-disk-auditor/releases) and install:
   ```bash
-  sudo apt install ./troy-disk-auditor_0.5.0_amd64.deb
+  sudo apt install ./troy-disk-auditor_0.6.0_amd64.deb
   ```
 - **Universal Linux (`AppImage` x86_64):**
-  Download `Troy-Disk-Auditor-0.5.0-x86_64.AppImage` from [GitHub Releases](https://github.com/qzartec/troy-disk-auditor/releases):
+  Download `Troy-Disk-Auditor-0.6.0-x86_64.AppImage` from [GitHub Releases](https://github.com/qzartec/troy-disk-auditor/releases):
   ```bash
-  chmod +x Troy-Disk-Auditor-0.5.0-x86_64.AppImage
-  ./Troy-Disk-Auditor-0.5.0-x86_64.AppImage
+  chmod +x Troy-Disk-Auditor-0.6.0-x86_64.AppImage
+  ./Troy-Disk-Auditor-0.6.0-x86_64.AppImage
   ```
 - **Linux Homebrew Tap:**
   ```bash

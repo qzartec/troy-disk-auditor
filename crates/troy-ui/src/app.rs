@@ -640,6 +640,10 @@ impl TroyUiApp {
                     if let Some(cb) = &mut self.on_scan_request {
                         cb(path, label, is_admin, false);
                     }
+                } else if self.host_config.embedded_mode {
+                    if let Some(cb) = &mut self.on_scan_request {
+                        cb(PathBuf::new(), String::new(), false, false);
+                    }
                 }
             }
             ShortcutEffect::NeedsRescanAll => {
@@ -649,6 +653,10 @@ impl TroyUiApp {
                     let is_admin = tree.is_admin;
                     if let Some(cb) = &mut self.on_scan_request {
                         cb(path, label, is_admin, false);
+                    }
+                } else if self.host_config.embedded_mode {
+                    if let Some(cb) = &mut self.on_scan_request {
+                        cb(PathBuf::new(), String::new(), false, false);
                     }
                 }
             }
@@ -855,6 +863,29 @@ impl TroyUiApp {
                 SunburstAction::ContextMenu { node_id, .. } => {
                     self.state.select_node(Some(node_id));
                 }
+                SunburstAction::QuickPreview(id) => {
+                    let _ = self
+                        .state
+                        .open_quick_preview(id, self.services.preview.as_ref());
+                }
+                SunburstAction::RevealInFileManager(id) => {
+                    if let Some(tree) = &self.state.tree {
+                        let path = tree.full_path(id);
+                        if let Err(err) = self.services.file_manager.reveal_in_file_manager(&path) {
+                            self.state.set_toast(ToastMessage::error(err));
+                        }
+                    }
+                }
+                SunburstAction::RescanFolder(id) => {
+                    if let Some(tree) = &self.state.tree {
+                        let path = tree.full_path(id);
+                        let label = tree.name(id).to_string();
+                        let is_admin = tree.is_admin;
+                        if let Some(cb) = &mut self.on_scan_request {
+                            cb(path, label, is_admin, false);
+                        }
+                    }
+                }
             }
         }
     }
@@ -990,8 +1021,12 @@ impl TroyUiApp {
                 CollectorAction::CancelDelete => {
                     self.confirm_delete_dialog = false;
                     if self.state.collector.cancel_delete() {
-                        self.state
-                            .set_toast(ToastMessage::info("Deletion cancelled"));
+                        let msg = self
+                            .host_config
+                            .strings
+                            .toast_deletion_cancelled()
+                            .into_owned();
+                        self.state.set_toast(ToastMessage::info(msg));
                     }
                 }
                 CollectorAction::SetSearchQuery(q) => {
@@ -1009,8 +1044,12 @@ impl TroyUiApp {
                         .cloned()
                         .collect();
                     if entries.is_empty() {
-                        self.state
-                            .set_toast(ToastMessage::info("No items to export"));
+                        let msg = self
+                            .host_config
+                            .strings
+                            .toast_no_items_export()
+                            .into_owned();
+                        self.state.set_toast(ToastMessage::info(msg));
                         continue;
                     }
                     let default_name = "troy_collector_export.xlsx";
@@ -1021,11 +1060,11 @@ impl TroyUiApp {
                     if let Some(path) = out_path {
                         match export_collector_to_xlsx(&entries, self.state.size_unit, &path) {
                             Ok(()) => {
-                                self.state.set_toast(ToastMessage::info(format!(
-                                    "Exported {} item(s) to {}",
+                                let msg = self.host_config.strings.toast_exported_items(
                                     entries.len(),
-                                    path.display()
-                                )));
+                                    &path.display().to_string(),
+                                );
+                                self.state.set_toast(ToastMessage::info(msg));
                             }
                             Err(err) => {
                                 self.state.set_toast(ToastMessage::error(err));

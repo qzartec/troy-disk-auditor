@@ -49,6 +49,12 @@
   <url type="bugtracker">https://github.com/qzartec/troy-disk-auditor/issues</url>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.6.0" date="2026-12-23">
+      <url type="details">https://github.com/qzartec/troy-disk-auditor/releases/tag/v0.6.0-1.fc45</url>
+      <description>
+        <p>Proportional radial folder coloring, cascading descendant sector highlighting with stable magnified lens hit-testing, smooth 2x proportional map legend scaling with absent-category hiding, full category highlighting across folders and grouped slices, interactive sunburst zoom/pan/reset, top-right volume capacity card, sunburst right-click context menu, and updated screenshots.</p>
+      </description>
+    </release>
     <release version="0.5.0" date="2026-12-23">
       <url type="details">https://github.com/qzartec/troy-disk-auditor/releases/tag/v0.5.0-1.fc45</url>
       <description>

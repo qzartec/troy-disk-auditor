@@ -12,8 +12,9 @@ use egui::{
 use troy_model::{format_size, SizeUnit, ThemePalette};
 use troy_platform::{
     connect_network_folder, default_backup_name, extract_unc_share_root, query_available_space,
-    resolve_backup_target_path, validate_backup_request_with_disk_info, BackupMode, BackupRequest,
-    BackupSourceItem, NetworkConnectResult, TaskQueueSnapshot, TaskStatus, ZipCompressionLevel,
+    resolve_backup_target_path, resolve_backup_target_path_for_kind,
+    validate_backup_request_with_disk_info, BackupMode, BackupRequest, BackupSourceItem,
+    NetworkConnectResult, TaskQueueSnapshot, TaskStatus, ZipCompressionLevel,
 };
 use troy_state::AppState;
 
@@ -64,21 +65,38 @@ pub fn show_owner_filter_bar_with_strings(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let filter_active = state.is_owner_filter_active();
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(strings.owners_header().as_ref()).strong().color(primary));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            filter_active,
-                            egui::Button::new(strings.show_all_button().as_ref()).small(),
-                        )
-                        .on_hover_text(strings.show_all_owners_tooltip().as_ref())
-                        .clicked()
-                    {
-                        actions.push(OwnerFilterAction::SelectAll);
-                    }
-                });
-            });
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width().max(1.0), 24.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                if ui
+                    .add_enabled(
+                        filter_active,
+                        egui::Button::new(strings.show_all_button().as_ref()).small(),
+                    )
+                    .on_hover_text(strings.show_all_owners_tooltip().as_ref())
+                    .clicked()
+                {
+                    actions.push(OwnerFilterAction::SelectAll);
+                }
+                let title_w = ui.available_width().max(32.0);
+                ui.allocate_ui_with_layout(
+                    vec2(title_w, 20.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_max_width(title_w);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(strings.owners_header().as_ref())
+                                    .strong()
+                                    .color(primary),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
+            },
+            );
 
             if state.owner_indexing && state.owner_totals.is_empty() {
                 ui.add_space(4.0);
@@ -526,12 +544,18 @@ pub fn show_backup_dialog_with_host(
         .as_deref()
         .and_then(|id| remote_profiles.iter().find(|p| p.id == id))
         .cloned();
+    let saved_is_smb = selected_profile
+        .as_ref()
+        .is_some_and(|p| p.protocol.eq_ignore_ascii_case("SMB"));
     if dialog.use_saved_connection {
-        req.destination_dir = PathBuf::from(if dialog.remote_path.trim().is_empty() {
-            "/"
+        let trimmed = dialog.remote_path.trim();
+        req.destination_dir = if trimmed.is_empty() {
+            PathBuf::from("/")
+        } else if !saved_is_smb {
+            PathBuf::from(trimmed.replace('\\', "/"))
         } else {
-            dialog.remote_path.trim()
-        });
+            PathBuf::from(trimmed)
+        };
     }
 
     let authenticating = dialog.is_authenticating();
@@ -541,6 +565,10 @@ pub fn show_backup_dialog_with_host(
     let mut validation =
         validate_backup_request_with_disk_info(&req, dest_is_dir, available_bytes, target_exists);
     if dialog.use_saved_connection {
+        if !saved_is_smb {
+            validation.resolved_target_path =
+                resolve_backup_target_path_for_kind(&req, troy_model::SourceKind::CloudRemote);
+        }
         // Override local-only free-space error when targeting a saved remote connection.
         validation.error = None;
         if req.sources.is_empty() {
@@ -569,7 +597,7 @@ pub fn show_backup_dialog_with_host(
     let show_creds_panel = !dialog.confirming
         && !dialog.use_saved_connection
         && (dialog.use_credentials || auth_required.is_some());
-    let win_h = if dialog.use_saved_connection && !dialog.confirming {
+    let win_h: f32 = if dialog.use_saved_connection && !dialog.confirming {
         560.0
     } else if show_creds_panel {
         548.0
@@ -579,9 +607,12 @@ pub fn show_backup_dialog_with_host(
         440.0
     };
     let vp = ctx.input(|i| i.viewport_rect());
+    let max_win_w = 540.0_f32.min((vp.width() - 24.0).max(320.0));
+    let max_win_h = (vp.height() - 24.0).max(260.0);
+    let target_h = win_h.min(max_win_h);
     let default_pos = egui::Pos2::new(
-        (vp.center().x - 270.0).max(vp.left() + 12.0),
-        (vp.center().y - win_h * 0.5).max(vp.top() + 12.0),
+        (vp.center().x - max_win_w * 0.5).max(vp.left() + 12.0),
+        (vp.center().y - target_h * 0.5).max(vp.top() + 12.0),
     );
 
     let win_title = if dialog.confirming {
@@ -596,8 +627,9 @@ pub fn show_backup_dialog_with_host(
     .movable(true)
     .order(egui::Order::Foreground)
     .default_pos(default_pos)
-    .min_size([540.0, win_h])
-    .max_width(540.0)
+    .default_size([max_win_w, target_h])
+    .max_width(max_win_w)
+    .max_height(max_win_h)
     .frame(
         egui::Frame::NONE
             .fill(to_color32(palette.surface))
@@ -616,7 +648,13 @@ pub fn show_backup_dialog_with_host(
         ui.separator();
         ui.add_space(6.0);
 
+        let body_max_h = (max_win_h - 156.0).max(110.0);
         if !dialog.confirming {
+            ScrollArea::vertical()
+                .id_salt("backup_setup_body_scroll")
+                .max_height(body_max_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
             if has_remote_picker {
                 ui.horizontal(|ui| {
                     if ui
@@ -701,19 +739,24 @@ pub fn show_backup_dialog_with_host(
                 ui.add_space(6.0);
                 let remote_path_lbl = ui.label(RichText::new(s.remote_path_label().as_ref()).color(muted));
                 let mut trigger_browse = false;
-                ui.horizontal(|ui| {
-                    let edit = ui
-                        .add_sized(
-                            [ui.available_width() - 154.0, 26.0],
-                            egui::TextEdit::singleline(&mut dialog.remote_path)
-                                .hint_text("/backups"),
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width().max(1.0), 26.0),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(s.browse_button().as_ref())
+                                .min_size(Vec2::new(76.0, 26.0)),
                         )
-                        .labelled_by(remote_path_lbl.id);
-                    if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        .clicked()
+                    {
                         trigger_browse = true;
                     }
                     if ui
-                        .add_sized([54.0, 26.0], egui::Button::new(s.up_button().as_ref()))
+                        .add(
+                            egui::Button::new(s.up_button().as_ref())
+                                .min_size(Vec2::new(48.0, 26.0)),
+                        )
                         .clicked()
                     {
                         let trimmed = dialog.remote_path.trim_end_matches('/');
@@ -723,13 +766,18 @@ pub fn show_backup_dialog_with_host(
                         };
                         trigger_browse = true;
                     }
-                    if ui
-                        .add_sized([88.0, 26.0], egui::Button::new(s.browse_button().as_ref()))
-                        .clicked()
-                    {
+                    let edit = ui
+                        .add_sized(
+                            [ui.available_width().max(80.0), 26.0],
+                            egui::TextEdit::singleline(&mut dialog.remote_path)
+                                .hint_text("/backups"),
+                        )
+                        .labelled_by(remote_path_lbl.id);
+                    if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         trigger_browse = true;
                     }
-                });
+                },
+                );
 
                 let needs_inline_pw = selected_profile
                     .as_ref()
@@ -742,16 +790,17 @@ pub fn show_backup_dialog_with_host(
                             .small()
                             .color(muted),
                     );
-                    ui.horizontal(|ui| {
-                        let pw = ui
-                            .add_sized(
-                                [ui.available_width() - 146.0, 26.0],
-                                egui::TextEdit::singleline(&mut dialog.remote_inline_password)
-                                    .password(!dialog.remote_show_password)
-                                    .hint_text(s.password_label().as_ref()),
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width().max(1.0), 26.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(s.connect_button().as_ref())
+                                    .min_size(Vec2::new(76.0, 26.0)),
                             )
-                            .labelled_by(pw_lbl.id);
-                        if pw.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            .clicked()
+                        {
                             trigger_browse = true;
                         }
                         let toggle = if dialog.remote_show_password {
@@ -760,18 +809,27 @@ pub fn show_backup_dialog_with_host(
                             s.show_password()
                         };
                         if ui
-                            .add_sized([54.0, 26.0], egui::Button::new(toggle.as_ref()))
+                            .add(
+                                egui::Button::new(toggle.as_ref())
+                                    .min_size(Vec2::new(54.0, 26.0)),
+                            )
                             .clicked()
                         {
                             dialog.remote_show_password = !dialog.remote_show_password;
                         }
-                        if ui
-                            .add_sized([80.0, 26.0], egui::Button::new(s.connect_button().as_ref()))
-                            .clicked()
-                        {
+                        let pw = ui
+                            .add_sized(
+                                [ui.available_width().max(80.0), 26.0],
+                                egui::TextEdit::singleline(&mut dialog.remote_inline_password)
+                                    .password(!dialog.remote_show_password)
+                                    .hint_text(s.password_label().as_ref()),
+                            )
+                            .labelled_by(pw_lbl.id);
+                        if pw.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             trigger_browse = true;
                         }
-                    });
+                    },
+                    );
                     ui.label(
                         RichText::new(s.remote_inline_password_note().as_ref())
                             .small()
@@ -864,17 +922,15 @@ pub fn show_backup_dialog_with_host(
             } else {
             // Destination directory (local drive or UNC network share) + system folder picker
             ui.label(RichText::new(s.dest_folder_label().as_ref()).color(muted));
-            ui.horizontal(|ui| {
-                let edit = ui.add_sized(
-                    [ui.available_width() - 108.0, 28.0],
-                    egui::TextEdit::singleline(&mut dialog.destination_dir)
-                        .hint_text(s.dest_folder_hint().as_ref()),
-                );
-                if edit.changed() {
-                    dialog.auth_error = None;
-                }
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width().max(1.0), 28.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
                 if ui
-                    .add_sized([100.0, 28.0], egui::Button::new(s.browse_button().as_ref()))
+                    .add(
+                        egui::Button::new(s.browse_button().as_ref())
+                            .min_size(Vec2::new(86.0, 28.0)),
+                    )
                     .on_hover_text(s.browse_tooltip().as_ref())
                     .clicked()
                 {
@@ -885,7 +941,16 @@ pub fn show_backup_dialog_with_host(
                         }
                     }
                 }
-            });
+                let edit = ui.add_sized(
+                    [ui.available_width().max(100.0), 28.0],
+                    egui::TextEdit::singleline(&mut dialog.destination_dir)
+                        .hint_text(s.dest_folder_hint().as_ref()),
+                );
+                if edit.changed() {
+                    dialog.auth_error = None;
+                }
+            },
+            );
 
             // Optional / auto-expanded network share credentials section
             if is_unc_dest || dialog.use_credentials || auth_required.is_some() {
@@ -909,19 +974,43 @@ pub fn show_backup_dialog_with_host(
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
+                        let small_font = egui::TextStyle::Small.resolve(ui.style());
+                        let u_w = ui
+                            .painter()
+                            .layout_no_wrap(
+                                s.username_label().into_owned(),
+                                small_font.clone(),
+                                muted,
+                            )
+                            .size()
+                            .x;
+                        let p_w = ui
+                            .painter()
+                            .layout_no_wrap(s.password_label().into_owned(), small_font, muted)
+                            .size()
+                            .x;
+                        let label_w = (u_w.max(p_w) + 8.0).ceil().clamp(76.0, 150.0);
+
                         ui.horizontal(|ui| {
-                            ui.add_sized(
-                                [76.0, 24.0],
-                                egui::Label::new(
-                                    RichText::new(s.username_label().as_ref())
-                                        .small()
-                                        .color(muted),
-                                ),
+                            ui.allocate_ui_with_layout(
+                                vec2(label_w, 24.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(s.username_label().as_ref())
+                                                .small()
+                                                .color(muted),
+                                        )
+                                        .selectable(false)
+                                        .truncate(),
+                                    );
+                                },
                             );
                             let u_edit = ui.add_enabled(
                                 !authenticating,
                                 egui::TextEdit::singleline(&mut dialog.username)
-                                    .desired_width(ui.available_width())
+                                    .desired_width(ui.available_width().max(80.0))
                                     .hint_text(r"DOMAIN\user or username"),
                             );
                             if u_edit.lost_focus()
@@ -933,63 +1022,72 @@ pub fn show_backup_dialog_with_host(
                         });
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            ui.add_sized(
-                                [76.0, 24.0],
-                                egui::Label::new(
-                                    RichText::new(s.password_label().as_ref())
-                                        .small()
-                                        .color(muted),
-                                ),
+                            ui.allocate_ui_with_layout(
+                                vec2(label_w, 24.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(s.password_label().as_ref())
+                                                .small()
+                                                .color(muted),
+                                        )
+                                        .selectable(false)
+                                        .truncate(),
+                                    );
+                                },
                             );
-                            let p_edit = ui.add_enabled(
-                                !authenticating,
-                                egui::TextEdit::singleline(&mut dialog.password)
-                                    .password(!dialog.show_password)
-                                    .desired_width((ui.available_width() - 150.0).max(120.0))
-                                    .hint_text(s.password_label().as_ref()),
-                            );
-                            if p_edit.lost_focus()
-                                && !authenticating
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                            {
-                                do_connect = true;
-                            }
-                            let toggle = if dialog.show_password {
-                                s.hide_password()
-                            } else {
-                                s.show_password()
-                            };
-                            if ui
-                                .add_enabled(
-                                    !authenticating,
-                                    egui::Button::new(toggle.as_ref())
-                                        .min_size(Vec2::new(50.0, 24.0)),
-                                )
-                                .clicked()
-                            {
-                                dialog.show_password = !dialog.show_password;
-                            }
-                            let conn_label = if authenticating {
-                                s.connecting_label()
-                            } else {
-                                s.connect_button()
-                            };
-                            if ui
-                                .add_enabled(
-                                    !authenticating && !dialog.username.trim().is_empty(),
-                                    egui::Button::new(
-                                        RichText::new(conn_label.as_ref())
-                                            .small()
-                                            .strong()
-                                            .color(Color32::WHITE),
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let conn_label = if authenticating {
+                                    s.connecting_label()
+                                } else {
+                                    s.connect_button()
+                                };
+                                if ui
+                                    .add_enabled(
+                                        !authenticating && !dialog.username.trim().is_empty(),
+                                        egui::Button::new(
+                                            RichText::new(conn_label.as_ref())
+                                                .small()
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(accent)
+                                        .min_size(Vec2::new(76.0, 24.0)),
                                     )
-                                    .fill(accent)
-                                    .min_size(Vec2::new(86.0, 24.0)),
-                                )
-                                .clicked()
-                            {
-                                do_connect = true;
-                            }
+                                    .clicked()
+                                {
+                                    do_connect = true;
+                                }
+                                let toggle = if dialog.show_password {
+                                    s.hide_password()
+                                } else {
+                                    s.show_password()
+                                };
+                                if ui
+                                    .add_enabled(
+                                        !authenticating,
+                                        egui::Button::new(toggle.as_ref())
+                                            .min_size(Vec2::new(50.0, 24.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    dialog.show_password = !dialog.show_password;
+                                }
+                                let p_edit = ui.add_enabled(
+                                    !authenticating,
+                                    egui::TextEdit::singleline(&mut dialog.password)
+                                        .password(!dialog.show_password)
+                                        .desired_width(ui.available_width().max(80.0))
+                                        .hint_text(s.password_label().as_ref()),
+                                );
+                                if p_edit.lost_focus()
+                                    && !authenticating
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    do_connect = true;
+                                }
+                            });
                         });
                         if let Some(ref aerr) = dialog.auth_error {
                             ui.add_space(4.0);
@@ -1195,6 +1293,7 @@ pub fn show_backup_dialog_with_host(
             } else if let Some(warn) = &validation.warning {
                 ui.label(RichText::new(format!("Warning: {warn}")).small().color(warn_color));
             }
+                });
 
             ui.add_space(10.0);
             ui.separator();
@@ -1221,6 +1320,11 @@ pub fn show_backup_dialog_with_host(
             });
         } else {
             // Step 2: Explicit confirmation summary
+            ScrollArea::vertical()
+                .id_salt("backup_confirm_body_scroll")
+                .max_height(body_max_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
             ui.label(RichText::new(s.review_confirm_heading().as_ref()).strong());
             ui.add_space(8.0);
             egui::Frame::NONE
@@ -1287,8 +1391,9 @@ pub fn show_backup_dialog_with_host(
                 ui.add_space(4.0);
                 ui.label(RichText::new(format!("Warning: {warn}")).small().color(warn_color));
             }
+                });
 
-            ui.add_space(16.0);
+            ui.add_space(12.0);
             ui.separator();
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -1405,12 +1510,18 @@ pub fn show_cancel_all_confirm_dialog_with_strings(
     let muted = to_color32(palette.text_secondary);
     let err_color = to_color32(palette.critical);
 
+    let vp = ctx.input(|i| i.viewport_rect());
+    let max_w = 440.0_f32.min((vp.width() - 24.0).max(280.0));
+    let max_h = (vp.height() - 24.0).max(180.0);
+
     Window::new(strings.cancel_all_tasks_title().as_ref())
         .collapsible(false)
         .resizable(false)
         .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .fixed_size([440.0, 200.0])
+        .default_size([max_w, 200.0_f32.min(max_h)])
+        .max_width(max_w)
+        .max_height(max_h)
         .frame(
             egui::Frame::NONE
                 .fill(to_color32(palette.surface))
@@ -1419,18 +1530,24 @@ pub fn show_cancel_all_confirm_dialog_with_strings(
                 .inner_margin(egui::Margin::same(16)),
         )
         .show(ctx, |ui| {
-            ui.label(
-                RichText::new(strings.cancel_all_tasks_prompt(active_count))
-                    .strong()
-                    .color(primary),
-            );
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(strings.cancel_all_tasks_body().as_ref())
-                    .small()
-                    .color(muted),
-            );
-            ui.add_space(16.0);
+            ScrollArea::vertical()
+                .id_salt("cancel_all_body_scroll")
+                .max_height((max_h - 104.0).max(60.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(strings.cancel_all_tasks_prompt(active_count))
+                            .strong()
+                            .color(primary),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(strings.cancel_all_tasks_body().as_ref())
+                            .small()
+                            .color(muted),
+                    );
+                });
+            ui.add_space(12.0);
             ui.separator();
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -1728,58 +1845,60 @@ pub fn show_task_queue_overlay_positioned_with_strings(
                                 .show(ui, |ui| {
                                     ui.set_min_width(card_inner_w);
                                     ui.set_max_width(card_inner_w);
-                                    ui.horizontal(|ui| {
-                                        let title_w = (card_inner_w - 130.0).max(120.0);
-                                        ui.allocate_ui_with_layout(
-                                            vec2(title_w, 20.0),
-                                            Layout::left_to_right(Align::Center),
-                                            |ui| {
-                                                ui.set_max_width(title_w);
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(&task.title)
-                                                            .strong()
-                                                            .small()
-                                                            .color(primary),
-                                                    )
-                                                    .truncate(),
-                                                );
-                                            },
-                                        );
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                if task.status.is_terminal() {
-                                                    if ui.small_button("×").clicked() {
-                                                        actions
-                                                            .push(TaskQueueAction::Dismiss(task.id));
-                                                    }
-                                                } else {
-                                                    if ui.small_button("Cancel").clicked() {
-                                                        actions
-                                                            .push(TaskQueueAction::Cancel(task.id));
-                                                    }
-                                                    match &task.status {
-                                                        TaskStatus::Running
-                                                        | TaskStatus::Preparing
-                                                            if ui.small_button("Pause").clicked() =>
-                                                        {
-                                                            actions
-                                                                .push(TaskQueueAction::Pause(task.id));
-                                                        }
-                                                        TaskStatus::Paused
-                                                            if ui.small_button("Resume").clicked() =>
-                                                        {
-                                                            actions.push(TaskQueueAction::Resume(
-                                                                task.id,
-                                                            ));
-                                                        }
-                                                        _ => {}
-                                                    }
+                                    ui.allocate_ui_with_layout(
+                                        vec2(card_inner_w, 22.0),
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if task.status.is_terminal() {
+                                                if ui.small_button("×").clicked() {
+                                                    actions
+                                                        .push(TaskQueueAction::Dismiss(task.id));
                                                 }
-                                            },
-                                        );
-                                    });
+                                            } else {
+                                                if ui
+                                                    .small_button(strings.cancel_button().as_ref())
+                                                    .clicked()
+                                                {
+                                                    actions
+                                                        .push(TaskQueueAction::Cancel(task.id));
+                                                }
+                                                match &task.status {
+                                                    TaskStatus::Running
+                                                    | TaskStatus::Preparing
+                                                        if ui.small_button("Pause").clicked() =>
+                                                    {
+                                                        actions
+                                                            .push(TaskQueueAction::Pause(task.id));
+                                                    }
+                                                    TaskStatus::Paused
+                                                        if ui.small_button("Resume").clicked() =>
+                                                    {
+                                                        actions.push(TaskQueueAction::Resume(
+                                                            task.id,
+                                                        ));
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                            let title_w = ui.available_width().max(80.0);
+                                            ui.allocate_ui_with_layout(
+                                                vec2(title_w, 20.0),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.set_max_width(title_w);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&task.title)
+                                                                .strong()
+                                                                .small()
+                                                                .color(primary),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                },
+                                            );
+                                        },
+                                    );
 
                                     // Current file & progress metrics (single truncated line so height never jumps)
                                     if matches!(task.status, TaskStatus::Cancelled) {

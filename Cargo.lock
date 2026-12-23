@@ -3087,7 +3087,7 @@ dependencies = [
 
 [[package]]
 name = "troy-app"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "crossbeam-channel",
  "eframe",
@@ -3108,7 +3108,7 @@ dependencies = [
 
 [[package]]
 name = "troy-cloud"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3118,7 +3118,7 @@ dependencies = [
 
 [[package]]
 name = "troy-helper"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "crossbeam-channel",
  "postcard",
@@ -3130,7 +3130,7 @@ dependencies = [
 
 [[package]]
 name = "troy-model"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -3138,7 +3138,7 @@ dependencies = [
 
 [[package]]
 name = "troy-platform"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "crc32fast",
  "crossbeam-channel",
@@ -3157,7 +3157,7 @@ dependencies = [
 
 [[package]]
 name = "troy-scanner"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "crossbeam-channel",
  "rayon",
@@ -3170,7 +3170,7 @@ dependencies = [
 
 [[package]]
 name = "troy-state"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "troy-model",
  "troy-platform",
@@ -3179,14 +3179,14 @@ dependencies = [
 
 [[package]]
 name = "troy-sunburst"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "troy-model",
 ]
 
 [[package]]
 name = "troy-ui"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "eframe",
  "egui",

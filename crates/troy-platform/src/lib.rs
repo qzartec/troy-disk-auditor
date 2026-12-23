@@ -14,10 +14,10 @@ pub mod zip_writer;
 
 pub use backup::{
     classify_io_error, default_backup_name, default_checkpoint_dir, query_available_space,
-    resolve_backup_target_path, validate_backup_request, validate_backup_request_with_disk_info,
-    AggregateTaskProgress, BackupCheckpoint, BackupErrorDetail, BackupMode, BackupRequest,
-    BackupSourceItem, BackupValidation, TaskKindSummary, TaskProgressSnapshot, TaskQueueManager,
-    TaskQueueSnapshot, TaskStatus,
+    resolve_backup_target_path, resolve_backup_target_path_for_kind, validate_backup_request,
+    validate_backup_request_with_disk_info, AggregateTaskProgress, BackupCheckpoint,
+    BackupErrorDetail, BackupMode, BackupRequest, BackupSourceItem, BackupValidation,
+    TaskKindSummary, TaskProgressSnapshot, TaskQueueManager, TaskQueueSnapshot, TaskStatus,
 };
 pub use deletion::{
     DeleteBatchReport, DeleteMode, DeletionService, MockTrashProvider, OsTrashProvider,

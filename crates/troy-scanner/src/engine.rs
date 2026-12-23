@@ -992,6 +992,8 @@ pub fn scan(
     acc.maybe_emit_progress(root, true);
     let is_partial = cancel.is_partial_stop();
     tree.is_partial = is_partial;
+    tree.volume_used_bytes = vol_stats.used_bytes;
+    tree.volume_total_bytes = vol_stats.total_bytes;
     tree.recompute_aggregates();
     let hidden = if is_partial {
         HiddenSpaceBreakdown::default()

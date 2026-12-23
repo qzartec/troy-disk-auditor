@@ -20,4 +20,5 @@ eframe = { version = "0.38.1", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 
 [dev-dependencies]
+egui = { version = "0.38.1", default-features = false, features = ["default_fonts"] }
 egui_kittest.workspace = true

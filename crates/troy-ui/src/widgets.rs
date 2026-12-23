@@ -21,6 +21,23 @@ pub fn line(p: &Painter, at: Pos2, width: f32, text: &str, font: FontId, color: 
     rect
 }
 
+/// Center-aligned single-line text truncated cleanly to `width`.
+pub fn centered_line(
+    p: &Painter,
+    center: Pos2,
+    width: f32,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> Rect {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.0));
+    let galley = p.layout_job(job);
+    let rect = Align2::CENTER_CENTER.anchor_size(center, galley.size());
+    p.galley(rect.min, galley, color);
+    rect
+}
+
 pub fn hover(ui: &Ui, id: egui::Id, on: bool) -> f32 {
     let duration = ui.style().animation_time;
     if duration <= 0.0 {
@@ -172,6 +189,49 @@ pub enum Kind {
     Quiet,
 }
 
+pub fn measure_button_width(
+    ui: &Ui,
+    label: &str,
+    has_icon: bool,
+    height: f32,
+    min_width: f32,
+) -> f32 {
+    let display = match label {
+        "v" | "<" | ">" => "",
+        "+ Scan Folder…" => "Scan folder",
+        _ => label,
+    };
+    let size = if height >= 38. { 15. } else { 14. };
+    let text_w = if display.is_empty() {
+        0.0
+    } else {
+        ui.painter()
+            .layout_no_wrap(display.to_owned(), title(ui, size), Color32::WHITE)
+            .size()
+            .x
+    };
+    let gap = if has_icon && !display.is_empty() {
+        25.0
+    } else if has_icon {
+        16.0
+    } else {
+        0.0
+    };
+    (text_w + gap + 24.0).ceil().max(min_width)
+}
+
+/// Renders an icon-only button while preserving `accessible_label` for accessibility and tests.
+pub fn icon_button(
+    ui: &mut Ui,
+    pal: &ThemePalette,
+    rect: Rect,
+    accessible_label: &str,
+    symbol: Icon,
+    kind: Kind,
+) -> Response {
+    button_impl(ui, pal, rect, accessible_label, Some(symbol), kind, true)
+}
+
 pub fn button(
     ui: &mut Ui,
     pal: &ThemePalette,
@@ -179,6 +239,18 @@ pub fn button(
     label: &str,
     symbol: Option<Icon>,
     kind: Kind,
+) -> Response {
+    button_impl(ui, pal, rect, label, symbol, kind, false)
+}
+
+fn button_impl(
+    ui: &mut Ui,
+    pal: &ThemePalette,
+    rect: Rect,
+    label: &str,
+    symbol: Option<Icon>,
+    kind: Kind,
+    icon_only: bool,
 ) -> Response {
     let resp = ui
         .interact(rect, ui.make_persistent_id(label), Sense::click())
@@ -190,7 +262,7 @@ pub fn button(
     } else {
         0.0
     });
-    let p = ui.painter();
+    let p = ui.painter_at(rect);
     let accent = to_color32(pal.accent_primary);
     let ink = if pal.is_dark {
         accent
@@ -235,22 +307,29 @@ pub fn button(
         ),
         StrokeKind::Inside,
     );
-    let display = match label {
-        "v" | "<" | ">" | "‹ Overview" => "",
-        "+ Scan Folder…" => "Scan folder",
-        _ => label,
+    let display = if icon_only {
+        ""
+    } else {
+        match label {
+            "v" | "<" | ">" => "",
+            "+ Scan Folder…" => "Scan folder",
+            _ => label,
+        }
     };
     let size = if rect.height() >= 38. { 15. } else { 14. };
-    let text = p.layout_no_wrap(display.into(), title(ui, size), fg);
     let gap = if symbol.is_some() && !display.is_empty() {
         25.
     } else {
         0.
     };
+    let max_text_w = (rect.width() - gap - 14.0).max(1.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(display.into(), title(ui, size), fg);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_text_w);
+    let text = p.layout_job(job);
     let center = rect.center();
     if let Some(i) = symbol {
         icon(
-            p,
+            &p,
             if display.is_empty() {
                 center
             } else {

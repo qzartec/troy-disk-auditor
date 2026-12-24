@@ -1,21 +1,24 @@
 # Troy Disk Auditor — Release Notes
 
-## 0.6.0-1.fc45
+## 0.7.0-1.fc45
 
-Major sunburst visualization and interaction upgrade introducing proportional radial folder coloring, cascading descendant sector highlighting with stable magnified lens hit-testing, smooth 2× proportional map legend scaling, absent-category hiding, full category highlighting across folders and grouped slices, interactive zoom/pan/reset controls, a top-right volume capacity card, and a sunburst right-click context menu.
-
-### Sunburst Visualization & Interaction
-- **Proportional radial folder coloring**: Folder sectors now render inner-to-outer radial color bands in exact map legend order (`Video → Image → Audio → Archive → Document → Code → App → Other`) proportional to the actual byte share of each file type inside that folder, while retaining subtle 45° cross-hatching and Collector/in-flight/restricted state colors.
-- **Cascading descendant highlight & locked magnification lens**: Highlighting or sweeping any folder sector now cascades across all descendant folders and files at every deeper ring; moving the cursor from a magnified sector onto its magnified subsectors tracks the lifted/magnified coordinates smoothly without jumping back to base ring positions.
-- **Interactive sunburst zoom, pan & reset**: Zoom in and out with `Ctrl + +` / `Ctrl + -` or `Ctrl + Mouse Wheel`, reset with `Ctrl + 0`, drag the diagram to pan when zoomed (or with middle mouse button / empty canvas drag), double-click empty space to reset zoom, use `Reset Zoom` in the right-click context menu, or click the bottom-right zoom indicator pill.
-- **Full category highlighting across folders & grouped slices**: Hovering or clicking any category in the map legend now highlights not only matching loose files, but every folder (at any depth) and `…smaller objects…` group containing files of that category, while updating the center hub and readout bar with exact totals.
+Interface refinement displaying the application version directly in the program header and native window title bar, accompanied by refreshed screenshots and cross-platform distribution packages.
 
 ### Interface & Packaging
-- **Dynamic map legend with smooth 2× proportional scaling & absent-category hiding**: File categories that have zero bytes in the current scope are automatically omitted from the legend; hovering a file smoothly enlarges `Files` and its category label up to 2×, while hovering a folder enlarges `Folders` up to 2× and scales every constituent file category proportionally to its share inside that folder.
-- **Top-right volume capacity card & sunburst context menu**: Added the top-right volume capacity gauge card above the sunburst diagram and right-click context menus on both sectors and empty canvas.
-- **Updated product screenshots**: Refreshed all five repository and AppStream screenshots to reflect the `0.6.0` sunburst visualization and interface.
+- **Application version in header and window title**: Added a compact version pill (`v0.7.0`) alongside the brand title in the top Overview header with responsive toolbar layout sizing, and included the version in the native window title bar (`Troy Disk Auditor v0.7.0`) so it remains visible across all views.
+- **Updated product screenshots**: Refreshed the Storage Overview screenshot and AppStream metadata for `0.7.0`.
 
-- Synchronized with Windows `0.6.0.1` from the same source tree.
+- Synchronized with Windows `0.7.0.1` from the same source tree.
+
+## 0.7.0.1
+
+Interface refinement displaying the application version directly in the program header and native window title bar, accompanied by refreshed screenshots and cross-platform distribution packages.
+
+### Interface
+- **Application version in header and window title**: Added a compact version pill (`v0.7.0`) alongside the brand title in the top Overview header with responsive toolbar layout sizing, and included the version in the native window title bar (`Troy Disk Auditor v0.7.0`) so it remains visible across all views.
+- **Updated product screenshots**: Refreshed the Storage Overview screenshot to reflect the version badge in the application header.
+
+- Synchronized with Fedora `0.7.0-1.fc45` from the same source tree.
 
 ## 0.6.0.1
 
@@ -33,6 +36,23 @@ Major sunburst visualization and interaction upgrade introducing proportional ra
 - **Sunburst right-click context menu**: Right-clicking any folder or file sector opens quick actions (`+ Add to Collector` / `× Remove from Collector`, Open folder, Quick Preview, Reveal in File Manager, Rescan Folder, and `Reset Zoom`); right-clicking empty canvas or center hub also exposes `Reset Zoom`.
 
 - Synchronized with Fedora `0.6.0-1.fc45` from the same source tree.
+
+## 0.6.0-1.fc45
+
+Major sunburst visualization and interaction upgrade introducing proportional radial folder coloring, cascading descendant sector highlighting with stable magnified lens hit-testing, smooth 2× proportional map legend scaling, absent-category hiding, full category highlighting across folders and grouped slices, interactive zoom/pan/reset controls, a top-right volume capacity card, and a sunburst right-click context menu.
+
+### Sunburst Visualization & Interaction
+- **Proportional radial folder coloring**: Folder sectors now render inner-to-outer radial color bands in exact map legend order (`Video → Image → Audio → Archive → Document → Code → App → Other`) proportional to the actual byte share of each file type inside that folder, while retaining subtle 45° cross-hatching and Collector/in-flight/restricted state colors.
+- **Cascading descendant highlight & locked magnification lens**: Highlighting or sweeping any folder sector now cascades across all descendant folders and files at every deeper ring; moving the cursor from a magnified sector onto its magnified subsectors tracks the lifted/magnified coordinates smoothly without jumping back to base ring positions.
+- **Interactive sunburst zoom, pan & reset**: Zoom in and out with `Ctrl + +` / `Ctrl + -` or `Ctrl + Mouse Wheel`, reset with `Ctrl + 0`, drag the diagram to pan when zoomed (or with middle mouse button / empty canvas drag), double-click empty space to reset zoom, use `Reset Zoom` in the right-click context menu, or click the bottom-right zoom indicator pill.
+- **Full category highlighting across folders & grouped slices**: Hovering or clicking any category in the map legend now highlights not only matching loose files, but every folder (at any depth) and `…smaller objects…` group containing files of that category, while updating the center hub and readout bar with exact totals.
+
+### Interface & Packaging
+- **Dynamic map legend with smooth 2× proportional scaling & absent-category hiding**: File categories that have zero bytes in the current scope are automatically omitted from the legend; hovering a file smoothly enlarges `Files` and its category label up to 2×, while hovering a folder enlarges `Folders` up to 2× and scales every constituent file category proportionally to its share inside that folder.
+- **Top-right volume capacity card & sunburst context menu**: Added the top-right volume capacity gauge card above the sunburst diagram and right-click context menus on both sectors and empty canvas.
+- **Updated product screenshots**: Refreshed all five repository and AppStream screenshots to reflect the `0.6.0` sunburst visualization and interface.
+
+- Synchronized with Windows `0.6.0.1` from the same source tree.
 
 ## 0.5.0.1
 

@@ -1,4 +1,4 @@
-Troy Disk Auditor 0.6.0.1 — Third-Party Software & Font Notices
+Troy Disk Auditor 0.7.0.1 — Third-Party Software & Font Notices
 Targets covered: x86_64-pc-windows-msvc
 Project License: Apache-2.0 (full text provided in LICENSE / LICENSE.txt; see also NOTICE)
 

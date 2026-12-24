@@ -1,5 +1,25 @@
 # Troy Disk Auditor — Release Notes
 
+## 0.7.0.1
+
+Interface refinement displaying the application version directly in the program header and native window title bar, accompanied by refreshed screenshots and cross-platform distribution packages.
+
+### Interface
+- **Application version in header and window title**: Added a compact version pill (`v0.7.0`) alongside the brand title in the top Overview header with responsive toolbar layout sizing, and included the version in the native window title bar (`Troy Disk Auditor v0.7.0`) so it remains visible across all views.
+- **Updated product screenshots**: Refreshed the Storage Overview screenshot to reflect the version badge in the application header.
+
+- Synchronized with Fedora `0.7.0-1.fc45` from the same source tree.
+
+## 0.7.0-1.fc45
+
+Interface refinement displaying the application version directly in the program header and native window title bar, accompanied by refreshed screenshots and cross-platform distribution packages.
+
+### Interface & Packaging
+- **Application version in header and window title**: Added a compact version pill (`v0.7.0`) alongside the brand title in the top Overview header with responsive toolbar layout sizing, and included the version in the native window title bar (`Troy Disk Auditor v0.7.0`) so it remains visible across all views.
+- **Updated product screenshots**: Refreshed the Storage Overview screenshot and AppStream metadata for `0.7.0`.
+
+- Synchronized with Windows `0.7.0.1` from the same source tree.
+
 ## 0.6.0.1
 
 Major sunburst visualization and interaction upgrade introducing proportional radial folder coloring, cascading descendant sector highlighting with stable magnified lens hit-testing, smooth 2× proportional map legend scaling, absent-category hiding, full category highlighting across folders and grouped slices, interactive zoom/pan/reset controls, a top-right volume capacity card, and a sunburst right-click context menu.

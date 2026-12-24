@@ -367,6 +367,9 @@ impl AppState {
         self.smaller_objects_parent = None;
         self.preview = None;
         self.last_error = None;
+        if self.toast.as_ref().is_some_and(|t| t.is_error) {
+            self.toast = None;
+        }
         self.trigger_blossom_transition();
     }
 

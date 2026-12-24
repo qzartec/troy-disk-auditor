@@ -43,7 +43,7 @@ fn main() -> ExitCode {
         execute_action(action, &mut stdout, |config| {
             let options = build_native_options();
             eframe::run_native(
-                "Troy Disk Auditor",
+                troy_app::runtime::WINDOW_TITLE,
                 options,
                 Box::new(move |cc| {
                     troy_ui::theme::install_fonts(&cc.egui_ctx);

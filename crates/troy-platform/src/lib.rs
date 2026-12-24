@@ -13,11 +13,13 @@ pub mod xlsx;
 pub mod zip_writer;
 
 pub use backup::{
-    classify_io_error, default_backup_name, default_checkpoint_dir, query_available_space,
-    resolve_backup_target_path, resolve_backup_target_path_for_kind, validate_backup_request,
-    validate_backup_request_with_disk_info, AggregateTaskProgress, BackupCheckpoint,
-    BackupErrorDetail, BackupMode, BackupRequest, BackupSourceItem, BackupValidation,
-    TaskKindSummary, TaskProgressSnapshot, TaskQueueManager, TaskQueueSnapshot, TaskStatus,
+    classify_io_error, default_backup_name, default_backup_name_for_sources,
+    default_checkpoint_dir, query_available_space, resolve_backup_target_path,
+    resolve_backup_target_path_for_kind, validate_backup_request,
+    validate_backup_request_with_disk_info, validate_backup_request_with_endpoint_info,
+    AggregateTaskProgress, BackupCheckpoint, BackupErrorDetail, BackupMode, BackupRequest,
+    BackupSourceItem, BackupValidation, TaskKindSummary, TaskProgressSnapshot, TaskQueueManager,
+    TaskQueueSnapshot, TaskStatus, MAX_NAMED_BACKUP_LEN_CHARS,
 };
 pub use deletion::{
     DeleteBatchReport, DeleteMode, DeletionService, MockTrashProvider, OsTrashProvider,

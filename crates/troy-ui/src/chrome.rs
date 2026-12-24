@@ -144,6 +144,7 @@ pub fn show_toolbar_with_config(
     let root_label = s.root_button();
     let back_label = s.back_button();
 
+    let version_label = concat!("v", env!("CARGO_PKG_VERSION"));
     let (left_nav_w, mut source_badge_w) = if show_nav_row {
         if host.embedded_mode {
             let up_w = measure_toolbar_button_width(ui, &up_label, true, 64.0);
@@ -157,7 +158,22 @@ pub fn show_toolbar_with_config(
             (34.0 + 4.0 + back_w + 4.0, 0.0)
         }
     } else {
-        (230.0, 0.0)
+        let title_w = ui
+            .painter()
+            .layout_no_wrap(
+                s.app_title().into_owned(),
+                title(ui, 17.0),
+                egui::Color32::WHITE,
+            )
+            .size()
+            .x;
+        let ver_w = ui
+            .painter()
+            .layout_no_wrap(version_label.to_owned(), title(ui, 11.0), egui::Color32::WHITE)
+            .size()
+            .x
+            + 12.0;
+        ((49.0 + title_w + 8.0 + ver_w + 4.0).max(230.0), 0.0)
     };
 
     let crumb_min = if in_map { 110.0 } else { 0.0 };
@@ -486,13 +502,31 @@ pub fn show_toolbar_with_config(
             title(ui, 10.),
             muted,
         );
-        p.text(
-            c + vec2(30., 7.),
+        let title_pos = c + vec2(30., 7.);
+        let title_rect = p.text(
+            title_pos,
             egui::Align2::LEFT_CENTER,
             s.app_title().as_ref(),
             title(ui, 17.),
             primary,
         );
+        let ver_galley = p.layout_no_wrap(version_label.to_owned(), title(ui, 11.), muted);
+        let pill_w = ver_galley.size().x + 12.0;
+        let pill_rect = Rect::from_center_size(
+            pos2(title_rect.right() + 8.0 + pill_w * 0.5, title_pos.y),
+            vec2(pill_w, 18.0),
+        );
+        p.rect_filled(pill_rect, 9, scale_alpha(muted, 0.12));
+        p.rect_stroke(
+            pill_rect,
+            9,
+            Stroke::new(1.0, scale_alpha(muted, 0.24)),
+            egui::StrokeKind::Inside,
+        );
+        let ver_pos = egui::Align2::CENTER_CENTER
+            .anchor_size(pill_rect.center(), ver_galley.size())
+            .min;
+        p.galley(ver_pos, ver_galley, muted);
     }
     actions
 }

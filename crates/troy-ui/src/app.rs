@@ -481,19 +481,26 @@ impl TroyUiApp {
 
         // Cancel All Tasks confirmation modal dialog (tasks remain paused until user decides)
         if let Some(paused_ids) = self.confirm_cancel_all_paused.take() {
-            let active_count = self
+            let has_uncancelled = self
                 .task_queue
                 .as_ref()
-                .map(|m| {
-                    m.snapshot()
-                        .tasks
-                        .iter()
-                        .filter(|t| t.status.is_active_or_queued())
-                        .count()
-                })
-                .unwrap_or(0);
+                .is_some_and(TaskQueueManager::has_uncancelled_active_tasks);
+            let active_count = if has_uncancelled {
+                self.task_queue
+                    .as_ref()
+                    .map(|m| {
+                        m.snapshot()
+                            .tasks
+                            .iter()
+                            .filter(|t| t.status.is_active_or_queued())
+                            .count()
+                    })
+                    .unwrap_or(0)
+            } else {
+                0
+            };
             if active_count == 0 {
-                // All tasks already finished before user responded.
+                // All tasks already finished or were already cancelled before user responded.
             } else {
                 match show_cancel_all_confirm_dialog_with_strings(
                     &ctx,

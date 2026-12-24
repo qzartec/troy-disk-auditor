@@ -222,12 +222,15 @@ pub fn run_headless_scan(
     run_headless_scan_with_probe(path, backend, &probe, opts)
 }
 
+/// Default native window title including the application version.
+pub const WINDOW_TITLE: &str = concat!("Troy Disk Auditor v", env!("CARGO_PKG_VERSION"));
+
 /// Builds default native window options for the desktop application.
 #[must_use]
 pub fn build_native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_title("Troy Disk Auditor")
+            .with_title(WINDOW_TITLE)
             .with_icon(troy_ui::theme::window_icon())
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([960.0, 640.0]),

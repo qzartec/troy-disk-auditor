@@ -11,9 +11,9 @@ use egui::{
 };
 use troy_model::{format_size, SizeUnit, ThemePalette};
 use troy_platform::{
-    connect_network_folder, default_backup_name, extract_unc_share_root, query_available_space,
-    resolve_backup_target_path, resolve_backup_target_path_for_kind,
-    validate_backup_request_with_disk_info, BackupMode, BackupRequest, BackupSourceItem,
+    connect_network_folder, default_backup_name_for_sources, extract_unc_share_root,
+    query_available_space, resolve_backup_target_path, resolve_backup_target_path_for_kind,
+    validate_backup_request_with_endpoint_info, BackupMode, BackupRequest, BackupSourceItem,
     NetworkConnectResult, TaskQueueSnapshot, TaskStatus, ZipCompressionLevel,
 };
 use troy_state::AppState;
@@ -267,13 +267,18 @@ impl BackupDialogState {
     /// Creates a new dialog initialized with the staged Collector items.
     #[must_use]
     pub fn from_sources(sources: Vec<BackupSourceItem>) -> Self {
+        let folder_name = default_backup_name_for_sources(BackupMode::Copy, &sources);
+        let archive_name = default_backup_name_for_sources(
+            BackupMode::Zip(ZipCompressionLevel::Medium),
+            &sources,
+        );
         Self {
             sources,
             destination_dir: String::new(),
             is_zip: false,
             compression: ZipCompressionLevel::Medium,
-            folder_name: default_backup_name(BackupMode::Copy),
-            archive_name: default_backup_name(BackupMode::Zip(ZipCompressionLevel::Medium)),
+            folder_name,
+            archive_name,
             delete_originals_after: false,
             confirming: false,
             prefilled_from_saved: false,
@@ -453,6 +458,55 @@ pub fn show_backup_dialog_with_connector(
     )
 }
 
+/// Computes the current directory's display name (for the first row of the remote folder tree)
+/// and its parent path (`None` when already at the root).
+fn remote_dir_display_and_parent(remote_path: &str) -> (String, Option<String>) {
+    let raw = remote_path.trim();
+    if raw.is_empty() || raw == "/" {
+        return ("/".to_string(), None);
+    }
+    if raw.contains('\\') {
+        let trimmed = raw.trim_end_matches(['\\', '/']);
+        if let Some(unc_body) = trimmed.strip_prefix("\\\\") {
+            let parts: Vec<&str> = unc_body.split('\\').filter(|s| !s.is_empty()).collect();
+            if parts.len() <= 2 {
+                return (trimmed.to_string(), None);
+            }
+            let leaf = parts.last().copied().unwrap_or(trimmed).to_string();
+            let parent = format!("\\\\{}", parts[..parts.len() - 1].join("\\"));
+            return (leaf, Some(parent));
+        }
+        if trimmed.len() == 2 && trimmed.ends_with(':') {
+            return (format!("{trimmed}\\"), None);
+        }
+        if let Some((par, leaf)) = trimmed.rsplit_once('\\') {
+            let parent = if par.len() == 2 && par.ends_with(':') {
+                format!("{par}\\")
+            } else {
+                par.to_string()
+            };
+            return (leaf.to_string(), Some(parent));
+        }
+        return (trimmed.to_string(), None);
+    }
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return ("/".to_string(), None);
+    }
+    if raw.starts_with('/') {
+        match trimmed.rsplit_once('/') {
+            Some(("", leaf)) => (leaf.to_string(), Some("/".to_string())),
+            Some((par, leaf)) => (leaf.to_string(), Some(par.to_string())),
+            None => (trimmed.to_string(), Some("/".to_string())),
+        }
+    } else {
+        match trimmed.rsplit_once('/') {
+            Some((par, leaf)) => (leaf.to_string(), Some(par.to_string())),
+            None => (trimmed.to_string(), Some(String::new())),
+        }
+    }
+}
+
 /// Renders the Backup modal dialog honoring [`TroyUiHostConfig`] (optional saved-connection
 /// [`crate::DestinationPickerProvider`], subfolder browser, inline password prompt, Streamer Mode,
 /// and localized [`TroyStrings`]).
@@ -539,7 +593,30 @@ pub fn show_backup_dialog_with_host(
         dialog.auth_error = None;
     }
 
-    let selected_profile = dialog
+    if dialog.use_saved_connection {
+        let valid_current = dialog.selected_profile_id.as_deref().is_some_and(|id| {
+            remote_profiles
+                .iter()
+                .any(|p| p.id == id && p.blocked_by_policy.is_none())
+        });
+        if !valid_current {
+            if let Some(first) = remote_profiles
+                .iter()
+                .find(|p| p.blocked_by_policy.is_none())
+            {
+                dialog.selected_profile_id = Some(first.id.clone());
+                dialog.remote_path = first.default_path.clone();
+                dialog.remote_auth_required = first.requires_password_prompt;
+                dialog.remote_browse_error = None;
+                dialog.remote_entries.clear();
+                dialog.remote_free_space = None;
+                dialog.remote_browsing = false;
+                dialog.remote_loaded_key = None;
+            }
+        }
+    }
+
+    let mut selected_profile = dialog
         .selected_profile_id
         .as_deref()
         .and_then(|id| remote_profiles.iter().find(|p| p.id == id))
@@ -562,13 +639,30 @@ pub fn show_backup_dialog_with_host(
     let probe_pending = !dialog.use_saved_connection
         && dest_is_dir.is_none()
         && !req.destination_dir.as_os_str().is_empty();
-    let mut validation =
-        validate_backup_request_with_disk_info(&req, dest_is_dir, available_bytes, target_exists);
+    let source_is_remote = host
+        .source_info
+        .as_ref()
+        .is_some_and(crate::host::HostSourceInfo::is_remote);
+    let same_endpoint = !source_is_remote && !dialog.use_saved_connection;
+    let mut validation = validate_backup_request_with_endpoint_info(
+        &req,
+        dest_is_dir,
+        available_bytes,
+        target_exists,
+        same_endpoint,
+    );
     if dialog.use_saved_connection {
         if !saved_is_smb {
             validation.resolved_target_path =
                 resolve_backup_target_path_for_kind(&req, troy_model::SourceKind::CloudRemote);
         }
+        let target_name = req.target_name.trim();
+        let target_name_invalid = target_name == "."
+            || target_name == ".."
+            || target_name.chars().any(|c| {
+                matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                    || c.is_control()
+            });
         // Override local-only free-space error when targeting a saved remote connection.
         validation.error = None;
         if req.sources.is_empty() {
@@ -582,8 +676,12 @@ pub fn show_backup_dialog_with_host(
                 && dialog.remote_inline_password.is_empty()
             {
                 validation.error = Some("Enter password / passphrase for this connection.".to_string());
-            } else if req.target_name.trim().is_empty() {
+            } else if target_name.is_empty() {
                 validation.error = Some("Please enter a target name.".to_string());
+            } else if target_name_invalid {
+                validation.error = Some(
+                    "Target name contains invalid characters (< > : \" / \\ | ? *).".to_string(),
+                );
             }
         }
     }
@@ -598,7 +696,7 @@ pub fn show_backup_dialog_with_host(
         && !dialog.use_saved_connection
         && (dialog.use_credentials || auth_required.is_some());
     let win_h: f32 = if dialog.use_saved_connection && !dialog.confirming {
-        560.0
+        615.0
     } else if show_creds_panel {
         548.0
     } else if !dialog.confirming && is_unc_dest {
@@ -625,7 +723,7 @@ pub fn show_backup_dialog_with_host(
     .collapsible(false)
     .resizable(false)
     .movable(true)
-    .order(egui::Order::Foreground)
+    .order(egui::Order::Middle)
     .default_pos(default_pos)
     .default_size([max_win_w, target_h])
     .max_width(max_win_w)
@@ -691,54 +789,81 @@ pub fn show_backup_dialog_with_host(
             }
 
             if dialog.use_saved_connection {
-                ui.label(RichText::new(s.saved_connection_label().as_ref()).color(muted));
                 if remote_profiles.is_empty() {
-                    ui.label(
-                        RichText::new(s.no_saved_connections().as_ref())
-                            .small()
-                            .color(muted),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(s.saved_connection_label().as_ref()).color(muted));
+                        ui.label(
+                            RichText::new(s.no_saved_connections().as_ref())
+                                .small()
+                                .color(muted),
+                        );
+                    });
                 } else {
-                    ScrollArea::vertical()
-                        .id_salt("backup_remote_profiles")
-                        .max_height(88.0)
-                        .show(ui, |ui| {
-                            for prof in &remote_profiles {
-                                let is_sel =
-                                    dialog.selected_profile_id.as_deref() == Some(prof.id.as_str());
-                                let blocked = prof.blocked_by_policy.is_some();
-                                let shown_name = if host.streamer_mode {
-                                    format!(
-                                        "{} · {}",
-                                        prof.protocol,
-                                        s.streamer_hidden_label()
-                                    )
-                                } else {
-                                    format!("[{}] {}", prof.protocol, prof.name)
-                                };
-                                let mut resp = ui.add_enabled(
-                                    !blocked,
-                                    egui::Button::selectable(is_sel, shown_name),
-                                );
-                                if let Some(ref reason) = prof.blocked_by_policy {
-                                    resp = resp.on_disabled_hover_text(reason);
-                                }
-                                if resp.clicked() {
-                                    dialog.selected_profile_id = Some(prof.id.clone());
-                                    dialog.remote_path = prof.default_path.clone();
-                                    dialog.remote_auth_required = prof.requires_password_prompt;
-                                    dialog.remote_browse_error = None;
-                                    dialog.remote_entries.clear();
-                                    dialog.remote_free_space = None;
-                                    dialog.remote_loaded_key = None;
-                                }
+                    let format_profile_label =
+                        |prof: &crate::host::SavedDestinationProfile| -> String {
+                            if host.streamer_mode {
+                                format!(
+                                    "{} · {}",
+                                    prof.protocol,
+                                    s.streamer_hidden_label()
+                                )
+                            } else {
+                                format!("[{}] {}", prof.protocol, prof.name)
                             }
-                        });
+                        };
+                    let selected_text = selected_profile
+                        .as_ref()
+                        .map(format_profile_label)
+                        .unwrap_or_else(|| "—".to_string());
+                    let mut picked_profile: Option<crate::host::SavedDestinationProfile> = None;
+                    ui.horizontal(|ui| {
+                        let conn_lbl = ui.label(
+                            RichText::new(s.saved_connection_label().as_ref()).color(muted),
+                        );
+                        let combo_w = ui.available_width().max(160.0);
+                        let combo_resp = egui::ComboBox::from_id_salt("backup_remote_profile_combo")
+                            .width(combo_w)
+                            .height(240.0)
+                            .truncate()
+                            .selected_text(selected_text)
+                            .show_ui(ui, |ui| {
+                                for prof in &remote_profiles {
+                                    let is_sel = dialog.selected_profile_id.as_deref()
+                                        == Some(prof.id.as_str());
+                                    let blocked = prof.blocked_by_policy.is_some();
+                                    let shown_name = format_profile_label(prof);
+                                    let mut resp = ui.add_enabled(
+                                        !blocked,
+                                        egui::Button::selectable(is_sel, shown_name),
+                                    );
+                                    if let Some(ref reason) = prof.blocked_by_policy {
+                                        resp = resp.on_disabled_hover_text(reason);
+                                    }
+                                    if resp.clicked() {
+                                        picked_profile = Some(prof.clone());
+                                    }
+                                }
+                            });
+                        combo_resp.response.labelled_by(conn_lbl.id);
+                    });
+                    if let Some(prof) = picked_profile {
+                        dialog.selected_profile_id = Some(prof.id.clone());
+                        dialog.remote_path = prof.default_path.clone();
+                        dialog.remote_auth_required = prof.requires_password_prompt;
+                        dialog.remote_inline_password.clear();
+                        dialog.remote_browse_error = None;
+                        dialog.remote_entries.clear();
+                        dialog.remote_free_space = None;
+                        dialog.remote_browsing = false;
+                        dialog.remote_loaded_key = None;
+                        selected_profile = Some(prof);
+                    }
                 }
 
                 ui.add_space(6.0);
                 let remote_path_lbl = ui.label(RichText::new(s.remote_path_label().as_ref()).color(muted));
                 let mut trigger_browse = false;
+                let mut path_edit_focused = false;
                 ui.allocate_ui_with_layout(
                     vec2(ui.available_width().max(1.0), 26.0),
                     Layout::right_to_left(Align::Center),
@@ -773,6 +898,7 @@ pub fn show_backup_dialog_with_host(
                                 .hint_text("/backups"),
                         )
                         .labelled_by(remote_path_lbl.id);
+                    path_edit_focused = edit.has_focus();
                     if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         trigger_browse = true;
                     }
@@ -783,6 +909,7 @@ pub fn show_backup_dialog_with_host(
                     .as_ref()
                     .is_some_and(|p| p.requires_password_prompt)
                     || dialog.remote_auth_required;
+                let mut pw_edit_focused = false;
                 if needs_inline_pw {
                     ui.add_space(6.0);
                     let pw_lbl = ui.label(
@@ -825,6 +952,7 @@ pub fn show_backup_dialog_with_host(
                                     .hint_text(s.password_label().as_ref()),
                             )
                             .labelled_by(pw_lbl.id);
+                        pw_edit_focused = pw.has_focus();
                         if pw.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             trigger_browse = true;
                         }
@@ -837,17 +965,20 @@ pub fn show_backup_dialog_with_host(
                     );
                 }
 
-                // Auto-load subfolders when profile/path changes (unless password still empty).
-                if let (Some(picker), Some(ref prof)) =
-                    (host.destination_picker.as_deref(), &selected_profile)
+                // Auto-load subfolders when profile/path changes (never mid-keystroke while typing).
+                let current_profile_id = dialog.selected_profile_id.clone();
+                if let (Some(picker), Some(ref prof_id)) =
+                    (host.destination_picker.as_deref(), &current_profile_id)
                 {
-                    let key = (prof.id.clone(), dialog.remote_path.clone());
+                    let key = (prof_id.clone(), dialog.remote_path.clone());
                     let auto_load = dialog.remote_loaded_key.as_ref() != Some(&key)
+                        && !path_edit_focused
+                        && !pw_edit_focused
                         && (!needs_inline_pw || !dialog.remote_inline_password.is_empty());
                     if trigger_browse || auto_load {
                         let secret = (!dialog.remote_inline_password.is_empty())
                             .then_some(dialog.remote_inline_password.as_str());
-                        match picker.browse_subfolders(&prof.id, &dialog.remote_path, secret) {
+                        match picker.browse_subfolders(prof_id, &dialog.remote_path, secret) {
                             RemoteBrowseOutcome::Loading => {
                                 dialog.remote_browsing = true;
                                 dialog.remote_browse_error = None;
@@ -857,10 +988,13 @@ pub fn show_backup_dialog_with_host(
                                 dialog.remote_entries = entries;
                                 dialog.remote_browse_error = None;
                                 dialog.remote_auth_required = false;
+                                let newly_loaded = dialog.remote_loaded_key.as_ref() != Some(&key);
                                 dialog.remote_loaded_key = Some(key);
-                                dialog.remote_free_space = picker
-                                    .probe_free_space(&prof.id, &dialog.remote_path, secret)
-                                    .ok();
+                                if newly_loaded || trigger_browse {
+                                    dialog.remote_free_space = picker
+                                        .probe_free_space(prof_id, &dialog.remote_path, secret)
+                                        .ok();
+                                }
                             }
                             RemoteBrowseOutcome::AuthRequired(msg) => {
                                 dialog.remote_browsing = false;
@@ -889,30 +1023,238 @@ pub fn show_backup_dialog_with_host(
                 } else if let Some(ref berr) = dialog.remote_browse_error {
                     ui.label(RichText::new(berr).small().color(err_color));
                 }
-                if !dialog.remote_entries.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(s.remote_subfolders_label().as_ref()).small().color(muted));
+                let dir_entries: Vec<_> = dialog
+                    .remote_entries
+                    .iter()
+                    .filter(|e| e.is_dir)
+                    .collect();
+                let (current_dir_raw, parent_path) =
+                    remote_dir_display_and_parent(&dialog.remote_path);
+                let has_parent = parent_path.is_some();
+                let current_dir_label = if host.streamer_mode && current_dir_raw != "/" {
+                    mask_path_for_streamer(&current_dir_raw, s.streamer_hidden_label().as_ref())
+                } else {
+                    current_dir_raw
+                };
+                if !dir_entries.is_empty() || has_parent {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(s.remote_subfolders_label().as_ref())
+                            .small()
+                            .color(muted),
+                    );
                     let mut clicked_sub: Option<String> = None;
-                    ScrollArea::vertical()
-                        .id_salt("backup_remote_subfolders")
-                        .max_height(74.0)
+                    let folder_amber = Color32::from_rgb(232, 184, 74);
+                    let guide_col = scale_alpha(muted, 0.35);
+                    let hover_bg = scale_alpha(accent, 0.14);
+                    let row_h = 22.0_f32;
+                    egui::Frame::NONE
+                        .fill(scale_alpha(to_color32(palette.canvas), 0.72))
+                        .stroke(Stroke::new(1.0, scale_alpha(muted, 0.25)))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(6, 5))
                         .show(ui, |ui| {
-                            for entry in &dialog.remote_entries {
-                                if !entry.is_dir {
-                                    continue;
-                                }
-                                let lbl = if host.streamer_mode {
-                                    mask_path_for_streamer(
-                                        &entry.name,
-                                        s.streamer_hidden_label().as_ref(),
-                                    )
-                                } else {
-                                    entry.name.clone()
-                                };
-                                if ui.selectable_label(false, format!("[D] {lbl}")).clicked() {
-                                    clicked_sub = Some(entry.full_path.clone());
-                                }
-                            }
+                            ScrollArea::vertical()
+                                .id_salt("backup_remote_subfolders")
+                                .max_height(136.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    let row_w = ui.available_width().max(120.0);
+
+                                    // First row: current directory name; clicking navigates up one level
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        vec2(row_w, row_h),
+                                        if has_parent {
+                                            egui::Sense::click()
+                                        } else {
+                                            egui::Sense::hover()
+                                        },
+                                    );
+                                    resp.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::Role::Button,
+                                            has_parent,
+                                            current_dir_label.clone(),
+                                        )
+                                    });
+                                    if has_parent && resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            CornerRadius::same(4),
+                                            hover_bg,
+                                        );
+                                    }
+                                    let p = ui.painter();
+                                    let ic = egui::Rect::from_min_size(
+                                        egui::pos2(rect.left() + 8.0, rect.center().y - 6.0),
+                                        vec2(14.0, 12.0),
+                                    );
+                                    let root_ic_col = if has_parent && resp.hovered() {
+                                        accent
+                                    } else {
+                                        folder_amber
+                                    };
+                                    // Folder tab + body for current directory
+                                    p.rect_filled(
+                                        egui::Rect::from_min_max(
+                                            ic.min,
+                                            egui::pos2(ic.left() + 6.5, ic.top() + 3.2),
+                                        ),
+                                        CornerRadius::same(1),
+                                        root_ic_col,
+                                    );
+                                    p.rect_filled(
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(ic.left(), ic.top() + 2.5),
+                                            ic.max,
+                                        ),
+                                        CornerRadius::same(2),
+                                        scale_alpha(root_ic_col, 0.88),
+                                    );
+                                    let text_left = ic.right() + 7.0;
+                                    let right_pad = if has_parent { 20.0 } else { 8.0 };
+                                    let text_rect = egui::Rect::from_min_max(
+                                        egui::pos2(text_left, rect.top()),
+                                        egui::pos2(
+                                            (rect.right() - right_pad).max(text_left + 20.0),
+                                            rect.bottom(),
+                                        ),
+                                    );
+                                    let clipped_painter = p.with_clip_rect(text_rect);
+                                    clipped_painter.text(
+                                        egui::pos2(text_left, rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        &current_dir_label,
+                                        egui::FontId::proportional(12.5),
+                                        if has_parent && resp.hovered() {
+                                            accent
+                                        } else {
+                                            primary
+                                        },
+                                    );
+                                    if has_parent {
+                                        crate::widgets::icon(
+                                            p,
+                                            egui::pos2(rect.right() - 12.0, rect.center().y),
+                                            crate::widgets::Icon::Up,
+                                            if resp.hovered() {
+                                                accent
+                                            } else {
+                                                scale_alpha(muted, 0.65)
+                                            },
+                                        );
+                                        if resp.clicked() {
+                                            clicked_sub = parent_path.clone();
+                                        }
+                                    }
+
+                                    let total = dir_entries.len();
+                                    for (idx, entry) in dir_entries.iter().enumerate() {
+                                        let lbl = if host.streamer_mode {
+                                            mask_path_for_streamer(
+                                                &entry.name,
+                                                s.streamer_hidden_label().as_ref(),
+                                            )
+                                        } else {
+                                            entry.name.clone()
+                                        };
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            vec2(row_w, row_h),
+                                            egui::Sense::click(),
+                                        );
+                                        resp.widget_info(|| {
+                                            egui::WidgetInfo::labeled(
+                                                egui::Role::Button,
+                                                true,
+                                                lbl.clone(),
+                                            )
+                                        });
+                                        if resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                CornerRadius::same(4),
+                                                hover_bg,
+                                            );
+                                        }
+                                        let p = ui.painter();
+                                        let is_last = idx + 1 == total;
+                                        let tree_x = rect.left() + 10.0;
+                                        let mid_y = rect.center().y;
+                                        // Vertical tree guide line
+                                        p.line_segment(
+                                            [
+                                                egui::pos2(tree_x, rect.top()),
+                                                egui::pos2(
+                                                    tree_x,
+                                                    if is_last { mid_y } else { rect.bottom() + 1.0 },
+                                                ),
+                                            ],
+                                            Stroke::new(1.0, guide_col),
+                                        );
+                                        // Horizontal branch tick
+                                        p.line_segment(
+                                            [
+                                                egui::pos2(tree_x, mid_y),
+                                                egui::pos2(tree_x + 9.0, mid_y),
+                                            ],
+                                            Stroke::new(1.0, guide_col),
+                                        );
+                                        // Painted vector folder icon (SSH Explorer style)
+                                        let ic = egui::Rect::from_min_size(
+                                            egui::pos2(tree_x + 12.0, mid_y - 6.0),
+                                            vec2(14.0, 12.0),
+                                        );
+                                        let icon_col = if resp.hovered() {
+                                            accent
+                                        } else {
+                                            folder_amber
+                                        };
+                                        // Folder tab
+                                        p.rect_filled(
+                                            egui::Rect::from_min_max(
+                                                ic.min,
+                                                egui::pos2(ic.left() + 6.5, ic.top() + 3.2),
+                                            ),
+                                            CornerRadius::same(1),
+                                            icon_col,
+                                        );
+                                        // Folder body
+                                        p.rect_filled(
+                                            egui::Rect::from_min_max(
+                                                egui::pos2(ic.left(), ic.top() + 2.5),
+                                                ic.max,
+                                            ),
+                                            CornerRadius::same(2),
+                                            scale_alpha(icon_col, 0.88),
+                                        );
+                                        // Folder name (clipped cleanly before right chevron)
+                                        let text_left = ic.right() + 7.0;
+                                        let text_rect = egui::Rect::from_min_max(
+                                            egui::pos2(text_left, rect.top()),
+                                            egui::pos2((rect.right() - 18.0).max(text_left + 20.0), rect.bottom()),
+                                        );
+                                        let clipped_painter = p.with_clip_rect(text_rect);
+                                        clipped_painter.text(
+                                            egui::pos2(text_left, mid_y),
+                                            egui::Align2::LEFT_CENTER,
+                                            &lbl,
+                                            egui::FontId::proportional(12.5),
+                                            if resp.hovered() { primary } else { scale_alpha(primary, 0.92) },
+                                        );
+                                        // Subtle right chevron
+                                        p.text(
+                                            egui::pos2(rect.right() - 8.0, mid_y),
+                                            egui::Align2::RIGHT_CENTER,
+                                            "›",
+                                            egui::FontId::proportional(13.0),
+                                            if resp.hovered() { accent } else { scale_alpha(muted, 0.55) },
+                                        );
+                                        if resp.clicked() {
+                                            clicked_sub = Some(entry.full_path.clone());
+                                        }
+                                    }
+                                });
                         });
                     if let Some(next_path) = clicked_sub {
                         dialog.remote_path = next_path;
@@ -1258,19 +1600,13 @@ pub fn show_backup_dialog_with_host(
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     if dialog.delete_originals_after {
-                        ctx.request_repaint();
-                        let t = ctx.input(|i| i.time) as f32;
-                        let pulse = 0.5 - 0.5 * (t * std::f32::consts::TAU * 0.75).cos();
-                        let font_size = 13.5 + 3.5 * pulse;
-                        let pulse_col = err_color
-                            .lerp_to_gamma(Color32::from_rgb(255, 140, 140), 0.35 * pulse);
-                        ui.checkbox(
-                            &mut dialog.delete_originals_after,
-                            RichText::new(s.delete_originals_checkbox().as_ref())
-                                .strong()
-                                .size(font_size)
-                                .color(pulse_col),
+                        let job = red_sheen_text_job(
+                            ctx,
+                            ui,
+                            s.delete_originals_checkbox().as_ref(),
+                            err_color,
                         );
+                        ui.checkbox(&mut dialog.delete_originals_after, job);
                     } else {
                         ui.checkbox(
                             &mut dialog.delete_originals_after,
@@ -1355,22 +1691,17 @@ pub fn show_backup_dialog_with_host(
 
             ui.add_space(8.0);
             if req.delete_originals_after {
-                ctx.request_repaint();
-                let t = ctx.input(|i| i.time) as f32;
-                let pulse = 0.5 - 0.5 * (t * std::f32::consts::TAU * 0.75).cos();
-                let font_size = 13.5 + 3.5 * pulse;
-                let pulse_col =
-                    err_color.lerp_to_gamma(Color32::from_rgb(255, 140, 140), 0.35 * pulse);
                 ui.allocate_ui_with_layout(
                     vec2(ui.available_width(), 24.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        ui.label(
-                            RichText::new(s.confirm_move_warning().as_ref())
-                                .strong()
-                                .size(font_size)
-                                .color(pulse_col),
+                        let job = red_sheen_text_job(
+                            ctx,
+                            ui,
+                            s.confirm_move_warning().as_ref(),
+                            err_color,
                         );
+                        ui.label(job);
                     },
                 );
                 ui.label(
@@ -1409,10 +1740,15 @@ pub fn show_backup_dialog_with_host(
                     } else {
                         s.confirm_and_start_button()
                     };
+                    let start_text_color = if req.delete_originals_after {
+                        Color32::WHITE
+                    } else {
+                        Color32::BLACK
+                    };
                     let start_btn = egui::Button::new(
                         RichText::new(start_label.as_ref())
                             .strong()
-                            .color(Color32::WHITE),
+                            .color(start_text_color),
                     )
                     .fill(if req.delete_originals_after {
                         err_color
@@ -1780,7 +2116,9 @@ pub fn show_task_queue_overlay_positioned_with_strings(
                                 actions.push(TaskQueueAction::RequestCancelAll);
                             }
                             if snapshot.tasks.iter().any(|t| t.status.is_terminal())
-                                && ui.small_button("Clear done").clicked()
+                                && ui
+                                    .small_button(strings.clear_done_button().as_ref())
+                                    .clicked()
                             {
                                 actions.push(TaskQueueAction::DismissCompleted);
                             }
@@ -1849,8 +2187,13 @@ pub fn show_task_queue_overlay_positioned_with_strings(
                                         vec2(card_inner_w, 22.0),
                                         Layout::right_to_left(Align::Center),
                                         |ui| {
+                                            let is_completed = matches!(
+                                                task.status,
+                                                TaskStatus::Completed
+                                                    | TaskStatus::CompletedWithSkipped { .. }
+                                            );
                                             if task.status.is_terminal() {
-                                                if ui.small_button("×").clicked() {
+                                                if !is_completed && ui.small_button("×").clicked() {
                                                     actions
                                                         .push(TaskQueueAction::Dismiss(task.id));
                                                 }
@@ -1886,6 +2229,16 @@ pub fn show_task_queue_overlay_positioned_with_strings(
                                                 Layout::left_to_right(Align::Center),
                                                 |ui| {
                                                     ui.set_max_width(title_w);
+                                                    if is_completed {
+                                                        ui.label(
+                                                            RichText::new(
+                                                                strings.task_done_badge().as_ref(),
+                                                            )
+                                                            .strong()
+                                                            .small()
+                                                            .color(ok_col),
+                                                        );
+                                                    }
                                                     ui.add(
                                                         egui::Label::new(
                                                             RichText::new(&task.title)
@@ -2119,6 +2472,69 @@ pub fn show_task_queue_overlay_positioned_with_strings(
     }
 
     actions
+}
+
+/// Builds a fixed-size red [`egui::text::LayoutJob`] with a smooth left-to-right sheen
+/// sweeping across the label once every 2 seconds, without changing font size or layout bounds.
+fn red_sheen_text_job(
+    ctx: &Context,
+    ui: &Ui,
+    text: &str,
+    base_red: Color32,
+) -> egui::text::LayoutJob {
+    const CYCLE_SECS: f32 = 2.0;
+    const SWEEP_SECS: f32 = 0.72;
+    const BAND_HALF_WIDTH: f32 = 0.16;
+
+    let t = ctx.input(|i| i.time) as f32;
+    let phase_t = t.rem_euclid(CYCLE_SECS);
+    let sweeping = phase_t < SWEEP_SECS;
+
+    if sweeping {
+        ctx.request_repaint();
+    } else {
+        let wait = (CYCLE_SECS - phase_t).max(0.016);
+        ctx.request_repaint_after(std::time::Duration::from_secs_f32(wait));
+    }
+
+    let font_id = egui::TextStyle::Body.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::default();
+    if text.is_empty() {
+        return job;
+    }
+
+    let center = if sweeping {
+        let progress = phase_t / SWEEP_SECS;
+        -BAND_HALF_WIDTH + progress * (1.0 + 2.0 * BAND_HALF_WIDTH)
+    } else {
+        -10.0
+    };
+    let glint = Color32::from_rgb(255, 235, 235);
+    let char_count = text.chars().count();
+    let denom = (char_count.saturating_sub(1)).max(1) as f32;
+
+    for (idx, (byte_idx, ch)) in text.char_indices().enumerate() {
+        let color = if sweeping {
+            let u = idx as f32 / denom;
+            let dist = (u - center).abs() / BAND_HALF_WIDTH;
+            if dist < 1.0 {
+                let intensity = 0.5 * (1.0 + (dist * std::f32::consts::PI).cos());
+                base_red.lerp_to_gamma(glint, 0.85 * intensity)
+            } else {
+                base_red
+            }
+        } else {
+            base_red
+        };
+        let end = byte_idx + ch.len_utf8();
+        job.append(
+            &text[byte_idx..end],
+            0.0,
+            egui::TextFormat::simple(font_id.clone(), color),
+        );
+    }
+
+    job
 }
 
 /// Paints the custom dual-layer progress bar:

@@ -23,6 +23,14 @@ pub struct HostSourceInfo {
 }
 
 impl HostSourceInfo {
+    /// Returns `true` when this source describes a remote endpoint (`SSH`, `SFTP`, `FTP`,
+    /// `S3`, `SMB`) rather than the local filesystem (`""` or `"LOCAL"`).
+    #[must_use]
+    pub fn is_remote(&self) -> bool {
+        let p = self.protocol.trim();
+        !p.is_empty() && !p.eq_ignore_ascii_case("LOCAL")
+    }
+
     /// Returns the display string honoring `streamer_mode` label masking.
     #[must_use]
     pub fn effective_label(&self, streamer_mode: bool, hidden_token: &str) -> String {

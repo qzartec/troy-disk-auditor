@@ -442,7 +442,13 @@ pub trait TroyStrings: Send + Sync {
         Cow::Borrowed("ZIP compression level:")
     }
     fn zip_level_label(&self, level: ZipCompressionLevel) -> Cow<'static, str> {
-        Cow::Borrowed(level.label())
+        match level {
+            ZipCompressionLevel::None => Cow::Borrowed("None"),
+            ZipCompressionLevel::Weak => Cow::Borrowed("Weak"),
+            ZipCompressionLevel::Medium => Cow::Borrowed("Medium"),
+            ZipCompressionLevel::Strong => Cow::Borrowed("Strong"),
+            ZipCompressionLevel::Maximum => Cow::Borrowed("Maximum"),
+        }
     }
     fn archive_filename_label(&self) -> Cow<'static, str> {
         Cow::Borrowed("Archive filename (.zip):")
@@ -495,6 +501,12 @@ pub trait TroyStrings: Send + Sync {
     }
     fn cancel_all_button(&self) -> Cow<'static, str> {
         Cow::Borrowed("Cancel All")
+    }
+    fn clear_done_button(&self) -> Cow<'static, str> {
+        Cow::Borrowed("Clear done")
+    }
+    fn task_done_badge(&self) -> Cow<'static, str> {
+        Cow::Borrowed("DONE")
     }
     fn tasks_attention_header(&self, errored: usize) -> String {
         format!("Tasks ({errored} attention needed)")

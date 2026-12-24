@@ -384,16 +384,45 @@ pub fn resolve_backup_target_path_for_kind(
 }
 
 /// Validates a [`BackupRequest`] purely in memory using pre-probed disk information
-/// (`dest_is_dir`, `available_bytes`, `target_exists`), avoiding blocking filesystem
-/// syscalls on the UI thread.
+/// (`dest_is_dir`, `available_bytes`, `target_exists`), assuming source and destination
+/// reside on the same filesystem/endpoint.
 ///
-/// When `dest_is_dir` is `None`, the disk probe is still pending in the background.
+/// For cross-endpoint backups (e.g. remote SSH/SFTP/FTP/S3 source -> local destination),
+/// use [`validate_backup_request_with_endpoint_info`] with `same_endpoint = false`.
 #[must_use]
 pub fn validate_backup_request_with_disk_info(
     req: &BackupRequest,
     dest_is_dir: Option<bool>,
     available_bytes: Option<u64>,
     target_exists: bool,
+) -> BackupValidation {
+    validate_backup_request_with_endpoint_info(
+        req,
+        dest_is_dir,
+        available_bytes,
+        target_exists,
+        true,
+    )
+}
+
+/// Validates a [`BackupRequest`] purely in memory using pre-probed disk information
+/// (`dest_is_dir`, `available_bytes`, `target_exists`), avoiding blocking filesystem
+/// syscalls on the UI thread.
+///
+/// When `same_endpoint` is `true`, rejects destinations inside any source directory
+/// to prevent infinite recursion. Set `same_endpoint = false` when source and
+/// destination live on different hosts/endpoints (e.g. remote SSH `/` or `/home/...`
+/// backed up to local Linux `/home/user/Backups`) so unrelated paths with matching
+/// POSIX prefixes are never falsely flagged as recursive.
+///
+/// When `dest_is_dir` is `None`, the disk probe is still pending in the background.
+#[must_use]
+pub fn validate_backup_request_with_endpoint_info(
+    req: &BackupRequest,
+    dest_is_dir: Option<bool>,
+    available_bytes: Option<u64>,
+    target_exists: bool,
+    same_endpoint: bool,
 ) -> BackupValidation {
     let required_bytes: u64 = req
         .sources
@@ -437,7 +466,7 @@ pub fn validate_backup_request_with_disk_info(
         error = Some(
             "Target name contains invalid characters (< > : \" / \\ | ? *).".to_string(),
         );
-    } else if is_target_inside_any_source(&resolved_target_path, &req.sources) {
+    } else if same_endpoint && is_target_inside_any_source(&resolved_target_path, &req.sources) {
         error = Some(
             "Destination cannot be inside one of the folders being backed up (would cause infinite recursion)."
                 .to_string(),
@@ -649,19 +678,109 @@ pub fn classify_io_error(path: &Path, err: &io::Error) -> BackupErrorDetail {
     }
 }
 
-/// Generates a default timestamped backup name (e.g. `TroyBackup_2026-12-22_15-30-00`).
+/// Maximum character length (strictly `< 100`) allowed for item-named default backups
+/// before falling back to `TroyBackup_{DD.MM.YYYY_HH-MM-SS}[.zip]`.
+pub const MAX_NAMED_BACKUP_LEN_CHARS: usize = 100;
+
+/// Sanitizes a single source item base name for safe cross-platform (Windows + Linux)
+/// backup folder/archive naming.
+fn sanitize_backup_item_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut pending_sep = false;
+    for ch in raw.trim().chars() {
+        let invalid = matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            || ch.is_control();
+        if invalid {
+            if !out.is_empty() {
+                pending_sep = true;
+            }
+        } else {
+            if pending_sep {
+                if !out.ends_with('_') && ch != '_' {
+                    out.push('_');
+                }
+                pending_sep = false;
+            }
+            out.push(ch);
+        }
+    }
+    let trimmed = out.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        String::new()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn source_base_name_for_backup(item: &BackupSourceItem) -> String {
+    let primary = sanitize_backup_item_name(&item.name);
+    if !primary.is_empty() {
+        return primary;
+    }
+    let raw_path = item.path.to_string_lossy();
+    let trimmed = raw_path.trim_end_matches(['/', '\\']);
+    let leaf = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("");
+    sanitize_backup_item_name(leaf)
+}
+
+fn format_backup_name_for_sources(
+    mode: BackupMode,
+    sources: &[BackupSourceItem],
+    unix_secs: i64,
+) -> String {
+    let ts = troy_model::format_unix_timestamp(Some(unix_secs))
+        .replace(' ', "_")
+        .replace(':', "-");
+    let suffix = match mode {
+        BackupMode::Copy => "",
+        BackupMode::Zip(_) => ".zip",
+    };
+    let fallback = format!("TroyBackup_{ts}{suffix}");
+    if sources.is_empty() {
+        return fallback;
+    }
+    let mut parts = Vec::with_capacity(sources.len());
+    for src in sources {
+        let clean = source_base_name_for_backup(src);
+        if clean.is_empty() {
+            return fallback;
+        }
+        parts.push(clean);
+    }
+    let prefix = parts.join(", ");
+    let candidate = format!("{prefix}_TroyBackup_{ts}{suffix}");
+    if candidate.chars().count() < MAX_NAMED_BACKUP_LEN_CHARS
+        && !has_invalid_filename_chars(&candidate)
+    {
+        candidate
+    } else {
+        fallback
+    }
+}
+
+/// Generates a default timestamped backup name (e.g. `TroyBackup_23.12.2026_13-07-06.zip`).
 #[must_use]
 pub fn default_backup_name(mode: BackupMode) -> String {
+    default_backup_name_for_sources(mode, &[])
+}
+
+/// Generates a descriptive timestamped backup name based on staged `sources`:
+/// - 1 item: `{Name}_TroyBackup_{DD.MM.YYYY_HH-MM-SS}[.zip]`
+/// - 2+ items: `{Name1, Name2}_TroyBackup_{DD.MM.YYYY_HH-MM-SS}[.zip]`
+/// - Falls back to `TroyBackup_{DD.MM.YYYY_HH-MM-SS}[.zip]` if any item has an empty
+///   sanitized base name or the total length is `>= 100` characters.
+#[must_use]
+pub fn default_backup_name_for_sources(
+    mode: BackupMode,
+    sources: &[BackupSourceItem],
+) -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
-    let ts = troy_model::format_unix_timestamp(Some(secs))
-        .replace(' ', "_")
-        .replace(':', "-");
-    match mode {
-        BackupMode::Copy => format!("TroyBackup_{ts}"),
-        BackupMode::Zip(_) => format!("TroyBackup_{ts}.zip"),
-    }
+    format_backup_name_for_sources(mode, sources, secs)
 }
 
 /// Default directory for persisted backup job checkpoints.
@@ -1184,6 +1303,7 @@ impl TaskQueueManager {
         for rec in &mut inner.tasks {
             if rec.snapshot.status.is_active_or_queued()
                 && rec.control != TaskControl::Pause
+                && rec.control != TaskControl::Cancel
                 && !matches!(rec.snapshot.status, TaskStatus::PausedWithError(_))
             {
                 rec.control = TaskControl::Pause;
@@ -1301,6 +1421,20 @@ impl TaskQueueManager {
         std::mem::take(&mut inner.completed_deletes)
     }
 
+    /// Returns `true` if any active or queued task has not already been asked to cancel.
+    ///
+    /// Close guards should prefer this over checking `TaskStatus::is_active_or_queued` alone
+    /// so an already-cancelled task waiting on slow/hung network cleanup never blocks closing.
+    #[must_use]
+    pub fn has_uncancelled_active_tasks(&self) -> bool {
+        let (lock, _) = &*self.shared;
+        let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .tasks
+            .iter()
+            .any(|t| t.snapshot.status.is_active_or_queued() && t.control != TaskControl::Cancel)
+    }
+
     /// Captures a point-in-time snapshot of all tasks and aggregate progress/ETA.
     #[must_use]
     pub fn snapshot(&self) -> TaskQueueSnapshot {
@@ -1349,8 +1483,9 @@ impl Drop for TaskQueueManager {
             }
             cv.notify_all();
         }
-        // Wait briefly for any running job to finish cancelling and wiping partial destination files.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // Wait briefly for any fast local job to finish wiping partial files, but never stall
+        // the UI thread for multi-second network hangs when closing/exiting.
+        let deadline = Instant::now() + Duration::from_millis(200);
         let (aj_lock, aj_cv) = &*self.active_jobs;
         let mut count = aj_lock.lock().unwrap_or_else(|e| e.into_inner());
         while *count > 0 {

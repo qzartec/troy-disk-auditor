@@ -1,14 +1,14 @@
 class TroyDiskAuditor < Formula
   desc "Fast native Rust disk space analyzer with an interactive sunburst map"
   homepage "https://github.com/qzartec/troy-disk-auditor"
-  version "0.7.0"
+  version "0.8.0"
   license "Apache-2.0"
 
   on_linux do
     on_intel do
-      url "https://github.com/qzartec/troy-disk-auditor/releases/download/v0.7.0-1.fc45/Troy-Disk-Auditor-0.7.0-x86_64.AppImage",
+      url "https://github.com/qzartec/troy-disk-auditor/releases/download/v0.8.0-1.fc45/Troy-Disk-Auditor-0.8.0-x86_64.AppImage",
           using: :nounzip
-      sha256 "573a034d98dff2834a6b1c0c46c2e16f7459e0b4246723052f89983d9518a640"
+      sha256 "396913b96eacaa489d3dac3e38f7ebf3df3a066017826ddccc1fb760f5bfb942"
     end
   end
 

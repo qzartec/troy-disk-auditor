@@ -1,6 +1,3 @@
-//! Core traits, data types, error taxonomy, and thread-safe in-memory mocks
-//! for transport-agnostic cloud storage integrations.
-
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
@@ -10,7 +7,6 @@ use troy_model::ScanTree;
 
 use crate::providers::entries_to_scan_tree;
 
-/// Supported cloud storage providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CloudProviderKind {
     GoogleDrive,
@@ -20,7 +16,6 @@ pub enum CloudProviderKind {
 }
 
 impl CloudProviderKind {
-    /// Human-readable provider name.
     #[must_use]
     pub const fn display_name(self) -> &'static str {
         match self {
@@ -31,7 +26,6 @@ impl CloudProviderKind {
         }
     }
 
-    /// OAuth 2.0 authorization endpoint URL.
     #[must_use]
     pub const fn oauth_auth_endpoint(self) -> &'static str {
         match self {
@@ -42,7 +36,6 @@ impl CloudProviderKind {
         }
     }
 
-    /// OAuth 2.0 token exchange endpoint URL.
     #[must_use]
     pub const fn oauth_token_endpoint(self) -> &'static str {
         match self {
@@ -53,7 +46,6 @@ impl CloudProviderKind {
         }
     }
 
-    /// Default OAuth 2.0 scopes requested for auditing and deletion.
     #[must_use]
     pub const fn default_scopes(self) -> &'static [&'static str] {
         match self {
@@ -68,7 +60,6 @@ impl CloudProviderKind {
     }
 }
 
-/// Connected cloud account metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudAccount {
     pub id: String,
@@ -77,7 +68,6 @@ pub struct CloudAccount {
     pub display_name: String,
 }
 
-/// Storage quota reported by a cloud provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CloudQuota {
     pub total_bytes: u64,
@@ -86,14 +76,12 @@ pub struct CloudQuota {
 }
 
 impl CloudQuota {
-    /// Remaining available storage bytes, saturating at zero.
     #[must_use]
     pub const fn available_bytes(self) -> u64 {
         self.total_bytes.saturating_sub(self.used_bytes)
     }
 }
 
-/// Normalized file or directory entry returned by any cloud provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudEntry {
     pub id: String,
@@ -104,7 +92,6 @@ pub struct CloudEntry {
     pub modified_rfc3339: Option<String>,
 }
 
-/// Raw HTTP response returned by [`CloudHttpClient`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpResponse {
     pub status: u16,
@@ -112,7 +99,6 @@ pub struct HttpResponse {
     pub body: String,
 }
 
-/// Captured HTTP request recorded by [`MockCloudHttpClient`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpRequestRecord {
     pub method: String,
@@ -121,7 +107,6 @@ pub struct HttpRequestRecord {
     pub body: Option<String>,
 }
 
-/// Errors produced by cloud OAuth, HTTP transport, retry, and provider parsing layers.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum CloudError {
     #[error("rate limited; retry after {retry_after_secs}s")]
@@ -138,12 +123,9 @@ pub enum CloudError {
     Parse(String),
 }
 
-/// Transport-agnostic synchronous HTTP client abstraction.
 pub trait CloudHttpClient: Send + Sync {
-    /// Sends an HTTP `GET` request.
     fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse, CloudError>;
 
-    /// Sends an HTTP `POST` request with a JSON body.
     fn post_json(
         &self,
         url: &str,
@@ -151,13 +133,9 @@ pub trait CloudHttpClient: Send + Sync {
         body: &str,
     ) -> Result<HttpResponse, CloudError>;
 
-    /// Sends an HTTP `DELETE` request.
     fn delete(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse, CloudError>;
 }
 
-/// Deterministic FIFO mock implementation of [`CloudHttpClient`] with request logging.
-///
-/// Safe for concurrent test execution with no global mutable state.
 #[derive(Debug, Default)]
 pub struct MockCloudHttpClient {
     responses: Mutex<VecDeque<Result<HttpResponse, CloudError>>>,
@@ -165,13 +143,11 @@ pub struct MockCloudHttpClient {
 }
 
 impl MockCloudHttpClient {
-    /// Creates an empty mock client.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Creates a mock client preloaded with deterministic responses.
     #[must_use]
     pub fn with_responses(responses: Vec<Result<HttpResponse, CloudError>>) -> Self {
         Self {
@@ -180,7 +156,6 @@ impl MockCloudHttpClient {
         }
     }
 
-    /// Enqueues a raw response or error result.
     pub fn push_response(&self, resp: Result<HttpResponse, CloudError>) {
         self.responses
             .lock()
@@ -188,7 +163,6 @@ impl MockCloudHttpClient {
             .push_back(resp);
     }
 
-    /// Enqueues a successful HTTP response with empty headers.
     pub fn push_ok(&self, status: u16, body: impl Into<String>) {
         self.push_response(Ok(HttpResponse {
             status,
@@ -197,12 +171,10 @@ impl MockCloudHttpClient {
         }));
     }
 
-    /// Enqueues a transport/cloud error.
     pub fn push_err(&self, err: CloudError) {
         self.push_response(Err(err));
     }
 
-    /// Returns a snapshot of all recorded HTTP requests in order.
     #[must_use]
     pub fn requests(&self) -> Vec<HttpRequestRecord> {
         self.requests
@@ -211,7 +183,6 @@ impl MockCloudHttpClient {
             .clone()
     }
 
-    /// Number of HTTP requests recorded so far.
     #[must_use]
     pub fn request_count(&self) -> usize {
         self.requests
@@ -270,26 +241,20 @@ impl CloudHttpClient for MockCloudHttpClient {
     }
 }
 
-/// Credential storage abstraction for OAuth access/refresh tokens.
 pub trait SecretStore: Send + Sync {
-    /// Persists a token for `account_id`.
     fn save_token(&self, account_id: &str, token: &str) -> Result<(), CloudError>;
 
-    /// Loads a stored token for `account_id`, returning `Ok(None)` if absent.
     fn load_token(&self, account_id: &str) -> Result<Option<String>, CloudError>;
 
-    /// Removes any stored token for `account_id`.
     fn delete_token(&self, account_id: &str) -> Result<(), CloudError>;
 }
 
-/// In-memory thread-safe mock implementation of [`SecretStore`].
 #[derive(Debug, Default)]
 pub struct MockSecretStore {
     tokens: Mutex<HashMap<String, String>>,
 }
 
 impl MockSecretStore {
-    /// Creates an empty in-memory secret store.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -323,22 +288,15 @@ impl SecretStore for MockSecretStore {
     }
 }
 
-/// Unified interface implemented by every cloud storage provider.
 pub trait CloudProvider: Send + Sync {
-    /// Returns the provider kind identifier.
     fn kind(&self) -> CloudProviderKind;
 
-    /// Fetches storage quota details for the authenticated account.
     fn fetch_quota(&self) -> Result<CloudQuota, CloudError>;
 
-    /// Lists all files and folders visible to the authenticated account.
     fn list_all_entries(&self) -> Result<Vec<CloudEntry>, CloudError>;
 
-    /// Deletes a remote file or folder by provider identifier (or path for Dropbox).
     fn delete_entry(&self, entry_id: &str, is_dir: bool) -> Result<(), CloudError>;
 
-    /// Scans the remote account into a [`ScanTree`] tagged with
-    /// [`troy_model::SourceKind::CloudRemote`].
     fn scan_to_tree(&self, account: &CloudAccount) -> Result<ScanTree, CloudError> {
         let quota = self.fetch_quota()?;
         let entries = self.list_all_entries()?;

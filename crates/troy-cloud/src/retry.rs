@@ -1,8 +1,5 @@
-//! Retry policy respecting HTTP `429 Retry-After` and capped exponential backoff.
-
 use crate::traits::CloudError;
 
-/// Configuration for [`execute_with_retry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPolicy {
     pub max_retries: u32,
@@ -20,7 +17,6 @@ impl Default for RetryPolicy {
     }
 }
 
-/// Parses an HTTP `Retry-After` header (case-insensitive) as integer seconds.
 #[must_use]
 pub fn parse_retry_after(headers: &[(String, String)]) -> Option<u64> {
     headers
@@ -29,12 +25,6 @@ pub fn parse_retry_after(headers: &[(String, String)]) -> Option<u64> {
         .and_then(|(_, v)| v.trim().parse::<u64>().ok())
 }
 
-/// Executes `op` up to `policy.max_retries + 1` times, invoking `sleep_fn(delay_ms)`
-/// between retryable failures.
-///
-/// - [`CloudError::RateLimited`] waits `retry_after_secs * 1000` (capped at `max_delay_ms`).
-/// - [`CloudError::Network`] waits `base_delay_ms * 2^attempt` (capped at `max_delay_ms`).
-/// - All other error variants fail immediately without retrying.
 pub fn execute_with_retry<T, F, S>(
     policy: &RetryPolicy,
     mut op: F,

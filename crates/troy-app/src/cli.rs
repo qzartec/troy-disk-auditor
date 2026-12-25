@@ -1,10 +1,7 @@
-//! Command-line interface parsing and configuration for Troy Disk Auditor.
-
 use std::path::PathBuf;
 
 use troy_model::{MotionPreset, SizeUnit, ThemeMode};
 
-/// Resolved configuration passed to the GUI or runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppConfig {
     pub scan_path: Option<PathBuf>,
@@ -32,7 +29,6 @@ impl Default for AppConfig {
     }
 }
 
-/// Top-level action produced by [`parse_args`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliAction {
     RunGui(AppConfig),
@@ -48,13 +44,11 @@ pub enum CliAction {
     Help,
 }
 
-/// Returns the version banner printed by `--version` / `-V`.
 #[must_use]
 pub fn version_text() -> String {
     format!("Troy Disk Auditor {}", env!("CARGO_PKG_VERSION"))
 }
 
-/// Returns the help text printed by `--help` / `-h`.
 #[must_use]
 pub const fn usage_text() -> &'static str {
     "Troy Disk Auditor - Fast cross-platform disk space auditor\n\
@@ -116,12 +110,6 @@ fn parse_motion(raw: &str) -> Result<MotionPreset, String> {
     }
 }
 
-/// Parses command-line arguments (excluding `argv[0]`) into a [`CliAction`].
-///
-/// # Errors
-///
-/// Returns a descriptive error message when an unknown flag or invalid/missing
-/// argument value is encountered.
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliAction, String> {
     let mut cfg = AppConfig::default();
     let mut iter = args.into_iter();

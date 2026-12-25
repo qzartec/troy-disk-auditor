@@ -1,21 +1,15 @@
-//! Safe batch deletion service with mandatory policy re-verification.
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::safety::SystemPathsPolicy;
 
-/// Deletion mode chosen by the user when emptying the Collector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DeleteMode {
-    /// Permanently removes files (`remove_file`) and directories (`remove_dir_all`).
     Permanent,
-    /// Moves items into the operating system Recycle Bin / Trash.
     SystemTrash,
 }
 
-/// Summary report returned after executing a batch deletion.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DeleteBatchReport {
     pub succeeded: Vec<PathBuf>,
@@ -23,17 +17,10 @@ pub struct DeleteBatchReport {
     pub total_freed_bytes: u64,
 }
 
-/// Abstraction over the operating system Trash / Recycle Bin.
 pub trait TrashProvider: Send + Sync {
-    /// Moves `path` to the OS trash/recycle bin.
-    ///
-    /// # Errors
-    ///
-    /// Returns a human-readable error message when moving fails.
     fn move_to_trash(&self, path: &Path) -> Result<(), String>;
 }
 
-/// Operating-system backed [`TrashProvider`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsTrashProvider;
 
@@ -66,14 +53,12 @@ fn os_move_to_trash(path: &Path) -> Result<(), String> {
         lpszProgressTitle: std::ptr::null(),
     };
 
-    // SAFETY: `wide` is double-NUL terminated and outlives `SHFileOperationW`.
     let rc = unsafe { SHFileOperationW(&mut op) };
     check_sh_file_op_result(rc, op.fAnyOperationsAborted)
 }
 
 #[cfg(any(windows, test))]
 fn encode_double_nul_utf16(path: &Path) -> Vec<u16> {
-    // SHFileOperationW rejects the `\\?\` extended-length prefix; strip it when present.
     let mut wide: Vec<u16> = {
         #[cfg(windows)]
         {
@@ -151,7 +136,6 @@ fn os_move_to_trash(path: &Path) -> Result<(), String> {
     std::fs::rename(path, dest).map_err(|e| e.to_string())
 }
 
-/// Deterministic in-memory [`TrashProvider`] for unit and integration tests.
 #[derive(Debug, Default)]
 pub struct MockTrashProvider {
     trashed: Mutex<Vec<PathBuf>>,
@@ -159,20 +143,17 @@ pub struct MockTrashProvider {
 }
 
 impl MockTrashProvider {
-    /// Creates an empty mock trash provider.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Configures `move_to_trash` to fail with `message` for `path`.
     pub fn fail_for(&self, path: impl Into<PathBuf>, message: impl Into<String>) {
         if let Ok(mut map) = self.failures.lock() {
             map.insert(path.into(), message.into());
         }
     }
 
-    /// Returns the list of paths successfully sent to trash.
     #[must_use]
     pub fn trashed_paths(&self) -> Vec<PathBuf> {
         self.trashed.lock().map(|v| v.clone()).unwrap_or_default()
@@ -193,20 +174,15 @@ impl TrashProvider for MockTrashProvider {
     }
 }
 
-/// Executes batch deletions while enforcing [`SystemPathsPolicy`] on every item.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DeletionService;
 
 impl DeletionService {
-    /// Creates a new [`DeletionService`].
     #[must_use]
     pub const fn new() -> Self {
         Self
     }
 
-    /// Re-verifies `policy.check(path)` for every entry and deletes each item
-    /// according to `mode`. Failures on individual paths are recorded in
-    /// [`DeleteBatchReport::failed`] without aborting the rest of the batch.
     #[must_use]
     pub fn delete_paths(
         &self,
@@ -222,8 +198,6 @@ impl DeletionService {
                 report.failed.push((path.clone(), reason.to_string()));
                 continue;
             }
-            // Also re-check canonicalized destination for non-symlink paths so a path
-            // passing through a symlink/junction into a protected system tree is blocked.
             if let Ok(meta) = std::fs::symlink_metadata(path) {
                 if !is_reparse_or_symlink(&meta) {
                     if let Ok(canon) = std::fs::canonicalize(path) {
@@ -277,9 +251,6 @@ pub(crate) fn remove_permanently(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
     let is_link = is_reparse_or_symlink(&meta);
     let res = if is_link {
-        // On Windows, directory symlinks and NTFS junctions have FILE_ATTRIBUTE_DIRECTORY
-        // and must be unlinked via `remove_dir` (never `remove_dir_all`, which would risk
-        // traversing into the target, and never `remove_file`, which returns AccessDenied).
         #[cfg(windows)]
         {
             use std::os::windows::fs::MetadataExt;

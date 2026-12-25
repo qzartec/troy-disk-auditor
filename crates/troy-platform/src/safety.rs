@@ -1,11 +1,8 @@
-//! Protected system path policies for Windows and Linux (Fedora).
-
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use troy_model::CollectorRejectReason;
 
-/// Target operating system ruleset used by [`check_protected_path`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TargetOs {
     Windows,
@@ -13,7 +10,6 @@ pub enum TargetOs {
 }
 
 impl TargetOs {
-    /// Returns the OS ruleset matching the current compilation target.
     #[must_use]
     pub const fn current() -> Self {
         if cfg!(windows) {
@@ -24,13 +20,6 @@ impl TargetOs {
     }
 }
 
-/// Checks whether `path` is a protected operating system path that must never
-/// be staged for deletion or deleted.
-///
-/// # Errors
-///
-/// Returns [`CollectorRejectReason::ProtectedSystemPath`] if `path` matches a
-/// protected root or system directory for the given `os` and `user_home`.
 pub fn check_protected_path(
     path: &Path,
     os: TargetOs,
@@ -54,19 +43,16 @@ fn is_protected_windows(raw: &str, user_home: Option<&Path>) -> bool {
         return true;
     }
 
-    // Drive roots like "c:\" or "d:\".
     if is_windows_drive_root(&norm) {
         return true;
     }
 
-    // Strip leading "c:" for relative-to-drive checks when present.
     let after_drive = if norm.len() >= 2 && norm.as_bytes()[1] == b':' {
         &norm[2..]
     } else {
         norm.as_str()
     };
 
-    // Exact-match root entries (e.g. Users root, pagefile.sys, bootmgr).
     const EXACT_PROTECTED: &[&str] = &[
         "\\users",
         "\\pagefile.sys",
@@ -78,7 +64,6 @@ fn is_protected_windows(raw: &str, user_home: Option<&Path>) -> bool {
         return true;
     }
 
-    // Protected trees (the directory itself and everything beneath it).
     const PREFIX_PROTECTED: &[&str] = &[
         "\\windows",
         "\\program files",
@@ -94,7 +79,6 @@ fn is_protected_windows(raw: &str, user_home: Option<&Path>) -> bool {
         }
     }
 
-    // User profile root (exact match only; files inside home are allowed).
     if let Some(home) = user_home {
         let home_norm = normalize_windows_path(&home.to_string_lossy());
         if !home_norm.is_empty() && norm == home_norm {
@@ -111,13 +95,11 @@ fn is_protected_linux(raw: &str, user_home: Option<&Path>) -> bool {
         return true;
     }
 
-    // Exact root matches (subpaths like /tmp/foo or /var/cache/dnf/a.rpm are allowed).
     const EXACT_PROTECTED: &[&str] = &["/var", "/var/lib", "/home", "/opt", "/tmp"];
     if EXACT_PROTECTED.contains(&norm.as_str()) {
         return true;
     }
 
-    // Protected directory trees (exact match and all descendants).
     const PREFIX_PROTECTED: &[&str] = &[
         "/boot",
         "/boot/efi",
@@ -166,10 +148,6 @@ fn is_windows_drive_root(norm: &str) -> bool {
             && bytes[2] == b'\\')
 }
 
-/// Normalizes a Windows path for case-insensitive comparison.
-/// Strips `\\?\`, `\\.\`, and `\\?\UNC\` prefixes, replaces `/` with `\`,
-/// resolves `.` and `..` segments, and trims Windows-ignored trailing dots/spaces
-/// on path components so aliases like `C:\Windows.` cannot bypass protection.
 #[must_use]
 pub fn normalize_windows_path(raw: &str) -> String {
     let mut s = raw.trim().replace('/', "\\");
@@ -211,7 +189,6 @@ pub fn normalize_windows_path(raw: &str) -> String {
             let _ = stack.pop();
             continue;
         }
-        // Win32 silently strips trailing spaces and dots from path segments.
         let cleaned = seg.trim_end_matches([' ', '.']);
         if cleaned.is_empty() {
             continue;
@@ -242,8 +219,6 @@ pub fn normalize_windows_path(raw: &str) -> String {
     }
 }
 
-/// Normalizes a POSIX path by resolving `.` and `..` segments and collapsing
-/// duplicate slashes.
 #[must_use]
 pub fn normalize_linux_path(raw: &str) -> String {
     let trimmed = raw.trim().replace('\\', "/");
@@ -269,23 +244,14 @@ pub fn normalize_linux_path(raw: &str) -> String {
     }
 }
 
-/// Policy deciding whether a path may be deleted.
 pub trait SystemPathsPolicy: Send + Sync {
-    /// Checks `path` and returns `Err(CollectorRejectReason::ProtectedSystemPath)`
-    /// if deletion is forbidden.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CollectorRejectReason`] when `path` is protected.
     fn check(&self, path: &Path) -> Result<(), CollectorRejectReason>;
 
-    /// Convenience predicate returning `true` when `path` is protected.
     fn is_protected(&self, path: &Path) -> bool {
         self.check(path).is_err()
     }
 }
 
-/// Operating-system backed [`SystemPathsPolicy`].
 #[derive(Debug, Clone)]
 pub struct OsSystemPathsPolicy {
     os: TargetOs,
@@ -293,13 +259,11 @@ pub struct OsSystemPathsPolicy {
 }
 
 impl OsSystemPathsPolicy {
-    /// Creates a policy for the specified `os` and optional `user_home`.
     #[must_use]
     pub fn new(os: TargetOs, user_home: Option<PathBuf>) -> Self {
         Self { os, user_home }
     }
 
-    /// Creates a policy for the current OS using `USERPROFILE` or `HOME`.
     #[must_use]
     pub fn current() -> Self {
         let os = TargetOs::current();
@@ -310,13 +274,11 @@ impl OsSystemPathsPolicy {
         Self { os, user_home }
     }
 
-    /// Returns the target OS ruleset.
     #[must_use]
     pub const fn os(&self) -> TargetOs {
         self.os
     }
 
-    /// Returns the configured user home directory, if any.
     #[must_use]
     pub fn user_home(&self) -> Option<&Path> {
         self.user_home.as_deref()
@@ -329,14 +291,12 @@ impl SystemPathsPolicy for OsSystemPathsPolicy {
     }
 }
 
-/// Deterministic in-memory [`SystemPathsPolicy`] for tests.
 #[derive(Debug, Clone, Default)]
 pub struct MockSystemPathsPolicy {
     protected: HashSet<PathBuf>,
 }
 
 impl MockSystemPathsPolicy {
-    /// Creates a mock policy rejecting exactly the paths in `protected`.
     #[must_use]
     pub fn new(protected: impl IntoIterator<Item = PathBuf>) -> Self {
         Self {
@@ -344,7 +304,6 @@ impl MockSystemPathsPolicy {
         }
     }
 
-    /// Creates a mock policy that allows every path.
     #[must_use]
     pub fn allow_all() -> Self {
         Self::default()

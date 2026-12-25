@@ -1,10 +1,7 @@
-//! Volume metadata, drive types, gauge thresholds, and hidden space accounting.
-
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-/// Origin kind of a scan source on the Overview screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum SourceKind {
     #[default]
@@ -13,7 +10,6 @@ pub enum SourceKind {
     CloudRemote,
 }
 
-/// Physical/logical media classification used by the SSD/HDD scan scheduler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum DriveMediaType {
     Ssd,
@@ -24,21 +20,14 @@ pub enum DriveMediaType {
     Unknown,
 }
 
-/// Semantic health level for a disk capacity gauge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GaugeLevel {
-    /// At least 50% of the volume is free.
     Green,
-    /// Between 30% and 50% free.
     Yellow,
-    /// Between 15% and 30% free.
     Orange,
-    /// Less than 15% free (action recommended).
     Red,
 }
 
-/// Breakdown of disk space reported as used by the OS but not covered by
-/// uniquely scanned files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct HiddenSpaceBreakdown {
     pub purgeable_bytes: u64,
@@ -47,8 +36,6 @@ pub struct HiddenSpaceBreakdown {
 }
 
 impl HiddenSpaceBreakdown {
-    /// Computes the hidden space breakdown from OS volume usage and the
-    /// uniquely scanned total.
     #[must_use]
     pub fn compute(
         volume_used_bytes: u64,
@@ -66,7 +53,6 @@ impl HiddenSpaceBreakdown {
         }
     }
 
-    /// Total bytes across all hidden space categories.
     #[must_use]
     pub fn total(&self) -> u64 {
         self.purgeable_bytes
@@ -74,15 +60,12 @@ impl HiddenSpaceBreakdown {
             .saturating_add(self.still_hidden_bytes)
     }
 
-    /// Returns `true` when there is no hidden space recorded.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.total() == 0
     }
 }
 
-/// Summary information for a volume, starred folder, or cloud remote displayed
-/// on the Overview screen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskInfo {
     pub id: String,
@@ -101,7 +84,6 @@ pub struct DiskInfo {
 }
 
 impl DiskInfo {
-    /// Fraction of the volume currently used in `[0.0, 1.0]`.
     #[must_use]
     pub fn usage_ratio(&self) -> f64 {
         if self.total_bytes == 0 {
@@ -110,7 +92,6 @@ impl DiskInfo {
         (self.used_bytes as f64 / self.total_bytes as f64).clamp(0.0, 1.0)
     }
 
-    /// Fraction of the volume currently available (excluding purgeable) in `[0.0, 1.0]`.
     #[must_use]
     pub fn free_ratio(&self) -> f64 {
         if self.total_bytes == 0 {
@@ -119,8 +100,6 @@ impl DiskInfo {
         (self.available_bytes as f64 / self.total_bytes as f64).clamp(0.0, 1.0)
     }
 
-    /// Potentially available bytes including OS-reported purgeable space,
-    /// capped at `total_bytes`.
     #[must_use]
     pub fn effective_available_bytes(&self) -> u64 {
         let combined = self.available_bytes.saturating_add(self.purgeable_bytes);
@@ -131,7 +110,6 @@ impl DiskInfo {
         }
     }
 
-    /// Capacity gauge color threshold derived from effective available ratio.
     #[must_use]
     pub fn gauge_level(&self) -> GaugeLevel {
         if self.total_bytes == 0 {

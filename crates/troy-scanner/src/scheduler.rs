@@ -1,5 +1,3 @@
-//! SSD-parallel / HDD-FIFO scan task scheduler.
-
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex};
@@ -10,20 +8,11 @@ use troy_model::DriveMediaType;
 
 use crate::traits::DeviceProbe;
 
-/// Default bounded worker concurrency for [`DriveMediaType::Network`] (SMB/NAS/remote shares).
 pub const NETWORK_DEFAULT_CONCURRENCY: usize = 6;
-/// Minimum worker concurrency when [`NetworkThrottleController`] auto-throttles on stalls/errors.
 pub const NETWORK_MIN_CONCURRENCY: usize = 2;
-/// Maximum worker concurrency for [`DriveMediaType::Network`].
 pub const NETWORK_MAX_CONCURRENCY: usize = 6;
-/// Directory read latency above which a network share is treated as stalled.
 pub const NETWORK_STALL_THRESHOLD: Duration = Duration::from_millis(750);
 
-/// Adaptive concurrency limiter for [`DriveMediaType::Network`] scans.
-///
-/// Starts at `4..=6` concurrent directory queries (default `6`) to hide LAN/VPN RTT,
-/// automatically throttling down to `2` on stalls or transient errors, and gently
-/// recovering back upward after consecutive fast completions.
 pub struct NetworkThrottleController {
     min_concurrency: usize,
     max_concurrency: usize,
@@ -50,7 +39,6 @@ impl Default for NetworkThrottleController {
 }
 
 impl NetworkThrottleController {
-    /// Creates a new network throttle controller clamped to valid bounds.
     #[must_use]
     pub fn new(
         initial: usize,
@@ -74,7 +62,6 @@ impl NetworkThrottleController {
         }
     }
 
-    /// Returns the currently permitted concurrency level.
     #[must_use]
     pub fn current_limit(&self) -> usize {
         self.state
@@ -83,14 +70,12 @@ impl NetworkThrottleController {
             .limit
     }
 
-    /// Records a network stall or transient error, throttling concurrency down toward `min_concurrency`.
     pub fn record_stall_or_error(&self) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.clean_streak = 0;
         st.limit = st.limit.saturating_sub(2).max(self.min_concurrency);
     }
 
-    /// Records a fast, error-free directory read, gradually restoring concurrency toward `max_concurrency`.
     pub fn record_fast_success(&self) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.clean_streak = st.clean_streak.saturating_add(1);
@@ -101,7 +86,6 @@ impl NetworkThrottleController {
         }
     }
 
-    /// Acquires a concurrency permit, blocking while at the active limit unless `is_stopping` returns `true`.
     pub fn acquire(&self, is_stopping: impl Fn() -> bool) -> Option<NetworkPermit<'_>> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while st.in_flight >= st.limit {
@@ -145,7 +129,6 @@ impl NetworkThrottleController {
     }
 }
 
-/// RAII concurrency permit issued by [`NetworkThrottleController::acquire`].
 pub struct NetworkPermit<'a> {
     ctrl: &'a NetworkThrottleController,
     started: Instant,
@@ -153,7 +136,6 @@ pub struct NetworkPermit<'a> {
 }
 
 impl NetworkPermit<'_> {
-    /// Marks the network operation complete, updating the adaptive concurrency window.
     pub fn finish(mut self, had_error: bool) {
         self.released = true;
         self.ctrl.release_inner(self.started.elapsed(), had_error);
@@ -169,7 +151,6 @@ impl Drop for NetworkPermit<'_> {
     }
 }
 
-/// A unit of work targeting a filesystem path on a probed drive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanTask<T> {
     pub id: u64,
@@ -177,44 +158,31 @@ pub struct ScanTask<T> {
     pub payload: T,
 }
 
-/// Partitioned execution plan produced by [`ScanScheduler::plan`].
 #[derive(Debug)]
 pub struct ScheduledPlan<T> {
-    /// Tasks targeting SSD/NVMe, network, cloud, or unknown media; executed in parallel.
     pub parallel_tasks: Vec<ScanTask<T>>,
-    /// Per-physical-HDD FIFO queues keyed by `physical_disk_id`.
-    /// Different queues run in parallel, but tasks inside one queue run strictly in order.
     pub hdd_queues: BTreeMap<String, Vec<ScanTask<T>>>,
 }
 
-/// Media-aware scheduler that avoids seek thrashing on rotational HDDs.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ScanScheduler;
 
 impl ScanScheduler {
-    /// Creates a new [`ScanScheduler`].
     #[must_use]
     pub const fn new() -> Self {
         Self
     }
 
-    /// Returns `true` if `media_type` requires sequential FIFO scheduling per physical disk.
     #[must_use]
     pub const fn is_sequential_media(media_type: DriveMediaType) -> bool {
         matches!(media_type, DriveMediaType::Hdd)
     }
 
-    /// Returns `true` if `media_type` uses the bounded, auto-throttling network profile.
     #[must_use]
     pub const fn is_network_media(media_type: DriveMediaType) -> bool {
         matches!(media_type, DriveMediaType::Network)
     }
 
-    /// Recommended worker concurrency for a given [`DriveMediaType`].
-    ///
-    /// - `Hdd`: `1` (strict FIFO, zero seek thrashing)
-    /// - `Network`: `6` (bounded 4..=6 with auto-throttle down to 2)
-    /// - `Ssd` / `Cloud` / `Unknown`: host parallelism clamped to `4..=16`
     #[must_use]
     pub fn recommended_concurrency(media_type: DriveMediaType) -> usize {
         match media_type {
@@ -229,7 +197,6 @@ impl ScanScheduler {
         }
     }
 
-    /// Partitions `tasks` into parallel lanes and per-HDD FIFO queues using `probe`.
     #[must_use]
     pub fn plan<T>(tasks: Vec<ScanTask<T>>, probe: &dyn DeviceProbe) -> ScheduledPlan<T> {
         let mut parallel_tasks = Vec::new();
@@ -251,12 +218,6 @@ impl ScanScheduler {
         }
     }
 
-    /// Executes `tasks` according to their media classification and returns `(task_id, result)`.
-    ///
-    /// - Tasks on SSD/NVMe/non-HDD run in parallel via `rayon`.
-    /// - Different physical HDDs run in parallel with each other and with SSDs.
-    /// - Tasks sharing the same physical HDD (`DriveMediaType::Hdd` + same `physical_disk_id`)
-    ///   execute strictly sequentially in FIFO order.
     pub fn execute<T, R, F>(
         tasks: Vec<ScanTask<T>>,
         probe: &dyn DeviceProbe,

@@ -1,4 +1,3 @@
-//! Rebuild the multi-resolution Windows icon from the application icon artwork.
 use std::io::{Cursor, Write};
 fn main() -> std::io::Result<()> {
     let icon = image::load_from_memory(include_bytes!("../assets/troy-app.png")).unwrap();

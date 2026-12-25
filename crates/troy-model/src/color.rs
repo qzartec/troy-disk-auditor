@@ -1,10 +1,5 @@
-//! "Luminous Precision" color system: pure-Rust OKLCH conversion with gamut
-//! clamping, WCAG contrast helpers, jewel-tone hue inheritance, theme tokens,
-//! and motion presets.
-
 use serde::{Deserialize, Serialize};
 
-/// 8-bit sRGBA color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct Rgba8 {
     pub r: u8,
@@ -14,19 +9,16 @@ pub struct Rgba8 {
 }
 
 impl Rgba8 {
-    /// Creates an opaque sRGB color.
     #[must_use]
     pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
         Self { r, g, b, a: 255 }
     }
 
-    /// Creates an sRGBA color.
     #[must_use]
     pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
         Self { r, g, b, a }
     }
 
-    /// Creates a color from a `0xRRGGBB` hex literal.
     #[must_use]
     pub const fn from_hex(hex: u32) -> Self {
         Self {
@@ -37,13 +29,11 @@ impl Rgba8 {
         }
     }
 
-    /// Returns `[r, g, b, a]`.
     #[must_use]
     pub const fn to_array(self) -> [u8; 4] {
         [self.r, self.g, self.b, self.a]
     }
 
-    /// Relative luminance per WCAG 2.1 in `[0.0, 1.0]`.
     #[must_use]
     pub fn relative_luminance(self) -> f32 {
         let r = srgb_to_linear(self.r as f32 / 255.0);
@@ -52,7 +42,6 @@ impl Rgba8 {
         0.2126 * r + 0.7152 * g + 0.0722 * b
     }
 
-    /// WCAG contrast ratio between two opaque colors in `[1.0, 21.0]`.
     #[must_use]
     pub fn contrast_ratio(self, other: Self) -> f32 {
         let l1 = self.relative_luminance();
@@ -62,7 +51,6 @@ impl Rgba8 {
     }
 }
 
-/// Perceptually uniform OKLCH color (`l` in `[0, 1]`, `c >= 0`, `h` in degrees `[0, 360)`, `a` in `[0, 1]`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct OklchColor {
     pub l: f32,
@@ -72,7 +60,6 @@ pub struct OklchColor {
 }
 
 impl OklchColor {
-    /// Constructs a normalized `OklchColor`.
     #[must_use]
     pub fn new(l: f32, c: f32, h: f32, a: f32) -> Self {
         Self {
@@ -83,7 +70,6 @@ impl OklchColor {
         }
     }
 
-    /// Returns a copy with adjusted lightness clamped to `[0.0, 1.0]`.
     #[must_use]
     pub fn with_lightness(self, l: f32) -> Self {
         Self {
@@ -92,7 +78,6 @@ impl OklchColor {
         }
     }
 
-    /// Returns a copy with adjusted chroma clamped to `>= 0.0`.
     #[must_use]
     pub fn with_chroma(self, c: f32) -> Self {
         Self {
@@ -101,7 +86,6 @@ impl OklchColor {
         }
     }
 
-    /// Returns a copy with its hue shifted by `delta_deg` wrapped into `[0, 360)`.
     #[must_use]
     pub fn with_hue_shift(self, delta_deg: f32) -> Self {
         Self {
@@ -110,7 +94,6 @@ impl OklchColor {
         }
     }
 
-    /// Returns a copy with adjusted alpha clamped to `[0.0, 1.0]`.
     #[must_use]
     pub fn with_alpha(self, a: f32) -> Self {
         Self {
@@ -119,9 +102,6 @@ impl OklchColor {
         }
     }
 
-    /// Converts OKLCH to 8-bit sRGBA, clamping out-of-gamut colors by binary
-    /// searching chroma down toward the neutral axis to preserve perceived
-    /// lightness and hue.
     #[must_use]
     pub fn to_srgba8(self) -> Rgba8 {
         let l = self.l.clamp(0.0, 1.0);
@@ -190,27 +170,22 @@ fn linear_to_srgb(v: f32) -> f32 {
     }
 }
 
-/// Spread adjacent folder branches across clearly separated hue families.
-/// Orange is reserved for deletion and amethyst for restricted content.
 pub const TOP_LEVEL_HUES: &[f32] = &[
     249.0, 165.0, 348.0, 208.0, 132.0, 270.0, 183.0, 331.0, 228.0, 148.0,
 ];
 
-/// The map and the sidebar use the same rank in size order.
 #[must_use]
 pub fn top_level_hue(index: usize) -> f32 {
     TOP_LEVEL_HUES[index % TOP_LEVEL_HUES.len()]
 }
 
-/// Deterministically derives a child folder hue from its parent hue within
-/// `±6°..±12°` so sibling subtrees remain visually related yet distinguishable.
 #[must_use]
 pub fn child_hue(parent_hue: f32, child_index: usize, child_count: usize) -> f32 {
     let shift = if child_count <= 1 {
         6.0
     } else {
-        let t = (child_index as f32 / (child_count - 1) as f32) * 2.0 - 1.0; // [-1, 1]
-        let magnitude = 6.0 + 6.0 * t.abs(); // [6, 12]
+        let t = (child_index as f32 / (child_count - 1) as f32) * 2.0 - 1.0;
+        let magnitude = 6.0 + 6.0 * t.abs();
         if t < 0.0 {
             -magnitude
         } else {
@@ -220,7 +195,6 @@ pub fn child_hue(parent_hue: f32, child_index: usize, child_count: usize) -> f32
     (parent_hue + shift).rem_euclid(360.0)
 }
 
-/// Computes the OKLCH color for a folder sector at the given depth.
 #[must_use]
 pub fn folder_color(hue_deg: f32, depth: usize, dark_mode: bool) -> OklchColor {
     let step = depth.min(6) as f32;
@@ -228,8 +202,6 @@ pub fn folder_color(hue_deg: f32, depth: usize, dark_mode: bool) -> OklchColor {
     OklchColor::new(lightness, 0.185 - step * 0.006, hue_deg, 1.0)
 }
 
-/// The legend and sidebar share this extension-based classification with the map.
-/// It is only a display hint and never affects actions on the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FileCategory {
     Image,
@@ -280,9 +252,6 @@ impl FileCategory {
 
     const fn hue(self) -> f32 {
         match self {
-            // Standard UI/UX disk-analyzer semantic file colors:
-            // Green images, Red video, Violet audio, Blue documents,
-            // Gold/ochre archives, Cyan code, Slate apps/libs, Neutral gray other.
             Self::Image => 152.0,
             Self::Video => 22.0,
             Self::Audio => 278.0,
@@ -306,7 +275,6 @@ impl FileCategory {
     }
 }
 
-/// Files have a lighter base than folders in both themes.
 #[must_use]
 pub fn file_color(depth: usize, dark_mode: bool) -> OklchColor {
     let step = depth.min(6) as f32;
@@ -314,7 +282,6 @@ pub fn file_color(depth: usize, dark_mode: bool) -> OklchColor {
     OklchColor::new(lightness, 0.135, 232.0, 1.0)
 }
 
-/// User-selectable color theme mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum ThemeMode {
     #[default]
@@ -323,19 +290,14 @@ pub enum ThemeMode {
     System,
 }
 
-/// Energy-efficiency and accessibility motion preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum MotionPreset {
-    /// Full damped-spring choreography at display refresh rate (0% idle GPU).
     #[default]
     FullMotion,
-    /// Battery-saver mode: shorter springs, no ghost arcs, capped scan rate.
     Eco,
-    /// Accessibility reduced motion: instant transitions or minimal cross-fades.
     Reduced,
 }
 
-/// Semantic color tokens for the "Luminous Precision" themes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThemePalette {
     pub canvas: Rgba8,
@@ -354,8 +316,6 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
-    /// File hue is stable across scans and folders. Lightness separates adjacent
-    /// files with the same extension, even in a folder full of one file type.
     #[must_use]
     pub fn map_file_color(&self, category: FileCategory, depth: usize, index: usize) -> OklchColor {
         let base = file_color(depth, self.is_dark);
@@ -374,13 +334,11 @@ impl ThemePalette {
         )
     }
 
-    /// Merge tiny entries into a translucent band in their branch's hue.
     #[must_use]
     pub fn grouped_color(&self, hue: f32) -> OklchColor {
         OklchColor::new(if self.is_dark { 0.71 } else { 0.56 }, 0.14, hue, 0.74)
     }
 
-    /// Obsidian Dark OLED-friendly palette (`#0B0D12` / `#12161F`).
     #[must_use]
     pub const fn obsidian_dark() -> Self {
         Self {
@@ -400,7 +358,6 @@ impl ThemePalette {
         }
     }
 
-    /// Daylight Light palette (`#F4F6FA` / `#FFFFFF`).
     #[must_use]
     pub const fn daylight_light() -> Self {
         Self {
@@ -420,7 +377,6 @@ impl ThemePalette {
         }
     }
 
-    /// Admin Mode Royal Amethyst overlay (`#120B1F` / `#7C3AED` / `#A855F7` for dark).
     #[must_use]
     pub const fn admin_overlay(dark: bool) -> Self {
         if dark {

@@ -1,5 +1,3 @@
-//! Luminous Precision UI renderer built on `egui` / `eframe` (renderer-agnostic by default).
-
 pub mod app;
 pub mod backup_ui;
 pub mod chrome;
@@ -51,7 +49,6 @@ pub use theme::{
     theme_hash, to_color32,
 };
 
-/// Returns the crate identifier for workspace bootstrap checks.
 #[must_use]
 pub const fn crate_name() -> &'static str {
     "troy-ui"

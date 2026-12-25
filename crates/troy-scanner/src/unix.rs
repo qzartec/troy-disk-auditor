@@ -1,11 +1,8 @@
-//! Unix / Fedora Linux filesystem backend, device probe, and portable sysfs/mountinfo parsers.
-
 use std::collections::HashSet;
 use std::path::Path;
 
 use troy_model::DriveMediaType;
 
-/// Parsed entry from Linux `/proc/self/mountinfo`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountEntry {
     pub mount_id: u64,
@@ -37,7 +34,6 @@ fn unescape_mountinfo_field(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Parses Linux `/proc/self/mountinfo` text into structured [`MountEntry`] items.
 #[must_use]
 pub fn parse_mountinfo(content: &str) -> Vec<MountEntry> {
     let mut entries = Vec::new();
@@ -80,8 +76,6 @@ pub fn parse_mountinfo(content: &str) -> Vec<MountEntry> {
     entries
 }
 
-/// Returns `true` if `path` or `fs_type` corresponds to a Linux virtual/special filesystem
-/// that should be skipped by default when scanning local volumes.
 #[must_use]
 pub fn is_linux_virtual_fs(path: &Path, fs_type: Option<&str>) -> bool {
     if let Some(fst) = fs_type {
@@ -130,7 +124,6 @@ pub fn is_linux_virtual_fs(path: &Path, fs_type: Option<&str>) -> bool {
     })
 }
 
-/// Converts the contents of `/sys/block/<dev>/queue/rotational` into a [`DriveMediaType`].
 #[must_use]
 pub fn parse_sysfs_rotational(content: &str) -> DriveMediaType {
     match content.trim() {
@@ -140,10 +133,6 @@ pub fn parse_sysfs_rotational(content: &str) -> DriveMediaType {
     }
 }
 
-/// Strips a partition suffix from a Linux block device name to find its parent disk.
-///
-/// Examples: `nvme0n1p3` → `nvme0n1`, `sda1` → `sda`, `mmcblk0p2` → `mmcblk0`,
-/// `dm-0` → `dm-0`.
 #[must_use]
 pub fn strip_partition_suffix(dev: &str) -> String {
     if dev.starts_with("dm-") || dev.starts_with("md") {
@@ -164,9 +153,6 @@ pub fn strip_partition_suffix(dev: &str) -> String {
     }
 }
 
-/// Recursively resolves device-mapper (`dm-*` LUKS/LVM) slaves down to physical block devices.
-///
-/// Guards against cycles using a visited set.
 pub fn resolve_dm_slaves(device_name: &str, read_slaves: &dyn Fn(&str) -> Vec<String>) -> Vec<String> {
     let mut visited = HashSet::new();
     let mut physical = Vec::new();
@@ -193,7 +179,6 @@ pub fn resolve_dm_slaves(device_name: &str, read_slaves: &dyn Fn(&str) -> Vec<St
     physical
 }
 
-/// Converts POSIX `st_blocks` (always measured in 512-byte units) to allocated bytes.
 #[must_use]
 pub const fn blocks_to_allocated_bytes(st_blocks: u64) -> u64 {
     st_blocks.saturating_mul(512)
@@ -304,7 +289,6 @@ mod imp {
         });
     }
 
-    /// Real Unix/Linux [`FsBackend`] implemented with `rustix` (`AT_SYMLINK_NOFOLLOW`).
     #[derive(Debug, Default, Clone, Copy)]
     pub struct UnixFsBackend;
 
@@ -328,14 +312,10 @@ mod imp {
             .map_err(|e| map_io_err(path, e))?;
 
             RAW_DIR_BUF.with(|buf_cell| {
-                // While waiting for a parallel stat batch Rayon can run another
-                // directory on this thread. Don't hold a TLS borrow across it.
                 let mut buf = buf_cell.take();
                 buf.resize(GETDENTS_BUF_LEN, MaybeUninit::uninit());
                 let mut batch = DirListingBatch::new();
                 let mut raw_dir = RawDir::new(&dir_fd, buf.as_mut_slice());
-                // Keep the first chunk on the direct path for small SSD folders.
-                // On ext HDDs d_ino is a scheduling hint; statat is authoritative.
                 let mut parallel = false;
                 let mut names = Vec::new();
                 let mut pending = Vec::new();
@@ -362,8 +342,6 @@ mod imp {
                     }
 
                     if parallel && pending.len() > CHUNK {
-                        // Use the current scanner pool, preserving directory
-                        // order and bounding the extra work to four chunks.
                         let chunks: Vec<_> = pending
                             .par_chunks(CHUNK)
                             .map(|group| {
@@ -419,7 +397,6 @@ mod imp {
         }
 
         fn read_options(&self, root: &DirEntryMeta, media: DriveMediaType) -> DirReadOptions {
-            // ext2, ext3 and ext4 share this magic and use block-group inode tables.
             if media == DriveMediaType::Hdd
                 && rustix::fs::statfs(&root.path).is_ok_and(|fs| fs.f_type == 0xef53)
             {
@@ -490,13 +467,10 @@ mod imp {
         }
 
         fn may_have_virtual_children(&self, dir: &Path) -> bool {
-            // The virtual prefixes are all directly under /. Outside them,
-            // no descendant can match, so avoid a PathBuf per ordinary file.
             dir == Path::new("/") || is_linux_virtual_fs(dir, None)
         }
     }
 
-    /// Real Linux [`DeviceProbe`] inspecting `/sys/dev/block` and `dm-*/slaves/`.
     #[derive(Debug, Default, Clone, Copy)]
     pub struct UnixDeviceProbe;
 

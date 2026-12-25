@@ -1,7 +1,3 @@
-//! Minimal read-only privileged scanner helper (`troy-disk-helper`).
-//!
-//! Intentionally has zero GUI and zero network dependencies.
-
 pub mod cli;
 pub mod protocol;
 pub mod runner;

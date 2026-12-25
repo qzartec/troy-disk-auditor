@@ -1,5 +1,3 @@
-//! OS integration: file manager reveal, lightweight file previews, and motion preferences.
-
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -9,17 +7,14 @@ use troy_model::MotionPreset;
 
 use crate::safety::TargetOs;
 
-/// Maximum bytes read from a file when building a text preview snippet (16 KiB).
 pub const MAX_TEXT_PREVIEW_BYTES: usize = 16 * 1024;
 
-/// Pure description of a shell command used to reveal a path in the OS file manager.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileManagerCommandSpec {
     pub program: String,
     pub args: Vec<String>,
 }
 
-/// Percent-encodes a local filesystem path as a `file://` URI.
 #[must_use]
 pub fn percent_encode_file_uri(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
@@ -40,7 +35,6 @@ pub fn percent_encode_file_uri(path: &Path) -> String {
     out
 }
 
-/// Builds the OS-specific command to reveal `path` in the default file manager.
 #[must_use]
 pub fn build_reveal_command(path: &Path, os: TargetOs) -> FileManagerCommandSpec {
     match os {
@@ -69,17 +63,10 @@ pub fn build_reveal_command(path: &Path, os: TargetOs) -> FileManagerCommandSpec
     }
 }
 
-/// Bridge for revealing files or directories in the OS file manager.
 pub trait FileManagerBridge: Send + Sync {
-    /// Opens the OS file manager with `path` selected.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the file manager cannot be launched.
     fn reveal_in_file_manager(&self, path: &Path) -> Result<(), String>;
 }
 
-/// Operating-system backed [`FileManagerBridge`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsFileManagerBridge;
 
@@ -94,7 +81,6 @@ impl FileManagerBridge for OsFileManagerBridge {
     }
 }
 
-/// Deterministic in-memory [`FileManagerBridge`] for tests.
 #[derive(Debug, Default)]
 pub struct MockFileManagerBridge {
     revealed: Mutex<Vec<PathBuf>>,
@@ -102,20 +88,17 @@ pub struct MockFileManagerBridge {
 }
 
 impl MockFileManagerBridge {
-    /// Creates an empty mock bridge.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Configures subsequent calls to fail with `message`.
     pub fn set_error(&self, message: impl Into<String>) {
         if let Ok(mut err) = self.forced_error.lock() {
             *err = Some(message.into());
         }
     }
 
-    /// Returns all paths successfully revealed.
     #[must_use]
     pub fn revealed_paths(&self) -> Vec<PathBuf> {
         self.revealed.lock().map(|v| v.clone()).unwrap_or_default()
@@ -136,7 +119,6 @@ impl FileManagerBridge for MockFileManagerBridge {
     }
 }
 
-/// Lightweight preview payload displayed in the Inspector / Quick Preview panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewKind {
     TextSnippet(String),
@@ -148,7 +130,6 @@ pub enum PreviewKind {
     MetadataOnly,
 }
 
-/// Full preview response returned by a [`PreviewProvider`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewContent {
     pub path: PathBuf,
@@ -158,17 +139,10 @@ pub struct PreviewContent {
     pub kind: PreviewKind,
 }
 
-/// Provider generating lightweight previews without heavyweight decoders.
 pub trait PreviewProvider: Send + Sync {
-    /// Loads a preview for `path`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `path` cannot be inspected or read.
     fn load_preview(&self, path: &Path) -> Result<PreviewContent, String>;
 }
 
-/// Parses width and height from a PNG header.
 #[must_use]
 pub fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
@@ -180,7 +154,6 @@ pub fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((w, h))
 }
 
-/// Parses width and height from a GIF header.
 #[must_use]
 pub fn parse_gif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() < 10 || (&bytes[..6] != b"GIF87a" && &bytes[..6] != b"GIF89a") {
@@ -191,7 +164,6 @@ pub fn parse_gif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((w, h))
 }
 
-/// Parses width and height from a WEBP header (`VP8X`, `VP8L`, or `VP8 `).
 #[must_use]
 pub fn parse_webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() < 16 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
@@ -221,7 +193,6 @@ pub fn parse_webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
-/// Parses width and height from a JPEG header by scanning for SOF markers.
 #[must_use]
 pub fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
@@ -259,7 +230,6 @@ pub fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-/// Detects image format and dimensions from the leading bytes of a file.
 #[must_use]
 pub fn detect_image_info(bytes: &[u8]) -> Option<(u32, u32, &'static str)> {
     if let Some((w, h)) = parse_png_dimensions(bytes) {
@@ -277,7 +247,6 @@ pub fn detect_image_info(bytes: &[u8]) -> Option<(u32, u32, &'static str)> {
     None
 }
 
-/// Operating-system backed [`PreviewProvider`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsPreviewProvider;
 
@@ -332,8 +301,6 @@ impl PreviewProvider for OsPreviewProvider {
         if !buf.contains(&0) {
             let valid_utf8 = match std::str::from_utf8(&buf) {
                 Ok(text) => Some(text),
-                // If we truncated right in the middle of a multi-byte UTF-8 code point
-                // at the 16 KiB preview cap, keep the valid UTF-8 prefix.
                 Err(err) if err.error_len().is_none() => {
                     std::str::from_utf8(&buf[..err.valid_up_to()]).ok()
                 }
@@ -360,14 +327,12 @@ impl PreviewProvider for OsPreviewProvider {
     }
 }
 
-/// Deterministic in-memory [`PreviewProvider`] for tests.
 #[derive(Debug, Clone)]
 pub struct MockPreviewProvider {
     result: Result<PreviewContent, String>,
 }
 
 impl MockPreviewProvider {
-    /// Creates a mock preview provider returning `content`.
     #[must_use]
     pub fn with_content(content: PreviewContent) -> Self {
         Self {
@@ -375,7 +340,6 @@ impl MockPreviewProvider {
         }
     }
 
-    /// Creates a mock preview provider returning `error`.
     #[must_use]
     pub fn failing(error: impl Into<String>) -> Self {
         Self {
@@ -390,15 +354,11 @@ impl PreviewProvider for MockPreviewProvider {
     }
 }
 
-/// Provider querying OS accessibility reduced-motion and battery power state.
 pub trait MotionPreferencesProvider: Send + Sync {
-    /// Returns `true` if the user has requested reduced animations in OS settings.
     fn prefers_reduced_motion(&self) -> bool;
 
-    /// Returns `true` if the device is currently running on battery power.
     fn is_on_battery(&self) -> bool;
 
-    /// Computes the recommended [`MotionPreset`] from accessibility and power state.
     fn detect_preset(&self) -> MotionPreset {
         if self.prefers_reduced_motion() {
             MotionPreset::Reduced
@@ -410,8 +370,6 @@ pub trait MotionPreferencesProvider: Send + Sync {
     }
 }
 
-/// Parses `gsettings get org.gnome.desktop.interface enable-animations` output.
-/// Returns `Some(true)` if animations are enabled, `Some(false)` if disabled.
 #[must_use]
 pub fn parse_gnome_enable_animations(output: &str) -> Option<bool> {
     match output.trim() {
@@ -421,8 +379,6 @@ pub fn parse_gnome_enable_animations(output: &str) -> Option<bool> {
     }
 }
 
-/// Parses Linux `/sys/class/power_supply/*/online` contents.
-/// Returns `Some(true)` when connected to AC power (`"1"`), `Some(false)` on battery (`"0"`).
 #[must_use]
 pub fn parse_power_supply_online(contents: &str) -> Option<bool> {
     match contents.trim() {
@@ -432,7 +388,6 @@ pub fn parse_power_supply_online(contents: &str) -> Option<bool> {
     }
 }
 
-/// Operating-system backed [`MotionPreferencesProvider`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsMotionPreferencesProvider;
 
@@ -452,7 +407,6 @@ fn os_prefers_reduced_motion() -> bool {
         SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION,
     };
     let mut enabled: i32 = 1;
-    // SAFETY: `enabled` is a valid out-parameter of size `BOOL` (i32).
     let ok = unsafe {
         SystemParametersInfoW(
             SPI_GETCLIENTAREAANIMATION,
@@ -489,7 +443,6 @@ fn os_is_on_battery() -> bool {
         battery_life_time: u32::MAX,
         battery_full_life_time: u32::MAX,
     };
-    // SAFETY: `status` is properly initialized and aligned for `GetSystemPowerStatus`.
     let ok = unsafe { GetSystemPowerStatus(&mut status) };
     ok != 0 && status.ac_line_status == 0
 }
@@ -528,7 +481,6 @@ fn os_is_on_battery() -> bool {
     saw_ac && !any_online
 }
 
-/// Deterministic in-memory [`MotionPreferencesProvider`] for tests.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MockMotionPreferencesProvider {
     pub reduced_motion: bool,
@@ -536,7 +488,6 @@ pub struct MockMotionPreferencesProvider {
 }
 
 impl MockMotionPreferencesProvider {
-    /// Creates a mock provider with the specified flags.
     #[must_use]
     pub const fn new(reduced_motion: bool, on_battery: bool) -> Self {
         Self {

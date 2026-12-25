@@ -25,4 +25,5 @@ cargo build --release -p troy-app --bin troy-disk-auditor --locked
 - Keep pull requests focused on a single issue or feature.
 - Do not add dependencies with incompatible licenses (no required GPL/AGPL/LGPL/non-commercial crates).
 - Verify that scanning and deletion paths handle symlinks, junctions, mount boundaries, and non-UTF-8/Unicode filenames safely.
+- Keep all Rust source files strictly comment-free; maintain documentation outside source code.
 - Never commit personal data, credentials, API keys, or local logs.

@@ -1,6 +1,3 @@
-//! Pure polar sunburst geometry, OKLCH jewel-tone coloring, hit-testing,
-//! and lineage spotlight calculation.
-
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use troy_model::{
@@ -10,7 +7,6 @@ use troy_model::{
 
 const RESTRICTED_HUE: f32 = 290.0;
 
-/// 2D screen-space point in logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Point2 {
     pub x: f32,
@@ -18,33 +14,24 @@ pub struct Point2 {
 }
 
 impl Point2 {
-    /// Creates a new `Point2`.
     #[must_use]
     pub const fn new(x: f32, y: f32) -> Self {
         Self { x, y }
     }
 
-    /// Euclidean distance to `other`.
     #[must_use]
     pub fn distance_to(self, other: Self) -> f32 {
         (self.x - other.x).hypot(self.y - other.y)
     }
 }
 
-/// Geometry and culling configuration for [`SunburstLayout::compute`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SunburstConfig {
-    /// Maximum number of concentric rings rendered around the center hub (typically 5–7).
     pub max_rings: u8,
-    /// Center hub radius as a fraction of `max_radius`.
     pub inner_radius_ratio: f32,
-    /// Multiplicative ring width decay for each subsequent outer ring (`< 1.0` tapers outward).
     pub ring_width_decay: f32,
-    /// Minimum angular span (radians) before consolidating siblings into `SmallerObjects`.
     pub min_arc_angle_rad: f32,
-    /// Minimum arc length (pixels) at the ring's mid-radius before consolidating siblings.
     pub min_arc_px: f32,
-    /// Visual hairline gap hint (pixels) between adjacent sectors for the renderer.
     pub sector_gap_px: f32,
 }
 
@@ -61,7 +48,6 @@ impl Default for SunburstConfig {
     }
 }
 
-/// Semantic kind of a computed sunburst wedge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SectorKind {
     Folder,
@@ -70,7 +56,6 @@ pub enum SectorKind {
     HiddenSpace,
 }
 
-/// A single laid-out sunburst sector wedge with precomputed OKLCH vertex gradient colors.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SunburstSector {
     pub node_id: Option<NodeId>,
@@ -91,25 +76,21 @@ pub struct SunburstSector {
 }
 
 impl SunburstSector {
-    /// Angular span of this sector in radians.
     #[must_use]
     pub fn angular_span(&self) -> f32 {
         (self.end_angle - self.start_angle).max(0.0)
     }
 
-    /// Midpoint angle of this sector in radians.
     #[must_use]
     pub fn mid_angle(&self) -> f32 {
         0.5 * (self.start_angle + self.end_angle)
     }
 
-    /// Midpoint radius of this sector in pixels.
     #[must_use]
     pub fn mid_radius(&self) -> f32 {
         0.5 * (self.inner_radius + self.outer_radius)
     }
 
-    /// Cartesian midpoint of this wedge relative to `center`.
     #[must_use]
     pub fn centroid(&self, center: Point2) -> Point2 {
         let r = self.mid_radius();
@@ -118,7 +99,6 @@ impl SunburstSector {
     }
 }
 
-/// Result of polar hit-testing a point against a [`SunburstLayout`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HitResult {
     CenterHub,
@@ -126,7 +106,6 @@ pub enum HitResult {
     Outside,
 }
 
-/// Complete geometry snapshot of the sunburst diagram for a given root node and viewport.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SunburstLayout {
     pub root_id: NodeId,
@@ -146,13 +125,6 @@ struct LayoutFrame {
 }
 
 impl SunburstLayout {
-    /// Computes the sunburst layout clockwise starting at 12:00 (`-FRAC_PI_2`).
-    ///
-    /// Sectors are sorted descending by `allocated_bytes` (tie-broken by name via
-    /// [`ScanTree::sorted_children`]), strictly proportional in angle, with progressive
-    /// outward ring tapering, small-neighbor consolidation into [`SectorKind::SmallerObjects`],
-    /// inherited folder colors and extension-based file hues,
-    /// soft inner→outer vertex gradient stops, and a luminescent outer `rim_color`.
     #[must_use]
     pub fn compute(
         tree: &ScanTree,
@@ -168,9 +140,6 @@ impl SunburstLayout {
         )
     }
 
-    /// Computes the sunburst layout with optional per-node filtered byte weights
-    /// (e.g. from the Owner multi-filter). When `filtered_bytes` is `None`, uses
-    /// each node's full `allocated_bytes`.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn compute_filtered(
@@ -396,7 +365,6 @@ impl SunburstLayout {
                 });
             }
 
-            // Push in reverse so first-child subtrees expand first for deterministic ordering.
             for child_frame in child_frames_to_push.into_iter().rev() {
                 stack.push(child_frame);
             }
@@ -412,7 +380,6 @@ impl SunburstLayout {
         }
     }
 
-    /// Performs exact polar hit-testing, handling the `0 / 2π` seam cleanly.
     #[must_use]
     pub fn hit_test(&self, point: Point2) -> HitResult {
         let dx = point.x - self.center.x;
@@ -439,11 +406,6 @@ impl SunburstLayout {
         HitResult::Outside
     }
 
-    /// Computes a **Lineage Spotlight** mask of length `self.sectors.len()`.
-    ///
-    /// Returns `true` for `sector_idx`, all its ancestor folder sectors up to the root,
-    /// and all its descendant sectors. Unrelated sectors are `false` and should be dimmed
-    /// to `SPOTLIGHT_DIM_FACTOR` (`0.72`).
     #[must_use]
     pub fn lineage_mask(&self, sector_idx: usize) -> Vec<bool> {
         let mut mask = vec![false; self.sectors.len()];
@@ -452,7 +414,6 @@ impl SunburstLayout {
         };
         mask[sector_idx] = true;
 
-        // Walk ancestors upward via parent_id matching node_id.
         let mut cur_parent = selected.parent_id;
         while cur_parent != self.root_id {
             let mut found = None;
@@ -469,7 +430,6 @@ impl SunburstLayout {
             }
         }
 
-        // Propagate downward to all descendants if the selected sector represents a node.
         if let Some(root_node) = selected.node_id {
             let mut active_nodes = vec![root_node];
             let mut changed = true;
@@ -491,7 +451,6 @@ impl SunburstLayout {
     }
 }
 
-/// Computes progressively tapering ring radius pairs `(inner, outer)`.
 fn compute_ring_radii(
     inner_radius: f32,
     outer_radius: f32,
@@ -521,8 +480,6 @@ fn compute_ring_radii(
     radii
 }
 
-/// Crisp uniform flat fill for folder and file wedges (folders are visually
-/// distinguished by a fine 45° cross-hatch pattern in the renderer).
 fn flat_sector_colors(base: OklchColor) -> (Rgba8, Rgba8, Rgba8) {
     let flat = base.to_srgba8();
     let rim = base
@@ -532,8 +489,6 @@ fn flat_sector_colors(base: OklchColor) -> (Rgba8, Rgba8, Rgba8) {
     (flat, flat, rim)
 }
 
-/// Produces soft inner/outer vertex gradient stops and a luminescent rim highlight
-/// for special consolidated sectors (`SmallerObjects`, `HiddenSpace`).
 fn gradient_colors(base: OklchColor) -> (Rgba8, Rgba8, Rgba8) {
     let inner = base.with_hue_shift(-5.0).with_lightness(base.l + 0.055).to_srgba8();
     let outer = base.with_hue_shift(5.0).with_lightness(base.l - 0.035).to_srgba8();
@@ -544,8 +499,6 @@ fn gradient_colors(base: OklchColor) -> (Rgba8, Rgba8, Rgba8) {
     (inner, outer, rim)
 }
 
-/// Checks whether `theta` falls within the clockwise arc `[start_angle, end_angle]`,
-/// robustly handling wrap-around across the `0 / 2π` seam.
 fn angle_in_arc(theta: f32, start_angle: f32, end_angle: f32) -> bool {
     let span = end_angle - start_angle;
     if span <= 0.0 {

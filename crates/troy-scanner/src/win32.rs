@@ -1,10 +1,7 @@
-//! Windows filesystem backend, device probe, and portable Win32 metadata helpers.
-
 use std::path::Path;
 
 use troy_model::DriveMediaType;
 
-/// Win32 file attribute bit constants (duplicated as pure constants for cross-OS tests).
 pub const ATTR_DIRECTORY: u32 = 0x0000_0010;
 pub const ATTR_SPARSE_FILE: u32 = 0x0000_0200;
 pub const ATTR_REPARSE_POINT: u32 = 0x0000_0400;
@@ -13,12 +10,9 @@ pub const ATTR_OFFLINE: u32 = 0x0000_1000;
 pub const ATTR_RECALL_ON_OPEN: u32 = 0x0004_0000;
 pub const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 
-/// Win32 reparse tag constants.
 pub const REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 pub const REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 
-/// Adds the Win32 extended-length prefix (`\\?\` or `\\?\UNC\`) so paths longer
-/// than `MAX_PATH` (260 chars) work reliably with `FindFirstFileExW`.
 #[must_use]
 pub fn to_extended_length_path(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('/', "\\");
@@ -31,55 +25,46 @@ pub fn to_extended_length_path(path: &Path) -> String {
     format!("\\\\?\\{raw}")
 }
 
-/// Returns `true` if `attrs` marks a cloud-only placeholder file (e.g. OneDrive Files On-Demand).
 #[must_use]
 pub const fn is_cloud_only_attributes(attrs: u32) -> bool {
     (attrs & (ATTR_OFFLINE | ATTR_RECALL_ON_DATA_ACCESS | ATTR_RECALL_ON_OPEN)) != 0
 }
 
-/// Returns `true` if `attrs` has the reparse point bit set.
 #[must_use]
 pub const fn is_reparse_attributes(attrs: u32) -> bool {
     (attrs & ATTR_REPARSE_POINT) != 0
 }
 
-/// Returns `true` if `attrs` indicates a compressed or sparse file.
 #[must_use]
 pub const fn is_compressed_or_sparse(attrs: u32) -> bool {
     (attrs & (ATTR_COMPRESSED | ATTR_SPARSE_FILE)) != 0
 }
 
-/// Returns `true` if `tag` is `IO_REPARSE_TAG_SYMLINK`.
 #[must_use]
 pub const fn is_symlink_reparse_tag(tag: u32) -> bool {
     tag == REPARSE_TAG_SYMLINK
 }
 
-/// Returns `true` if `tag` is `IO_REPARSE_TAG_MOUNT_POINT` (junction or mounted volume).
 #[must_use]
 pub const fn is_mount_point_reparse_tag(tag: u32) -> bool {
     tag == REPARSE_TAG_MOUNT_POINT
 }
 
-/// Returns `true` if `tag` is one of Microsoft's OneDrive/Cloud placeholder tags (`0x9000_x01A`).
 #[must_use]
 pub const fn is_cloud_reparse_tag(tag: u32) -> bool {
     (tag & 0xFFFF_0FFF) == 0x9000_001A
 }
 
-/// Combines `(high, low)` 32-bit file size parts into a 64-bit byte count.
 #[must_use]
 pub const fn file_size_from_parts(high: u32, low: u32) -> u64 {
     ((high as u64) << 32) | (low as u64)
 }
 
-/// Combines `(high, low)` 32-bit Win32 file index parts into a 128-bit identity value.
 #[must_use]
 pub const fn file_index_from_parts(high: u32, low: u32) -> u128 {
     ((high as u128) << 32) | (low as u128)
 }
 
-/// Rounds `size` up to a multiple of `cluster_size`.
 #[must_use]
 pub const fn round_up_to_cluster(size: u64, cluster_size: u64) -> u64 {
     if size == 0 || cluster_size <= 1 {
@@ -93,7 +78,6 @@ pub const fn round_up_to_cluster(size: u64, cluster_size: u64) -> u64 {
     }
 }
 
-/// Extracts a volume root suitable for `GetDiskFreeSpaceExW` (e.g. `C:\`).
 #[must_use]
 pub fn extract_volume_root(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('/', "\\");
@@ -117,7 +101,6 @@ pub fn extract_volume_root(path: &Path) -> String {
     trimmed
 }
 
-/// Extracts a Win32 device namespace path for a drive-letter path (e.g. `C:\foo` → `\\.\C:`).
 #[must_use]
 pub fn extract_volume_device_path(path: &Path) -> Option<String> {
     let root = extract_volume_root(path);
@@ -129,7 +112,6 @@ pub fn extract_volume_device_path(path: &Path) -> Option<String> {
     }
 }
 
-/// Converts `DEVICE_SEEK_PENALTY_DESCRIPTOR::IncursSeekPenalty` into [`DriveMediaType`].
 #[must_use]
 pub const fn seek_penalty_to_media_type(incurs_seek_penalty: bool) -> DriveMediaType {
     if incurs_seek_penalty {
@@ -139,14 +121,11 @@ pub const fn seek_penalty_to_media_type(incurs_seek_penalty: bool) -> DriveMedia
     }
 }
 
-/// Formats a Windows physical drive number into a stable scheduler disk ID.
 #[must_use]
 pub fn format_physical_disk_id(disk_number: u32) -> String {
     format!("PhysicalDrive{disk_number}")
 }
 
-/// Returns `true` if `path` is a Windows UNC network share path (`\\server\share`,
-/// `//server/share`, or `\\?\UNC\server\share`).
 #[must_use]
 pub fn is_unc_path(path: &Path) -> bool {
     let raw = path.to_string_lossy().replace('/', "\\");
@@ -156,43 +135,37 @@ pub fn is_unc_path(path: &Path) -> bool {
     raw.starts_with("\\\\") && !raw.starts_with("\\\\.\\")
 }
 
-/// Returns `true` for transient Win32 network/SMB error codes that warrant automatic retry.
 #[must_use]
 pub const fn is_transient_win32_network_error(code: u32) -> bool {
     matches!(
         code,
-        54      // ERROR_NETWORK_BUSY
-        | 56    // ERROR_TOO_MANY_CMDS
-        | 59    // ERROR_UNEXP_NET_ERR
-        | 64    // ERROR_NETNAME_DELETED
-        | 71    // ERROR_REQ_NOT_ACCEP
-        | 121   // ERROR_SEM_TIMEOUT
-        | 170   // ERROR_BUSY
-        | 1237  // ERROR_RETRY
+        54
+        | 56
+        | 59
+        | 64
+        | 71
+        | 121
+        | 170
+        | 1237
     )
 }
 
-/// Returns `true` for transient NTSTATUS network/SMB errors returned by `NtQueryDirectoryFile`.
 #[must_use]
 pub const fn is_transient_nt_network_status(status: i32) -> bool {
     matches!(
         status as u32,
-        0xC000_009A   // STATUS_INSUFFICIENT_RESOURCES
-        | 0xC000_00B5 // STATUS_IO_TIMEOUT
-        | 0xC000_00BF // STATUS_NETWORK_BUSY
-        | 0xC000_00C4 // STATUS_UNEXPECTED_NETWORK_ERROR
-        | 0xC000_020C // STATUS_CONNECTION_DISCONNECTED
-        | 0xC000_020D // STATUS_CONNECTION_RESET
+        0xC000_009A
+        | 0xC000_00B5
+        | 0xC000_00BF
+        | 0xC000_00C4
+        | 0xC000_020C
+        | 0xC000_020D
     )
 }
 
-/// Default `NtQueryDirectoryFile` buffer size for local NTFS/ReFS volumes (64 KiB).
 pub const NT_QUERY_LOCAL_BUF_BYTES: usize = 64 * 1024;
-/// Enlarged `NtQueryDirectoryFile` buffer size for SMB/UNC network shares (256 KiB),
-/// packing hundreds of entries per SMB2/3 `QUERY_DIRECTORY` round-trip.
 pub const NT_QUERY_NETWORK_BUF_BYTES: usize = 256 * 1024;
 
-/// Returns the `NtQueryDirectoryFile` buffer size in bytes for local vs. network paths.
 #[must_use]
 pub const fn nt_query_buffer_bytes(is_network: bool) -> usize {
     if is_network {
@@ -202,7 +175,6 @@ pub const fn nt_query_buffer_bytes(is_network: bool) -> usize {
     }
 }
 
-/// Returns `true` for directory navigation pseudo-entries (`.` and `..`).
 #[must_use]
 pub fn is_dot_entry(name: &str) -> bool {
     name == "." || name == ".."
@@ -254,29 +226,24 @@ mod imp {
 
     const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
 
-    // Directory access rights for NtQueryDirectoryFile.
     const FILE_LIST_DIRECTORY: u32 = 0x0000_0001;
     const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
     const SYNCHRONIZE: u32 = 0x0010_0000;
 
-    // NTSTATUS values returned by NtQueryDirectoryFile.
     const STATUS_SUCCESS: i32 = 0;
-    const STATUS_BUFFER_OVERFLOW: i32 = -2_147_483_643; // 0x8000_0005
-    const STATUS_NO_MORE_FILES: i32 = -2_147_483_642; // 0x8000_0006
-    const STATUS_NOT_IMPLEMENTED: i32 = -1_073_741_822; // 0xC000_0002
-    const STATUS_INVALID_INFO_CLASS: i32 = -1_073_741_821; // 0xC000_0003
-    const STATUS_INVALID_PARAMETER: i32 = -1_073_741_811; // 0xC000_000D
-    const STATUS_NO_SUCH_FILE: i32 = -1_073_741_809; // 0xC000_000F
-    const STATUS_INVALID_DEVICE_REQUEST: i32 = -1_073_741_808; // 0xC000_0010
-    const STATUS_ACCESS_DENIED: i32 = -1_073_741_790; // 0xC000_0022
-    const STATUS_NOT_SUPPORTED: i32 = -1_073_741_637; // 0xC000_00BB
+    const STATUS_BUFFER_OVERFLOW: i32 = -2_147_483_643;
+    const STATUS_NO_MORE_FILES: i32 = -2_147_483_642;
+    const STATUS_NOT_IMPLEMENTED: i32 = -1_073_741_822;
+    const STATUS_INVALID_INFO_CLASS: i32 = -1_073_741_821;
+    const STATUS_INVALID_PARAMETER: i32 = -1_073_741_811;
+    const STATUS_NO_SUCH_FILE: i32 = -1_073_741_809;
+    const STATUS_INVALID_DEVICE_REQUEST: i32 = -1_073_741_808;
+    const STATUS_ACCESS_DENIED: i32 = -1_073_741_790;
+    const STATUS_NOT_SUPPORTED: i32 = -1_073_741_637;
 
-    // FILE_INFORMATION_CLASS values for NtQueryDirectoryFile.
     const FILE_ID_FULL_DIR_INFO_CLASS: u32 = 38;
     const FILE_ID_EXTD_DIR_INFO_CLASS: u32 = 60;
 
-    // Negotiated directory query strategy cached per volume/share root so SMB/NAS shares
-    // that lack `FileIdExtdDirectoryInformation` skip wasted fallback round-trips.
     const DIR_STRATEGY_EXTD: u8 = 0;
     const DIR_STRATEGY_FULL: u8 = 1;
     const DIR_STRATEGY_FIND_FIRST: u8 = 2;
@@ -308,11 +275,7 @@ mod imp {
         cache.insert(share_root, strategy);
     }
 
-    // Up to 256 KiB (32768 * 8 bytes) 8-byte-aligned buffer reused per worker thread:
-    // local scans slice 64 KiB, SMB/network scans use 256 KiB (with automatic 64 KiB fallback).
     const NT_QUERY_BUF_U64_LEN: usize = NT_QUERY_NETWORK_BUF_BYTES / 8;
-    // Flush only at native buffer boundaries. Keep small folders on the
-    // single-batch path, while large ones overlap I/O with tree construction.
     const CHUNK_ENTRIES: usize = 512;
     type ChunkSink<'a> = dyn FnMut(DirListingBatch) -> Result<(), ScanError> + 'a;
 
@@ -392,7 +355,6 @@ mod imp {
         encode_extended_wide(path, &mut wide);
         let mut root = vec![0u16; wide.len() + 1];
         let mut name = [0u16; 32];
-        // Resolve the actual mount point, which can differ from the drive root.
         let ok = unsafe {
             GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), root.len() as u32) != 0
                 && GetVolumeInformationW(
@@ -414,14 +376,11 @@ mod imp {
         matches!(utf16, [0x002E] | [0x002E, 0x002E])
     }
 
-    /// Decodes a UTF-16 slice directly into `buf`, using a zero-allocation ASCII
-    /// fast path for the vast majority of filenames.
     #[inline]
     fn push_utf16_name(buf: &mut String, utf16: &[u16]) -> (u32, u16) {
         let start = buf.len();
         if utf16.iter().all(|&c| c < 0x80) {
             buf.reserve(utf16.len());
-            // SAFETY: every code unit is strictly `< 0x80` (valid single-byte UTF-8).
             let bytes = unsafe { buf.as_mut_vec() };
             for &c in utf16 {
                 bytes.push(c as u8);
@@ -442,8 +401,6 @@ mod imp {
         (start as u32, len as u16)
     }
 
-    /// Encodes `path` into `buf` with Win32 extended-length prefix (`\\?\` or `\\?\UNC\`),
-    /// normalizing `/` to `\` and appending a NUL terminator without heap allocations.
     fn encode_extended_wide(path: &Path, buf: &mut Vec<u16>) {
         buf.clear();
         let norm = |c: u16| if c == b'/' as u16 { b'\\' as u16 } else { c };
@@ -499,8 +456,6 @@ mod imp {
             buf.push(norm(c));
         }
 
-        // Drive-root paths like `\\?\C:` must end with `\` so CreateFileW opens
-        // the root directory rather than the raw volume device.
         if buf.last() == Some(&(b':' as u16)) {
             buf.push(b'\\' as u16);
         }
@@ -560,8 +515,6 @@ mod imp {
         Some((FileIdentity::new(dev, ino), info.nNumberOfLinks))
     }
 
-    /// Queries physical compressed/sparse size by temporarily appending `name_utf16`
-    /// onto `dir_wide` (which already contains `\\?\...\dir\` without trailing NUL).
     fn query_compressed_size_in_dir(dir_wide: &mut Vec<u16>, name_utf16: &[u16], fallback: u64) -> u64 {
         let base_len = dir_wide.len();
         dir_wide.extend_from_slice(name_utf16);
@@ -592,8 +545,6 @@ mod imp {
             0
         } else if is_compressed_or_sparse(attrs) {
             if is_network && alloc_raw > 0 {
-                // On SMB shares, trust AllocationSize already returned in the directory query
-                // instead of issuing 4 extra network round-trips per file via GetCompressedFileSizeW.
                 alloc_raw
             } else {
                 query_compressed_size_in_dir(dir_wide, name_utf16, logical)
@@ -601,8 +552,6 @@ mod imp {
         } else if alloc_raw >= logical {
             alloc_raw
         } else {
-            // MFT-resident small files on NTFS report AllocationSize == 0;
-            // fall back to logical size so allocated >= logical remains consistent.
             logical
         }
     }
@@ -661,8 +610,6 @@ mod imp {
                 || status == STATUS_INVALID_DEVICE_REQUEST
                 || (status == STATUS_BUFFER_OVERFLOW && iosb.information == 0)
             {
-                // Once a chunk is visible, restarting with another information
-                // class would duplicate entries already added to the tree.
                 if !emitted {
                     return Ok(NtQueryOutcome::UnsupportedClass);
                 }
@@ -698,7 +645,6 @@ mod imp {
                     if offset.checked_add(hdr_size).is_none_or(|end| end > filled_bytes) {
                         break;
                     }
-                    // SAFETY: `offset + hdr_size <= filled_bytes` was verified above.
                     let hdr = unsafe {
                         ptr::read_unaligned(base_ptr.add(offset).cast::<FileIdExtdDirInfoHeader>())
                     };
@@ -712,7 +658,6 @@ mod imp {
                     {
                         let name_u16_len = name_bytes / 2;
                         let name_ptr = unsafe { base_ptr.add(name_start).cast::<u16>() };
-                        // SAFETY: `name_start` is 2-byte aligned and bounds-checked above.
                         let name_utf16 = unsafe { std::slice::from_raw_parts(name_ptr, name_u16_len) };
                         if !is_dot_entry_utf16(name_utf16) {
                             let attrs = hdr.file_attributes;
@@ -772,7 +717,6 @@ mod imp {
                     if offset.checked_add(hdr_size).is_none_or(|end| end > filled_bytes) {
                         break;
                     }
-                    // SAFETY: `offset + hdr_size <= filled_bytes` was verified above.
                     let hdr = unsafe {
                         ptr::read_unaligned(base_ptr.add(offset).cast::<FileIdFullDirInfoHeader>())
                     };
@@ -853,8 +797,6 @@ mod imp {
         Ok(NtQueryOutcome::Done(batch))
     }
 
-    /// Fallback enumerator using `FindFirstFileExW` for filesystems (e.g. FAT32/exFAT/old SMB)
-    /// that do not support `FileIdExtdDirectoryInformation` or `FileIdFullDirectoryInformation`.
     fn read_dir_find_first_fallback(
         path: &Path,
         vol_serial: Option<u64>,
@@ -949,9 +891,6 @@ mod imp {
         Ok(batch)
     }
 
-    /// Real Windows [`FsBackend`] using `NtQueryDirectoryFile` (`FileIdExtdDirectoryInformation`
-    /// / `FileIdFullDirectoryInformation`) with zero per-file `CreateFileW` overhead and
-    /// automatic fallback to `FindFirstFileExW` on filesystems without File ID support.
     #[derive(Debug, Default, Clone, Copy)]
     pub struct Win32FsBackend;
 
@@ -1046,7 +985,6 @@ mod imp {
                             }
                         }
 
-                        // Skip per-directory GetFileInformationByHandle SMB round-trips on network shares.
                         let vol_serial = volume_hint.or_else(|| {
                             if is_net {
                                 return None;
@@ -1056,7 +994,7 @@ mod imp {
                                 .then_some(u64::from(info.dwVolumeSerialNumber))
                         });
 
-                        wide.pop(); // remove NUL
+                        wide.pop();
                         if wide.last() != Some(&(b'\\' as u16)) {
                             wide.push(b'\\' as u16);
                         }
@@ -1076,8 +1014,6 @@ mod imp {
                                 query_slice,
                                 &mut on_chunk,
                             );
-                            // Some legacy SMB servers reject 256 KiB QUERY_DIRECTORY buffers;
-                            // gracefully step down to 64 KiB before downgrading info class.
                             let first = if is_net
                                 && desired_u64_len > local_u64_len
                                 && matches!(first, Ok(NtQueryOutcome::UnsupportedClass))
@@ -1348,8 +1284,6 @@ mod imp {
         }
     }
 
-    /// Real Windows [`DeviceProbe`] using `IOCTL_STORAGE_QUERY_PROPERTY` and
-    /// `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`.
     #[derive(Debug, Default, Clone, Copy)]
     pub struct Win32DeviceProbe;
 
@@ -1425,8 +1359,6 @@ mod imp {
             let Some(handle) = Self::open_volume(path) else {
                 return extract_volume_root(path);
             };
-            // Room for multiple extents (e.g. Storage Spaces / spanned dynamic volumes)
-            // so DeviceIoControl doesn't fail with ERROR_MORE_DATA.
             #[repr(C)]
             struct MultiDiskExtents {
                 base: VOLUME_DISK_EXTENTS,

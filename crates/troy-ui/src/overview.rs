@@ -1,7 +1,3 @@
-//! Disks Overview screen with startup-first ordering, segmented capacity gauges,
-//! hover free↔used cross-fade, Alt purgeable slice, Starred Folders, Cloud Drives,
-//! and OS drag-and-drop folder ingestion.
-
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -20,7 +16,6 @@ use troy_state::AppState;
 
 use crate::theme::{gauge_color, paint_card_frame, scale_alpha, to_color32};
 
-/// User action emitted by [`show_overview`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverviewAction {
     ScanVolume {
@@ -41,13 +36,11 @@ pub enum OverviewAction {
     DropPaths(Vec<PathBuf>),
 }
 
-/// Thread-safe callback verifying/authenticating a local or UNC network folder path.
 pub type NetworkFolderConnectFn =
     Arc<dyn Fn(&Path, Option<&str>, Option<&str>) -> NetworkConnectResult + Send + Sync>;
 
 type PendingConnectSlot = Arc<Mutex<Option<(PathBuf, NetworkConnectResult)>>>;
 
-/// Interactive state for the "Scan Local or Network Folder" dialog opened from Storage overview.
 #[derive(Debug, Clone, Default)]
 pub struct NetworkFolderDialogState {
     pub path_input: String,
@@ -60,7 +53,6 @@ pub struct NetworkFolderDialogState {
 }
 
 impl NetworkFolderDialogState {
-    /// Creates a new dialog pre-filled with the given folder or UNC share path.
     #[must_use]
     pub fn with_path(path_input: String) -> Self {
         Self {
@@ -69,14 +61,12 @@ impl NetworkFolderDialogState {
         }
     }
 
-    /// Returns `true` while a background SMB authentication/probe call is in flight.
     #[must_use]
     pub fn is_connecting(&self) -> bool {
         self.pending_connect.is_some()
     }
 }
 
-/// Outcome emitted by [`show_network_folder_dialog`] each frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetworkFolderDialogOutcome {
     KeepOpen,
@@ -84,11 +74,6 @@ pub enum NetworkFolderDialogOutcome {
     Confirmed(PathBuf),
 }
 
-/// Normalizes and validates a user-entered local or UNC network folder path.
-///
-/// Trims whitespace and surrounding quotes, normalizes forward slashes in UNC paths
-/// (`//server/share` -> `\\server\share`), and verifies that UNC paths include both
-/// a server host and a share name.
 pub fn normalize_scan_folder_path(raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim().trim_matches('"').trim();
     if trimmed.is_empty() {
@@ -132,9 +117,6 @@ pub fn normalize_scan_folder_path(raw: &str) -> Result<PathBuf, String> {
     }
 }
 
-/// Renders the modal dialog allowing the user to browse for a local/network folder,
-/// enter a UNC share path (`\\server\share\folder`), and authenticate with username/password
-/// when required by the remote server.
 pub fn show_network_folder_dialog(
     ctx: &Context,
     dialog: &mut NetworkFolderDialogState,
@@ -147,7 +129,6 @@ pub fn show_network_folder_dialog(
         return NetworkFolderDialogOutcome::Cancelled;
     }
 
-    // Poll any in-flight background SMB authentication/reachability check.
     if let Some(slot) = &dialog.pending_connect {
         let finished = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some((path, res)) = finished {

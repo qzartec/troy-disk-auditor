@@ -1,10 +1,3 @@
-//! Pluggable [`StorageOpsBackend`] contract for cross-protocol Backup, Streaming ZIP64,
-//! Move, Delete, 16 KiB Quick Preview, and host Reveal operations.
-//!
-//! Standalone `troy-app` uses [`LocalStorageOpsBackend`] (Local + SMB/UNC with zero extra
-//! dependencies), while external host applications can inject protocol backends
-//! for `SSH`, `SFTP`, `FTP/FTPS`, `S3`, and `SMB`.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -16,10 +9,8 @@ use crate::deletion::{DeleteBatchReport, DeleteMode, DeletionService, OsTrashPro
 use crate::integration::{FileManagerBridge, OsFileManagerBridge};
 use crate::safety::{OsSystemPathsPolicy, SystemPathsPolicy};
 
-/// Maximum byte prefix read by [`StorageOpsBackend::preview_head_16k`].
 pub const PREVIEW_HEAD_BYTES: usize = 16 * 1024;
 
-/// Verification metadata returned by [`StorageOpsBackend::verify_target`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetVerification {
     pub exists: bool,
@@ -27,16 +18,12 @@ pub struct TargetVerification {
     pub checksum_or_etag: Option<String>,
 }
 
-/// Outcome of attempting an endpoint-native copy or move without relaying bytes through the host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerSideTransferOutcome {
-    /// Transfer completed natively on the endpoint (e.g. S3 `CopyObject`, SSH `cp`/`mv`, SMB copychunk).
     Completed,
-    /// Fast path unavailable or endpoints differ; caller falls back to streaming transfer.
     Unsupported,
 }
 
-/// Single file entry expanded from a [`BackupSourceItem`] by [`StorageOpsBackend::walk_source`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorageWalkEntry {
     pub source_path: PathBuf,
@@ -45,20 +32,12 @@ pub struct StorageWalkEntry {
     pub is_dir: bool,
 }
 
-/// Non-seeking write stream returned by [`StorageOpsBackend::create_write_stream`].
-///
-/// Supports explicit [`Self::commit`] (e.g. S3 `CompleteMultipartUpload` / atomic rename)
-/// and [`Self::abort`] (e.g. S3 `AbortMultipartUpload` / delete partial target on error or cancel).
 pub trait StorageWriteStream: Write + Send {
-    /// Finalizes and commits the written object/file cleanly.
     fn commit(self: Box<Self>) -> io::Result<()>;
 
-    /// Aborts and cleans up any partial upload/file on error or cancellation.
     fn abort(self: Box<Self>) -> io::Result<()>;
 }
 
-/// Local/UNC atomic-commit [`StorageWriteStream`] writing to a temporary `.part` sibling
-/// and renaming into place on [`Self::commit`] (or deleting on [`Self::abort`]).
 pub struct FileWriteStream {
     file: Option<File>,
     temp_path: PathBuf,
@@ -66,7 +45,6 @@ pub struct FileWriteStream {
 }
 
 impl FileWriteStream {
-    /// Creates a new local write stream targeting `final_path` via a sibling `.part` file.
     pub fn create(final_path: PathBuf) -> io::Result<Self> {
         if let Some(parent) = final_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -130,31 +108,23 @@ impl Drop for FileWriteStream {
     }
 }
 
-/// Pluggable storage operations backend executed by [`crate::TaskQueueManager`] and host UI.
 pub trait StorageOpsBackend: Send + Sync {
-    /// Human-readable short identifier for this backend (e.g. `"Local"`, `"SSH prod"`, `"S3 backups"`).
     fn backend_label(&self) -> &str;
 
-    /// Queries available free space in bytes at `path`, returning `Ok(None)` when unknown/unlimited.
     fn probe_free_space(&self, path: &Path) -> io::Result<Option<u64>>;
 
-    /// Opens a streaming reader for `path` (no `Seek` required).
     fn open_read(&self, path: &Path) -> io::Result<Box<dyn Read + Send>>;
 
-    /// Opens a non-seeking write stream for `path` (supports direct streaming copy & ZIP64).
     fn create_write_stream(
         &self,
         path: &Path,
         expected_size: Option<u64>,
     ) -> io::Result<Box<dyn StorageWriteStream>>;
 
-    /// Recursively ensures directory/prefix `path` exists.
     fn mkdir_all(&self, path: &Path) -> io::Result<()>;
 
-    /// Verifies that `path` exists after transfer and reports its final byte size (and optional ETag).
     fn verify_target(&self, path: &Path, expected_size: Option<u64>) -> io::Result<TargetVerification>;
 
-    /// Attempts a native server-side copy or move without transferring bytes through the client.
     fn try_server_side_copy_or_move(
         &self,
         src: &Path,
@@ -162,10 +132,8 @@ pub trait StorageOpsBackend: Send + Sync {
         is_move: bool,
     ) -> io::Result<ServerSideTransferOutcome>;
 
-    /// Deletes a batch of files/directories on this backend.
     fn delete_batch(&self, paths: &[(PathBuf, u64)], mode: DeleteMode) -> DeleteBatchReport;
 
-    /// Reads at most the first 16 KiB of `path` for Quick Preview without downloading full remote files.
     fn preview_head_16k(&self, path: &Path) -> io::Result<Vec<u8>> {
         let mut reader = self.open_read(path)?;
         let mut buf = Vec::new();
@@ -173,13 +141,10 @@ pub trait StorageOpsBackend: Send + Sync {
         Ok(buf)
     }
 
-    /// Reveals `path` inside the host UI (OS File Manager, SSH Explorer, File Manager, or S3 Browser).
     fn reveal_in_host(&self, path: &Path) -> Result<(), String>;
 
-    /// Returns `Err(reason)` when `path` is a protected system/volume/share/bucket root.
     fn is_protected_path(&self, path: &Path) -> Result<(), String>;
 
-    /// Expands a top-level [`BackupSourceItem`] into individual files to copy or archive.
     fn walk_source(&self, source: &BackupSourceItem) -> io::Result<Vec<StorageWalkEntry>> {
         Ok(vec![StorageWalkEntry {
             source_path: source.path.clone(),
@@ -189,14 +154,12 @@ pub trait StorageOpsBackend: Send + Sync {
         }])
     }
 
-    /// Best-effort cleanup of an incomplete target directory/file after cancellation.
     fn remove_target_cleanup(&self, path: &Path) -> io::Result<()> {
         let _ = self.delete_batch(&[(path.to_path_buf(), 0)], DeleteMode::Permanent);
         Ok(())
     }
 }
 
-/// Default local & SMB/UNC [`StorageOpsBackend`] backed by standard OS filesystem APIs.
 pub struct LocalStorageOpsBackend {
     label: String,
     policy: OsSystemPathsPolicy,
@@ -209,7 +172,6 @@ impl Default for LocalStorageOpsBackend {
 }
 
 impl LocalStorageOpsBackend {
-    /// Creates a new OS-backed local/UNC storage backend.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -340,9 +302,6 @@ impl StorageOpsBackend for LocalStorageOpsBackend {
     }
 }
 
-/// Thread-safe in-memory non-seeking [`StorageOpsBackend`] for fast, 20-thread-safe unit
-/// and integration testing of cross-protocol backups, streaming ZIP64, server-side copy/move,
-/// protected paths, and cancellation/error rollback.
 #[derive(Debug, Default)]
 struct MemoryStorageState {
     files: BTreeMap<String, Vec<u8>>,
@@ -361,7 +320,6 @@ fn normalize_mem_key(path: &Path) -> String {
     s.trim_end_matches('/').to_string()
 }
 
-/// In-memory mock implementation of [`StorageOpsBackend`].
 #[derive(Debug, Clone)]
 pub struct MemoryStorageOpsBackend {
     label: String,
@@ -369,7 +327,6 @@ pub struct MemoryStorageOpsBackend {
 }
 
 impl MemoryStorageOpsBackend {
-    /// Creates a fresh empty in-memory storage backend with the given display `label`.
     #[must_use]
     pub fn new(label: impl Into<String>) -> Self {
         Self {

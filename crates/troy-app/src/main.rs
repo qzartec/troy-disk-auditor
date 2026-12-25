@@ -1,5 +1,4 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-//! Thin entry point for the Troy Disk Auditor desktop application (`troy-disk-auditor`).
 
 use std::io;
 use std::process::ExitCode;
@@ -19,8 +18,6 @@ fn attach_parent_console_if_needed() {
         fn GetFileType(h_file: *mut core::ffi::c_void) -> u32;
     }
 
-    // SAFETY: Standard Win32 kernel32 console/handle queries. We only attach to
-    // the parent console when stdout is not already redirected to a pipe/file.
     unsafe {
         let h_out = GetStdHandle(STD_OUTPUT_HANDLE);
         if h_out.is_null() || h_out == (-1isize) as *mut core::ffi::c_void

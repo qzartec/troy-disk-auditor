@@ -1,5 +1,3 @@
-//! Calm Sonar / Orbital Sweep scanning screen (≤ 30 Hz, no convulsing rings).
-
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use crate::host::{mask_path_for_streamer, TroyUiHostConfig};
@@ -12,21 +10,16 @@ use troy_state::{ActiveScanSession, AppState};
 
 use crate::theme::{scale_alpha, to_color32};
 
-/// User action emitted by [`show_scanning`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScanningAction {
     Cancel(u64),
-    /// Stops collecting further entries and renders all items gathered so far.
     StopAndShowPartial(u64),
 }
 
-/// Renders active and HDD-queued scan sessions with calm orbital sweep indicators.
 pub fn show_scanning(ui: &mut Ui, state: &AppState, palette: &ThemePalette) -> Vec<ScanningAction> {
     show_scanning_with_config(ui, state, palette, &TroyUiHostConfig::default())
 }
 
-/// Renders active scan sessions honoring [`TroyUiHostConfig`] (embedded "Stop & Show Collected",
-/// protocol mode badge, Streamer Mode path masking, and localized labels).
 pub fn show_scanning_with_config(
     ui: &mut Ui,
     state: &AppState,

@@ -1,9 +1,5 @@
-//! Command-line argument parsing for `troy-disk-helper`.
-
-/// Short version string printed for `--version` / `-V`.
 pub const VERSION_TEXT: &str = concat!("troy-disk-helper ", env!("CARGO_PKG_VERSION"));
 
-/// Usage text printed for `--help` / `-h`.
 pub const HELP_TEXT: &str = "\
 troy-disk-helper - read-only privileged scanner helper for Troy Disk Auditor
 
@@ -13,18 +9,13 @@ USAGE:
     troy-disk-helper --help | -h
 ";
 
-/// Parsed CLI command for `troy-disk-helper`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HelperCommand {
-    /// Run the length-prefixed postcard IPC loop on stdin/stdout.
     StdioIpc,
-    /// Print binary version and exit.
     Version,
-    /// Print usage help and exit.
     Help,
 }
 
-/// Parses command-line arguments (excluding `argv[0]`).
 pub fn parse_args<I>(args: I) -> Result<HelperCommand, String>
 where
     I: IntoIterator<Item = String>,

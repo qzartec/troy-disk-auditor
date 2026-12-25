@@ -1,19 +1,11 @@
-//! OAuth 2.0 PKCE (RFC 7636) helpers implemented in pure Rust with zero extra
-//! cryptographic or URL-parsing dependencies.
-
 use crate::traits::{CloudError, CloudProviderKind};
 
-/// RFC 7636 PKCE verifier/challenge pair using the `S256` method.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PkceChallenge {
     pub verifier: String,
     pub challenge: String,
 }
 
-/// Generates a deterministic [`PkceChallenge`] from 32 random bytes.
-///
-/// The verifier is the unpadded base64url encoding of `random_bytes` (43 chars),
-/// and the challenge is the unpadded base64url encoding of `SHA-256(verifier)`.
 #[must_use]
 pub fn generate_pkce_from_bytes(random_bytes: &[u8; 32]) -> PkceChallenge {
     let verifier = base64url_encode(random_bytes);
@@ -25,7 +17,6 @@ pub fn generate_pkce_from_bytes(random_bytes: &[u8; 32]) -> PkceChallenge {
     }
 }
 
-/// Builds a provider's OAuth 2.0 authorization URL with PKCE (`S256`) parameters.
 #[must_use]
 pub fn build_authorize_url(
     provider: CloudProviderKind,
@@ -52,8 +43,6 @@ pub fn build_authorize_url(
     url
 }
 
-/// Parses an OAuth 2.0 callback query string (or full callback URL), verifies
-/// `state == expected_state`, and returns the authorization `code`.
 pub fn parse_callback_query(url_query: &str, expected_state: &str) -> Result<String, CloudError> {
     let query = match url_query.split_once('?') {
         Some((_, after)) => after,
@@ -112,7 +101,6 @@ pub fn parse_callback_query(url_query: &str, expected_state: &str) -> Result<Str
     }
 }
 
-/// Encodes arbitrary bytes using unpadded URL-safe Base64 (RFC 4648 Section 5).
 #[must_use]
 pub fn base64url_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] =
@@ -143,7 +131,6 @@ pub fn base64url_encode(input: &[u8]) -> String {
     out
 }
 
-/// Computes the SHA-256 digest (FIPS 180-4) of `data`.
 #[must_use]
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [

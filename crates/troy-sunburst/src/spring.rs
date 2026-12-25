@@ -1,18 +1,11 @@
-//! Analytical closed-form damped harmonic spring solver with automatic sleep.
-
-/// Physical parameters of a damped spring oscillator.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpringParams {
-    /// Spring stiffness `k` (`ω₀²`).
     pub stiffness: f32,
-    /// Viscous damping coefficient `c` (`2 ζ ω₀`).
     pub damping: f32,
-    /// Convergence threshold for both position error and velocity.
     pub epsilon: f32,
 }
 
 impl SpringParams {
-    /// Creates custom spring parameters.
     #[must_use]
     pub const fn new(stiffness: f32, damping: f32, epsilon: f32) -> Self {
         Self {
@@ -22,7 +15,6 @@ impl SpringParams {
         }
     }
 
-    /// Blossom Unfurl preset (`ζ ≈ 0.82`, ~420 ms settling).
     #[must_use]
     pub const fn blossom() -> Self {
         Self {
@@ -32,7 +24,6 @@ impl SpringParams {
         }
     }
 
-    /// Fluid Polar Morph Zoom preset (`ζ ≈ 0.88`, ~280 ms settling).
     #[must_use]
     pub const fn zoom() -> Self {
         Self {
@@ -42,7 +33,6 @@ impl SpringParams {
         }
     }
 
-    /// Magnetic Hover lift preset (`ζ ≈ 0.90`, ~140 ms settling).
     #[must_use]
     pub const fn hover_lift() -> Self {
         Self {
@@ -52,7 +42,6 @@ impl SpringParams {
         }
     }
 
-    /// Post-Delete Collapse preset (`ζ ≈ 0.86`, ~240 ms settling).
     #[must_use]
     pub const fn collapse() -> Self {
         Self {
@@ -62,7 +51,6 @@ impl SpringParams {
         }
     }
 
-    /// Rolling counter preset for smooth GB/rate updates (`ζ ≈ 0.95`).
     #[must_use]
     pub const fn counter() -> Self {
         Self {
@@ -72,26 +60,23 @@ impl SpringParams {
         }
     }
 
-    /// Returns the dimensionless damping ratio `ζ = c / (2 √k)`.
     #[must_use]
     pub fn damping_ratio(self) -> f32 {
         let omega = self.stiffness.max(1e-6).sqrt();
         self.damping / (2.0 * omega)
     }
 
-    /// Returns a snappier variant with less overshoot for [`troy_model::MotionPreset::Eco`].
     #[must_use]
     pub fn for_eco(self) -> Self {
         let omega = (self.stiffness * 1.8).sqrt();
         Self {
             stiffness: omega * omega,
-            damping: 2.0 * omega, // critically damped
+            damping: 2.0 * omega,
             epsilon: self.epsilon * 2.0,
         }
     }
 }
 
-/// Dynamic state of a single 1D spring.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct SpringState {
     pub value: f32,
@@ -100,7 +85,6 @@ pub struct SpringState {
 }
 
 impl SpringState {
-    /// Creates a spring resting at `initial`.
     #[must_use]
     pub const fn new(initial: f32) -> Self {
         Self {
@@ -110,27 +94,20 @@ impl SpringState {
         }
     }
 
-    /// Updates the target position while preserving current momentum.
     pub fn set_target(&mut self, target: f32) {
         self.target = target;
     }
 
-    /// Immediately snaps the spring to `target` with zero velocity (used in `Reduced` motion).
     pub fn snap_to_target(&mut self) {
         self.value = self.target;
         self.velocity = 0.0;
     }
 
-    /// Returns `true` when both position error and velocity are strictly below `epsilon`.
     #[must_use]
     pub fn is_settled(&self, epsilon: f32) -> bool {
         self.velocity.abs() < epsilon && (self.target - self.value).abs() < epsilon
     }
 
-    /// Advances the spring by `dt_sec` using the exact analytical closed-form solution.
-    ///
-    /// Automatically snaps to `target` with zero velocity and returns `false` once settled,
-    /// enabling event-driven auto-sleep (`0% GPU` idle).
     pub fn step(&mut self, dt_sec: f32, params: SpringParams) -> bool {
         let eps = params.epsilon.max(1e-6);
         if !dt_sec.is_finite() || dt_sec <= 0.0 {
@@ -148,7 +125,6 @@ impl SpringState {
         let zeta = params.damping.max(0.0) / (2.0 * omega);
 
         let (x_next, v_next) = if zeta < 1.0 - 1e-4 {
-            // Underdamped regime
             let omega_d = omega * (1.0 - zeta * zeta).sqrt();
             let decay = (-zeta * omega * dt).exp();
             let (sin_t, cos_t) = (omega_d * dt).sin_cos();
@@ -160,7 +136,6 @@ impl SpringState {
                     + (-zeta * omega * c2 - omega_d * c1) * sin_t);
             (x, v)
         } else if zeta > 1.0 + 1e-4 {
-            // Overdamped regime
             let root = (zeta * zeta - 1.0).sqrt();
             let r1 = -omega * (zeta - root);
             let r2 = -omega * (zeta + root);
@@ -172,7 +147,6 @@ impl SpringState {
             let v = c1 * r1 * e1 + c2 * r2 * e2;
             (x, v)
         } else {
-            // Critically damped regime
             let decay = (-omega * dt).exp();
             let c1 = x0;
             let c2 = v0 + omega * x0;

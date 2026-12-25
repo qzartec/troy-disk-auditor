@@ -1,8 +1,3 @@
-//! Core domain contracts and compact in-memory data model for Troy Disk Auditor.
-//!
-//! This crate intentionally stays dependency-light (`serde` + `thiserror` only)
-//! so every downstream crate can build and test against frozen types quickly.
-
 pub mod collector;
 pub mod color;
 pub mod disk;

@@ -1,8 +1,3 @@
-//! Optional cloud storage provider integrations (Phase 5, behind `cloud` feature).
-//!
-//! Transport-agnostic layer supporting Google Drive, Dropbox, OneDrive, and Box
-//! with pure-Rust OAuth 2.0 PKCE (RFC 7636) and `429 Retry-After` backoff.
-
 pub mod oauth;
 pub mod providers;
 pub mod retry;
@@ -21,7 +16,6 @@ pub use traits::{
     CloudQuota, HttpRequestRecord, HttpResponse, MockCloudHttpClient, MockSecretStore, SecretStore,
 };
 
-/// Returns the crate identifier for workspace bootstrap checks.
 #[must_use]
 pub const fn crate_name() -> &'static str {
     "troy-cloud"

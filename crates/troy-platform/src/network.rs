@@ -1,25 +1,12 @@
-//! Network folder (SMB/UNC) reachability check and credential authentication helper.
-//!
-//! On Windows, authenticates against password-protected UNC shares (`\\server\share`)
-//! by dynamically loading the built-in `mpr.dll` (`WNetAddConnection2W`), keeping the
-//! static PE import table restricted to core system DLLs and wiping password buffers
-//! immediately after the call completes.
-
 use std::path::Path;
 
-/// Outcome of probing or authenticating a local or UNC network folder before scanning.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetworkConnectResult {
-    /// Target directory exists and is accessible for scanning.
     Ready,
-    /// Remote share requires username/password authentication (or rejected provided credentials).
     AuthRequired(String),
-    /// Target path is unreachable, missing, or not a directory.
     Failed(String),
 }
 
-/// Extracts the UNC share root (`\\server\share`) from any UNC path (`\\server\share\sub`,
-/// `//server/share/sub`, or `\\?\UNC\server\share\sub`). Returns `None` for local paths.
 #[must_use]
 pub fn extract_unc_share_root(path: &Path) -> Option<String> {
     let raw = path.to_string_lossy().replace('/', "\\");
@@ -41,28 +28,26 @@ pub fn extract_unc_share_root(path: &Path) -> Option<String> {
     Some(format!("\\\\{server}\\{share}"))
 }
 
-/// Returns `true` when a Win32 error code indicates missing, expired, or invalid SMB credentials.
 #[must_use]
 pub const fn is_auth_required_os_error(code: u32) -> bool {
     matches!(
         code,
-        5       // ERROR_ACCESS_DENIED
-        | 86    // ERROR_INVALID_PASSWORD
-        | 1244  // ERROR_NOT_AUTHENTICATED
-        | 1272  // Unauthenticated guest access blocked by policy (Windows 11 SMB)
-        | 1311  // ERROR_NO_LOGON_SERVERS
-        | 1312  // ERROR_NO_SUCH_LOGON_SESSION
-        | 1326  // ERROR_LOGON_FAILURE
-        | 1327  // ERROR_ACCOUNT_RESTRICTION
-        | 1330  // ERROR_PASSWORD_EXPIRED
-        | 1331  // ERROR_ACCOUNT_DISABLED
-        | 1385  // ERROR_LOGON_TYPE_NOT_GRANTED
-        | 1909  // ERROR_ACCOUNT_LOCKED_OUT
-        | 2202  // ERROR_BAD_USERNAME
+        5
+        | 86
+        | 1244
+        | 1272
+        | 1311
+        | 1312
+        | 1326
+        | 1327
+        | 1330
+        | 1331
+        | 1385
+        | 1909
+        | 2202
     )
 }
 
-/// Formats a user-facing message for a Win32 network connection error code.
 #[must_use]
 pub fn format_network_connect_error(share: &str, code: u32) -> String {
     match code {
@@ -83,8 +68,6 @@ pub fn format_network_connect_error(share: &str, code: u32) -> String {
     }
 }
 
-/// Verifies that `path` is an accessible directory, optionally establishing an SMB session
-/// for UNC paths using `username` and `password` before checking directory access.
 #[must_use]
 pub fn connect_network_folder(
     path: &Path,
@@ -205,7 +188,6 @@ fn connect_network_folder_win32(
             }
         };
 
-        // Wipe temporary credential buffers from memory immediately.
         for unit in &mut pass_w {
             unsafe { ptr::write_volatile(unit, 0) };
         }

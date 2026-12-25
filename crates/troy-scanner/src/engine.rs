@@ -1,5 +1,3 @@
-//! Core multi-threaded filesystem scan engine and targeted subtree rescanning.
-
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Path, PathBuf};
@@ -19,7 +17,6 @@ use crate::traits::{
     MetadataOrder, ScanError, VolumeStats,
 };
 
-/// Fast non-cryptographic FxHash implementation for internal scanner lookup tables.
 #[derive(Default)]
 pub(crate) struct FxHasher {
     hash: u64,
@@ -68,17 +65,10 @@ impl Hasher for FxHasher {
 pub(crate) type FxBuildHasher = BuildHasherDefault<FxHasher>;
 pub(crate) type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 
-/// Sentinel stored in [`HardlinkTracker`] once a file ID has already been promoted
-/// to `NodeFlags::HARDLINK_PRIMARY`.
 pub(crate) const PRIMARY_ALREADY_MARKED: NodeId = NodeId(u32::MAX);
 
-/// Capacity of the bounded channel between I/O workers and the tree-builder consumer.
 const IO_RESULT_CHANNEL_CAPACITY: usize = 128;
 
-/// Dedicated work-stealing I/O pool for parallel local directory enumeration.
-///
-/// Kept isolated from rayon's global pool so concurrent multi-volume scans driven
-/// via [`ScanScheduler::execute`] can never starve worker threads.
 fn scan_io_pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
@@ -94,9 +84,6 @@ fn scan_io_pool() -> &'static rayon::ThreadPool {
     })
 }
 
-/// Bounded I/O pool tuned for SMB / network folders (6 concurrent workers):
-/// enough pipelining to hide LAN/Wi-Fi/VPN round-trip latency while avoiding
-/// SMB credit exhaustion and server throttling on NAS devices.
 fn network_scan_io_pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
@@ -108,7 +95,6 @@ fn network_scan_io_pool() -> &'static rayon::ThreadPool {
     })
 }
 
-/// Configuration controlling a single scan or subtree rescan operation.
 #[derive(Debug, Clone)]
 pub struct ScanOptions {
     pub request_id: u64,
@@ -132,7 +118,7 @@ impl Default for ScanOptions {
             stay_on_one_fs: true,
             skip_virtual_fs: true,
             include_hidden_space: true,
-            progress_interval: Duration::from_millis(33), // <= 30 Hz
+            progress_interval: Duration::from_millis(33),
             stream_batch_nodes: false,
             node_batch_size: 256,
             hidden_space_label: "(hidden space)".to_string(),
@@ -140,7 +126,6 @@ impl Default for ScanOptions {
     }
 }
 
-/// Cooperative cancellation and partial-stop token shared between UI/caller and the scan engine.
 #[derive(Debug, Clone)]
 pub struct CancellationToken {
     cancelled: Arc<AtomicBool>,
@@ -157,61 +142,49 @@ impl Default for CancellationToken {
 }
 
 impl CancellationToken {
-    /// Creates an uncancelled token.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Signals the scanner to abort as soon as possible and discard partial results.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
 
-    /// Signals the scanner to stop collecting new entries and return the partial
-    /// [`ScanTree`] gathered so far ("Stop & Show Collected").
     pub fn stop_and_show_partial(&self) {
         self.partial_stop.store(true, Ordering::Release);
     }
 
-    /// Returns `true` if hard cancellation has been requested.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
 
-    /// Returns `true` if "Stop & Show Collected" partial stop has been requested.
     #[must_use]
     pub fn is_partial_stop(&self) -> bool {
         self.partial_stop.load(Ordering::Acquire)
     }
 
-    /// Returns `true` if either hard cancellation or partial stop has been requested.
     #[must_use]
     pub fn is_stopping(&self) -> bool {
         self.is_cancelled() || self.is_partial_stop()
     }
 
-    /// Resets both cancellation and partial-stop flags back to `false`.
     pub fn reset(&self) {
         self.cancelled.store(false, Ordering::Release);
         self.partial_stop.store(false, Ordering::Release);
     }
 }
 
-/// Completed (or partial-stopped) result returned by [`scan`] or [`crate::run_scan_driver`].
 #[derive(Debug, Clone)]
 pub struct ScanResult {
     pub tree: ScanTree,
     pub access_denied_count: u32,
     pub scanned_files: u64,
     pub scanned_dirs: u64,
-    /// `true` when the scan stopped early via [`CancellationToken::stop_and_show_partial`].
     pub is_partial: bool,
 }
 
-/// Deduplicates hard links both when `nlink > 1` is known upfront (Unix / mocks)
-/// and lazily when only `FileIdentity` is cheaply available (Windows `NtQueryDirectoryFile`).
 pub(crate) struct HardlinkTracker {
     root_dev: Option<u64>,
     same_dev_u64: FxHashMap<u64, NodeId>,
@@ -229,8 +202,6 @@ impl HardlinkTracker {
 
     #[inline]
     pub(crate) fn record(&mut self, fid: FileIdentity, first: NodeId) -> Option<NodeId> {
-        // Replace an existing ID with the sentinel on the first duplicate.
-        // Use a single table probe even when every file ID is unique.
         fn remember<K>(
             entry: std::collections::hash_map::Entry<'_, K, NodeId>,
             first: NodeId,
@@ -342,8 +313,6 @@ impl<'a> SubtreeAccumulator<'a> {
         }
     }
 
-    /// Classify the next node before appending it. For an unknown link count,
-    /// remember its arena index until a second occurrence proves it is shared.
     #[inline]
     fn classify_entry(
         &mut self,
@@ -428,12 +397,9 @@ struct ScannedDirMessage {
     dir_token: u32,
     parent_path: PathBuf,
     listing: Result<DirListingBatch, ScanError>,
-    /// Sorted `(entry_index, child_dir_token)` pairs for subdirectories that were scheduled.
     child_dir_tokens: Vec<(u32, u32)>,
 }
 
-/// Each window is consumed before sorting the next one. This bounds sorting
-/// cost, preserves forward progress and keeps scans on a spindle serialized.
 #[derive(Default)]
 struct HddQueue {
     pending: VecDeque<(NodeId, PathBuf, Option<u64>)>,
@@ -444,7 +410,6 @@ struct HddQueue {
 impl HddQueue {
     fn push(&mut self, id: NodeId, path: PathBuf, fid: Option<FileIdentity>, order: MetadataOrder) {
         let key = fid.and_then(|fid| match order {
-            // NTFS stores the sequence number above the 48-bit MFT record index.
             MetadataOrder::NtfsMft => Some(fid.ino as u64 & 0x0000_ffff_ffff_ffff),
             MetadataOrder::Inode => u64::try_from(fid.ino).ok(),
             MetadataOrder::Native => None,
@@ -463,7 +428,6 @@ impl HddQueue {
                 self.window.sort_unstable_by_key(|entry| entry.2);
                 let low = self.window[0].2.unwrap();
                 let high = self.window[n - 1].2.unwrap();
-                // Start at the end nearest the previous window's last record.
                 if self
                     .last_key
                     .is_none_or(|k| k.abs_diff(low) <= k.abs_diff(high))
@@ -488,7 +452,6 @@ enum DescentHandler<'a> {
     },
 }
 
-/// Ingests a single directory's listing into `tree` and `acc`.
 fn ingest_dir_listing(
     tree: &mut ScanTree,
     parent_id: NodeId,
@@ -534,7 +497,6 @@ fn ingest_dir_listing(
         let name = batch.name(entry);
         let idx_u32 = idx as u32;
 
-        // Advance token cursor past any matching entry index (O(1) since tokens are sorted by idx).
         let matched_token = match &descent {
             DescentHandler::Parallel { tokens, .. }
                 if tok_cursor < tokens.len() && tokens[tok_cursor].0 == idx_u32 =>
@@ -613,7 +575,6 @@ fn ingest_dir_listing(
     Ok(())
 }
 
-/// Sequential directory traversal with filesystem-specific HDD ordering.
 fn traverse_hdd(
     tree: &mut ScanTree,
     start_node: NodeId,
@@ -680,12 +641,6 @@ fn traverse_hdd(
     Ok(())
 }
 
-/// Recursive work-stealing I/O worker running inside `scan_io_pool()`.
-///
-/// Uses tail-looping on the first child subdirectory (avoiding deep call stacks
-/// and extra spawn overhead on linear directory chains) while spawning sibling
-/// subdirectories into the work-stealing pool. Always sends the parent directory's
-/// `ScannedDirMessage` before spawning children, making channel deadlock impossible.
 #[allow(clippy::too_many_arguments)]
 fn scan_dir_worker<'scope>(
     io_scope: &rayon::Scope<'scope>,
@@ -725,8 +680,6 @@ fn scan_dir_worker<'scope>(
                 }
             }
 
-            // The channel is FIFO. Publish the chunk defining a child's token
-            // before any worker can send messages for that child.
             result_tx
                 .send(ScannedDirMessage {
                     dir_token,
@@ -776,7 +729,6 @@ fn scan_dir_worker<'scope>(
     }
 }
 
-/// Parallel work-stealing traversal overlapping directory I/O and tree construction.
 fn traverse_parallel_work_stealing(
     tree: &mut ScanTree,
     start_node: NodeId,
@@ -848,11 +800,8 @@ fn traverse_parallel_work_stealing(
             }
         }
 
-        // Drop receiver before joining producer so any blocked worker unblocks immediately
-        // if we exited early due to cancellation.
         drop(result_rx);
         producer.join().expect("scanner I/O worker panicked");
-        // Catch cancellation that raced with workers before they emitted any batch.
         if outcome.is_ok() && ctx.cancel.is_cancelled() {
             outcome = Err(ScanError::Cancelled);
         }
@@ -864,11 +813,6 @@ fn traverse_parallel_work_stealing(
     Ok(())
 }
 
-/// Traverses directories into `tree` starting at `start_node`.
-///
-/// Uses a continuous work-stealing I/O pool overlapped with streaming tree
-/// construction on SSD/non-HDD media, and locality-aware sequential traversal on
-/// rotational HDD media.
 fn traverse_into(
     tree: &mut ScanTree,
     start_node: NodeId,
@@ -923,10 +867,6 @@ fn attach_hidden_space(
     hidden
 }
 
-/// Scans `root` using `backend` and `probe`, returning the completed [`ScanTree`].
-///
-/// Emits optional [`ScanStreamEvent`] updates through `events` (throttled by
-/// `opts.progress_interval`).
 pub fn scan(
     root: &Path,
     backend: &dyn FsBackend,
@@ -1023,10 +963,6 @@ pub fn scan(
     })
 }
 
-/// Rescans a single directory node inside `tree` and recomputes ancestor aggregates
-/// without re-scanning the entire volume.
-///
-/// Returns the number of access-denied directories encountered inside the rescanned subtree.
 pub fn rescan_node(
     tree: &mut ScanTree,
     node_id: NodeId,
@@ -1045,7 +981,6 @@ pub fn rescan_node(
     let cancel = CancellationToken::new();
     let mut acc = SubtreeAccumulator::new(root_meta.dev_id, opts, None);
 
-    // Clear existing children of `node_id` cleanly using `replace_children`.
     tree.replace_children(node_id, Vec::<NewNodeSpec>::new())
         .map_err(|_| ScanError::InvalidNode(node_id.0))?;
 

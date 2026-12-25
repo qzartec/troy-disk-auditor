@@ -1,14 +1,3 @@
-//! Streaming [`ScanDriver`] / [`ScanSink`] host-extensibility contract.
-//!
-//! Allows external host applications to stream remote filesystem
-//! inventories (SSH `find`, pipelined SFTP, FTP `MLSD`, parallel S3 `ListObjectsV2`,
-//! or SMB shares) live into [`ScanTree`] with:
-//! - cooperative cancellation & "Stop & Show Collected" (`stop_and_show_partial`),
-//! - protocol mode badge reporting,
-//! - `FileId == 0` hard-link deduplication guard,
-//! - soft node memory cap (~2,000,000 nodes) with per-directory tail aggregation
-//!   preserving 100% exact total byte & file accounting.
-
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -22,15 +11,10 @@ use crate::engine::{
 };
 use crate::traits::{FileIdentity, ScanError, VolumeStats};
 
-/// Default soft node memory cap before trailing small files fold into per-folder
-/// aggregated tail nodes (approx. <= 240 MB RAM at 2,000,000 compact nodes).
 pub const DEFAULT_SOFT_NODE_CAP: usize = 2_000_000;
 
-/// Single streamed entry pushed by a [`ScanDriver`] into a [`ScanSink`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamScanEntry {
-    /// Forward-slash-delimited path relative to the scan root (e.g. `"logs/2026/app.log"`).
-    /// Leading/trailing slashes are normalized automatically.
     pub relative_path: String,
     pub is_dir: bool,
     pub is_symlink: bool,
@@ -38,16 +22,12 @@ pub struct StreamScanEntry {
     pub is_restricted: bool,
     pub allocated_bytes: u64,
     pub logical_bytes: u64,
-    /// Optional unique identity for hard-link deduplication. Ignored when `ino == 0`.
     pub file_id: Option<FileIdentity>,
-    /// Link count (`0` = unknown / lazy dedup via `file_id`, `1` = regular file, `> 1` = hard link).
     pub nlink: u32,
-    /// Optional owner name (e.g. from GNU `find %u` or SFTP uid) recorded directly without extra RPCs.
     pub owner: Option<String>,
 }
 
 impl StreamScanEntry {
-    /// Convenience constructor for a streamed regular file entry.
     #[must_use]
     pub fn file(relative_path: impl Into<String>, allocated_bytes: u64, logical_bytes: u64) -> Self {
         Self {
@@ -64,7 +44,6 @@ impl StreamScanEntry {
         }
     }
 
-    /// Convenience constructor for a streamed directory entry.
     #[must_use]
     pub fn dir(relative_path: impl Into<String>) -> Self {
         Self {
@@ -82,29 +61,20 @@ impl StreamScanEntry {
     }
 }
 
-/// Optional metadata reported by a [`ScanDriver`] at start or completion.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StreamScanMetadata {
-    /// Short protocol mode badge shown in the UI (e.g. `"SSH-exec"`, `"SFTP"`, `"S3-parallel"`, `"FTP-MLSD"`, `"SMB"`).
     pub protocol_mode: String,
-    /// Volume / share / quota capacity figures when reported by the remote endpoint.
     pub volume_stats: Option<VolumeStats>,
-    /// Whether the remote session runs with administrative/root privileges.
     pub is_admin: bool,
-    /// `true` when the remote protocol reports logical sizes only (e.g. SFTP v3, S3, FTP).
     pub logical_size_only: bool,
 }
 
-/// Configuration for [`TreeStreamSink`] and [`run_scan_driver`].
 #[derive(Debug, Clone)]
 pub struct StreamScanConfig {
     pub request_id: u64,
     pub root_path: PathBuf,
     pub source_kind: SourceKind,
-    /// Soft cap on total [`ScanTree`] nodes before trailing small files fold into
-    /// per-directory tail nodes while preserving 100% exact byte totals.
     pub soft_node_cap: usize,
-    /// Display name used for folded tail nodes (localizable by host).
     pub tail_label: String,
     pub progress_interval: Duration,
     pub snapshot_interval: Duration,
@@ -124,15 +94,11 @@ impl Default for StreamScanConfig {
     }
 }
 
-/// Live streaming consumer receiving entries from a [`ScanDriver`].
 pub trait ScanSink: Send {
-    /// Records protocol mode badge, volume stats, and privilege flags for this scan.
     fn set_metadata(&mut self, meta: StreamScanMetadata);
 
-    /// Ingests a single streamed entry into the in-progress scan tree.
     fn push_entry(&mut self, entry: StreamScanEntry) -> Result<(), ScanError>;
 
-    /// Ingests a batch of streamed entries, stopping immediately if cancelled or partial-stopped.
     fn push_batch(&mut self, entries: &[StreamScanEntry]) -> Result<(), ScanError> {
         for entry in entries {
             self.push_entry(entry.clone())?;
@@ -140,36 +106,26 @@ pub trait ScanSink: Send {
         Ok(())
     }
 
-    /// Reports a restricted/unreadable path without failing the scan.
     fn report_access_denied(&mut self, path: PathBuf);
 
-    /// Updates the currently scanned path shown in live progress.
     fn report_current_path(&mut self, path: &str);
 
-    /// Returns `true` if hard cancellation was requested.
     fn is_cancelled(&self) -> bool;
 
-    /// Returns `true` if "Stop & Show Collected" was requested.
     fn is_partial_stop(&self) -> bool;
 
-    /// Returns `true` if either hard cancellation or partial stop was requested.
     fn is_stopping(&self) -> bool {
         self.is_cancelled() || self.is_partial_stop()
     }
 
-    /// Current number of allocated nodes in the underlying [`ScanTree`].
     fn node_count(&self) -> usize;
 
-    /// Returns `true` once the soft node cap has been triggered.
     fn node_cap_reached(&self) -> bool;
 }
 
-/// Pluggable streaming scan driver implemented by host protocols (SSH, SFTP, FTP, S3, SMB).
 pub trait ScanDriver: Send + Sync {
-    /// Stable short identifier of this driver (e.g. `"ssh-exec"`, `"sftp"`, `"s3-parallel"`).
     fn driver_name(&self) -> &str;
 
-    /// Streams entries under `root` into `sink`, cooperatively observing `cancel` / `sink.is_stopping()`.
     fn scan_stream(
         &self,
         root: &Path,
@@ -178,10 +134,8 @@ pub trait ScanDriver: Send + Sync {
     ) -> Result<(), ScanError>;
 }
 
-/// Optional callback invoked periodically during a streaming scan with a live [`ScanTree`] snapshot.
 pub type LiveSnapshotCallback<'a> = &'a mut (dyn FnMut(&ScanTree) + Send);
 
-/// In-memory [`ScanSink`] building a [`ScanTree`] directly from streamed entries.
 pub struct TreeStreamSink<'a> {
     config: StreamScanConfig,
     tree: ScanTree,
@@ -205,7 +159,6 @@ pub struct TreeStreamSink<'a> {
 }
 
 impl<'a> TreeStreamSink<'a> {
-    /// Creates a new [`TreeStreamSink`] ready to receive streamed scan entries.
     #[must_use]
     pub fn new(
         config: StreamScanConfig,
@@ -277,16 +230,12 @@ impl<'a> TreeStreamSink<'a> {
         }
     }
 
-    /// Normalizes a relative path into clean slash-separated segments (ignoring `.` and empty parts).
     fn split_relative_segments(raw: &str) -> Vec<&str> {
         raw.split(['/', '\\'])
             .filter(|s| !s.is_empty() && *s != ".")
             .collect()
     }
 
-    /// Ensures all intermediate parent directories for `segments` exist (synthesizing virtual
-    /// directories for flat streams like S3 `ListObjectsV2`), or returns the deepest existing
-    /// ancestor once the soft node cap has been reached.
     fn resolve_or_create_dir(&mut self, segments: &[&str], allow_create: bool) -> NodeId {
         if segments.is_empty() {
             return NodeId::ROOT;
@@ -318,7 +267,6 @@ impl<'a> TreeStreamSink<'a> {
         parent
     }
 
-    /// Folds a file's exact byte & file count into `parent`'s single aggregated tail node.
     fn fold_file_into_parent_tail(&mut self, parent: NodeId, alloc: u64, logical: u64) {
         self.tree.node_cap_reached = true;
         let tail_id = if let Some(&existing) = self.tail_nodes.get(&parent) {
@@ -382,8 +330,6 @@ impl<'a> TreeStreamSink<'a> {
         (flags, entry.allocated_bytes, entry.logical_bytes)
     }
 
-    /// Finalizes the collected [`ScanTree`], computes aggregates, emits [`ScanStreamEvent::Completed`],
-    /// and returns the [`ScanResult`].
     #[must_use]
     pub fn finish(mut self, partial: bool) -> ScanResult {
         self.tree.is_partial = partial;
@@ -520,8 +466,6 @@ impl ScanSink for TreeStreamSink<'_> {
     }
 }
 
-/// Runs any [`ScanDriver`] into a [`TreeStreamSink`], honoring both hard cancel
-/// (`Err(ScanError::Cancelled)`) and "Stop & Show Collected" (`Ok(ScanResult { is_partial: true, .. })`).
 pub fn run_scan_driver<'a>(
     driver: &dyn ScanDriver,
     config: StreamScanConfig,

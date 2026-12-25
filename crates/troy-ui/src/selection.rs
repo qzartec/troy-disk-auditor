@@ -1,4 +1,3 @@
-//! Shared rules for marking visible rows and wedges.
 use troy_model::NodeId;
 use troy_platform::SystemPathsPolicy;
 use troy_state::AppState;
@@ -30,7 +29,6 @@ pub(crate) fn available(
     })
 }
 
-/// Shift uses display order, never scan IDs. A missing anchor starts a new range.
 pub(crate) fn range(
     ordered: &[NodeId],
     state: &AppState,

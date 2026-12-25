@@ -1,5 +1,3 @@
-//! Central headless UI state machine for Troy Disk Auditor.
-
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -18,14 +16,10 @@ use crate::collector::CollectorState;
 use crate::screen::{ActiveScanSession, BreadcrumbSegment, ToastMessage, UiStateKind};
 use crate::shortcuts::ShortcutAction;
 
-/// Default threshold below which direct children are grouped into `…smaller objects…`
-/// when computing the compact Sidebar list.
 pub const SIDEBAR_SMALLER_RATIO: f64 = 0.005;
 
-/// Minimum number of tiny trailing items required before forming a `…smaller objects…` group.
 pub const SIDEBAR_SMALLER_MIN_COUNT: usize = 3;
 
-/// Visual marker classification for a row in the Sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SidebarMarker {
     Folder,
@@ -39,7 +33,6 @@ pub enum SidebarMarker {
 }
 
 impl SidebarMarker {
-    /// Derives the canonical marker from a node's [`NodeFlags`].
     #[must_use]
     pub const fn from_flags(flags: NodeFlags) -> Self {
         if flags.is_hidden_space() {
@@ -60,7 +53,6 @@ impl SidebarMarker {
     }
 }
 
-/// View-model row produced by [`AppState::sidebar_items`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SidebarItem {
     pub node_id: Option<NodeId>,
@@ -77,7 +69,6 @@ pub struct SidebarItem {
     pub is_selected: bool,
 }
 
-/// Host side effect requested by [`AppState::apply_shortcut`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShortcutEffect {
     None,
@@ -89,7 +80,6 @@ pub enum ShortcutEffect {
     NeedsRescanAll,
 }
 
-/// Complete headless UI state machine for Troy Disk Auditor.
 pub struct AppState {
     pub volumes: Vec<DiskInfo>,
     pub starred_folders: Vec<PathBuf>,
@@ -128,7 +118,6 @@ impl Default for AppState {
 }
 
 impl AppState {
-    /// Creates a fresh idle `AppState` on the Overview screen.
     #[must_use]
     pub fn new(preset: MotionPreset) -> Self {
         Self {
@@ -162,12 +151,10 @@ impl AppState {
         }
     }
 
-    /// Detects and applies the OS-preferred [`MotionPreset`].
     pub fn sync_motion_preferences(&mut self, provider: &dyn MotionPreferencesProvider) {
         self.clock.set_preset(provider.detect_preset());
     }
 
-    /// Computes the single canonical [`UiStateKind`] representing the current UI state.
     #[must_use]
     pub fn active_ui_state(&self) -> UiStateKind {
         if self.last_error.is_some() {
@@ -229,26 +216,22 @@ impl AppState {
         UiStateKind::OverviewIdle
     }
 
-    /// Refreshes the list of mounted volumes from `monitor`.
     pub fn refresh_volumes(&mut self, monitor: &dyn VolumeMonitor) {
         self.volumes = monitor.list_volumes();
     }
 
-    /// Pins a folder to the Overview screen (no-op if already pinned).
     pub fn star_folder(&mut self, path: PathBuf) {
         if !self.starred_folders.contains(&path) {
             self.starred_folders.push(path);
         }
     }
 
-    /// Removes a pinned folder from the Overview screen.
     pub fn unstar_folder(&mut self, path: &PathBuf) -> bool {
         let before = self.starred_folders.len();
         self.starred_folders.retain(|p| p != path);
         self.starred_folders.len() != before
     }
 
-    /// Begins a new scan session (supports parallel scans) and returns its session ID.
     pub fn start_scan(
         &mut self,
         target_path: impl Into<PathBuf>,
@@ -273,7 +256,6 @@ impl AppState {
         id
     }
 
-    /// Handles a streaming event from the scanner or privileged helper.
     pub fn on_scan_event(&mut self, event: ScanStreamEvent) {
         match event {
             ScanStreamEvent::Started {
@@ -340,12 +322,10 @@ impl AppState {
                 self.set_toast(ToastMessage::info("Scan cancelled"));
             }
             ScanStreamEvent::BatchNodes { .. } => {
-                // Node batches are ingested into the ScanTree builder before completion.
             }
         }
     }
 
-    /// Installs a finished [`ScanTree`], resets navigation to its root, and triggers Blossom Unfurl.
     pub fn complete_scan_with_tree(&mut self, session_id: u64, tree: ScanTree) {
         self.active_scans.retain(|s| s.id != session_id);
         if self.active_scans.is_empty() {
@@ -373,7 +353,6 @@ impl AppState {
         self.trigger_blossom_transition();
     }
 
-    /// Cancels an active scan session by ID. Returns `true` if the session existed.
     pub fn cancel_scan(&mut self, session_id: u64) -> bool {
         let before = self.active_scans.len();
         self.active_scans.retain(|s| s.id != session_id);
@@ -383,8 +362,6 @@ impl AppState {
         self.active_scans.len() != before
     }
 
-    /// Drills down into `node_id` (if it is a valid non-removed directory) and triggers
-    /// Fluid Polar Morph Zoom.
     pub fn drill_down(&mut self, node_id: NodeId, from_arc: Option<(f32, f32, f32, f32)>) -> bool {
         let Some(tree) = &self.tree else {
             return false;
@@ -411,7 +388,6 @@ impl AppState {
         true
     }
 
-    /// Steps up to the parent directory of `current_root`.
     pub fn step_up(&mut self) -> bool {
         let Some(parent) = self
             .tree
@@ -436,7 +412,6 @@ impl AppState {
         true
     }
 
-    /// Navigates backward in folder history.
     pub fn go_back(&mut self) -> bool {
         let Some(prev) = self.history_back.pop() else {
             return false;
@@ -450,7 +425,6 @@ impl AppState {
         true
     }
 
-    /// Navigates forward in folder history.
     pub fn go_forward(&mut self) -> bool {
         let Some(next) = self.history_forward.pop() else {
             return false;
@@ -464,7 +438,6 @@ impl AppState {
         true
     }
 
-    /// Jumps directly to a breadcrumb ancestor node.
     pub fn jump_to_breadcrumb(&mut self, node_id: NodeId) -> bool {
         let Some(tree) = &self.tree else {
             return false;
@@ -482,7 +455,6 @@ impl AppState {
         true
     }
 
-    /// Returns to the Disks Overview screen, clearing the current map view.
     pub fn return_to_overview(&mut self) {
         self.collector.cancel_delete();
         self.tree = None;
@@ -501,7 +473,6 @@ impl AppState {
         self.owner_indexing = false;
     }
 
-    /// Bulk-installs owner metadata on the active scan tree with no filter active (all shown).
     pub fn install_tree_owners(&mut self, owners: Vec<String>, node_owners: Vec<u16>) {
         if let Some(tree) = &mut self.tree {
             tree.set_owner_table(owners, node_owners);
@@ -514,17 +485,11 @@ impl AppState {
         }
     }
 
-    /// Returns `true` when one or more owners are explicitly selected to filter the view.
     #[must_use]
     pub fn is_owner_filter_active(&self) -> bool {
         self.filtered_bytes.is_some()
     }
 
-    /// Toggles `owner_idx` in the active owner filter ("whatever is selected is shown").
-    ///
-    /// When no filter is active (all files shown), clicking an owner selects ONLY that owner.
-    /// Clicking additional owners adds them to the displayed set. Unchecking the last selected
-    /// owner restores the full unfiltered view rather than showing an empty `0 B` screen.
     pub fn toggle_owner(&mut self, owner_idx: u16) {
         if !self.selected_owners.remove(&owner_idx) {
             self.selected_owners.insert(owner_idx);
@@ -532,20 +497,16 @@ impl AppState {
         self.recompute_owner_filter();
     }
 
-    /// Clears the owner filter and shows all discovered owners (restoring the full view).
     pub fn select_all_owners(&mut self) {
         self.selected_owners.clear();
         self.recompute_owner_filter();
     }
 
-    /// Clears the active owner selection, restoring the full unfiltered view.
     pub fn clear_all_owners(&mut self) {
         self.selected_owners.clear();
         self.recompute_owner_filter();
     }
 
-    /// Recomputes `filtered_bytes` after owner selection or tree mutation, keeping `current_root`,
-    /// `selected_node`, and `hovered_node` aligned with visible filtered files.
     pub fn recompute_owner_filter(&mut self) {
         let Some(tree) = &self.tree else {
             self.filtered_bytes = None;
@@ -557,8 +518,6 @@ impl AppState {
             let fb = tree.compute_filtered_bytes(&self.selected_owners);
             let root_has_bytes = fb.get(NodeId::ROOT.index()).copied().unwrap_or(0) > 0;
             if root_has_bytes {
-                // If currently drilled into a folder that contains 0 bytes for the chosen owner(s),
-                // automatically step up to the nearest ancestor containing their files.
                 let mut target_root = self.current_root;
                 while fb.get(target_root.index()).copied().unwrap_or(0) == 0
                     && target_root != NodeId::ROOT
@@ -590,7 +549,6 @@ impl AppState {
         self.tree_revision = self.tree_revision.wrapping_add(1);
     }
 
-    /// Returns `true` when `node_id` has at least one visible child under the active filter.
     #[must_use]
     pub fn has_visible_children(&self, node_id: NodeId) -> bool {
         let Some(tree) = &self.tree else {
@@ -603,7 +561,6 @@ impl AppState {
         })
     }
 
-    /// Returns the effective displayed byte size for `id`, honoring the active owner filter.
     #[must_use]
     pub fn effective_node_bytes(&self, id: NodeId) -> u64 {
         if let Some(fb) = &self.filtered_bytes {
@@ -616,7 +573,6 @@ impl AppState {
         }
     }
 
-    /// Updates hovered node state and drives Magnetic Hover / Lineage Spotlight.
     pub fn hover_node(&mut self, node_id: Option<NodeId>) {
         self.hovered_node = node_id;
         self.clock
@@ -624,7 +580,6 @@ impl AppState {
             .set_hovered_sector(node_id.map(|id| id.index()));
     }
 
-    /// Hover temporarily takes priority over the selection pinned by a click.
     pub fn inspected_node(&self) -> NodeId {
         self.hovered_node
             .or(self.selected_node)
@@ -637,25 +592,20 @@ impl AppState {
             .unwrap_or(self.current_root)
     }
 
-    /// Updates the currently selected node in the Sidebar.
     pub fn select_node(&mut self, node_id: Option<NodeId>) {
         self.selected_node = node_id;
     }
 
-    /// Expands the `…smaller objects…` list for `current_root`.
     pub fn expand_smaller_objects(&mut self) {
         if self.tree.is_some() {
             self.smaller_objects_parent = Some(self.current_root);
         }
     }
 
-    /// Collapses the expanded `…smaller objects…` list.
     pub fn close_smaller_objects(&mut self) {
         self.smaller_objects_parent = None;
     }
 
-    /// Attempts to stage `node_id` into the Collector, launching Gravitational Arc on
-    /// acceptance or setting an error toast on rejection.
     pub fn stage_node_to_collector(
         &mut self,
         node_id: NodeId,
@@ -688,11 +638,6 @@ impl AppState {
         }
     }
 
-    /// Executes deletion of all currently staged Collector items via `deletion_service`.
-    ///
-    /// Re-verifies path policy inside `DeletionService`, subtracts removed subtrees from
-    /// the in-memory `ScanTree`, triggers Post-Delete Collapse animations, bumps
-    /// `tree_revision`, and reports partial failures cleanly.
     pub fn execute_staged_deletion(
         &mut self,
         mode: DeleteMode,
@@ -707,8 +652,6 @@ impl AppState {
         report
     }
 
-    /// Applies a completed [`DeleteBatchReport`] (from synchronous or asynchronous deletion)
-    /// to the in-memory `ScanTree`, Collector, owner totals, collapse animations, and toast.
     pub fn apply_delete_report(&mut self, report: &DeleteBatchReport) {
         let mut entry_ids: Vec<(PathBuf, Option<NodeId>)> = self
             .collector
@@ -763,7 +706,6 @@ impl AppState {
             self.hover_node(None);
         }
 
-        // Remove succeeded paths from Collector; retain failed paths for inspection/retry.
         for ok_path in &report.succeeded {
             self.collector.unstage_path(ok_path);
         }
@@ -785,7 +727,6 @@ impl AppState {
         }
     }
 
-    /// Opens quick preview for `node_id` using `provider`.
     pub fn open_quick_preview(
         &mut self,
         node_id: NodeId,
@@ -808,23 +749,19 @@ impl AppState {
         }
     }
 
-    /// Closes the quick preview popover.
     pub fn close_quick_preview(&mut self) {
         self.preview = None;
     }
 
-    /// Clears the active error banner.
     pub fn clear_error(&mut self) {
         self.last_error = None;
     }
 
-    /// Displays a transient toast notification and notifies the animation clock.
     pub fn set_toast(&mut self, toast: ToastMessage) {
         self.clock.sync_toast(Some(toast.remaining_sec));
         self.toast = Some(toast);
     }
 
-    /// Applies a semantic [`ShortcutAction`] to the state machine.
     pub fn apply_shortcut(&mut self, action: ShortcutAction) -> ShortcutEffect {
         match action {
             ShortcutAction::DrillDown => {
@@ -921,10 +858,6 @@ impl AppState {
         }
     }
 
-    /// Advances the animation clock, countdown timer, toast timer, and post-delete state.
-    ///
-    /// Returns `(repaint_schedule, should_execute_delete)`. When `should_execute_delete`
-    /// is `true`, the host must invoke [`AppState::execute_staged_deletion`].
     pub fn tick(&mut self, dt_sec: f32) -> RepaintSchedule {
         let _countdown_fired = self.collector.tick_countdown(dt_sec);
 
@@ -959,7 +892,6 @@ impl AppState {
         }
     }
 
-    /// Returns clickable pill-breadcrumb segments from tree root to `current_root`.
     #[must_use]
     pub fn breadcrumbs(&self) -> Vec<BreadcrumbSegment> {
         let Some(tree) = &self.tree else {
@@ -982,8 +914,6 @@ impl AppState {
         chain
     }
 
-    /// Returns the sorted Sidebar rows for `current_root`, consolidating tiny trailing
-    /// entries into `…smaller objects…` unless expanded.
     #[must_use]
     pub fn sidebar_items(&self) -> Vec<SidebarItem> {
         let Some(tree) = &self.tree else {

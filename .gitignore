@@ -1,5 +1,17 @@
 /target
 /releases
+/ObsidianAI/
+/obsidianAI/
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+.agents/
+/crates/*/tests/
+**/tests/
+**/*_test.rs
+**/*_tests.rs
+**/tests.rs
+**/test_fixtures.rs
 **/*.rs.bk
 *.profraw
 *.profdata

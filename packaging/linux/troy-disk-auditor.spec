@@ -72,6 +72,9 @@ gtk-update-icon-cache -q %{_datadir}/icons/hicolor &>/dev/null || :
 %license %{_licensedir}/%{name}/
 
 %changelog
+* Fri Dec 25 2026 Andrey Filatov <druid123@users.noreply.github.com> - 0.8.0-1
+- Release Troy Disk Auditor 0.8.0 with a clean comment-free source tree and synchronized cross-platform packaging (Apache-2.0).
+
 * Wed Dec 23 2026 Andrey Filatov <druid123@users.noreply.github.com> - 0.6.0-1
 - Release Troy Disk Auditor 0.6.0 with proportional radial folder coloring, cascading descendant highlighting, interactive sunburst zoom/pan/reset, dynamic 2x legend scaling with absent-category hiding, volume capacity card, and sunburst context menu.
 

@@ -1,5 +1,3 @@
-//! Runtime assembly, background scan worker bridge, diagnostics, and action dispatch.
-
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -27,7 +25,6 @@ use troy_ui::{TroyUiApp, UiServices};
 
 use crate::cli::{usage_text, version_text, AppConfig, CliAction};
 
-/// Structured diagnostics payload emitted by `--diagnostics`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DiagnosticsReport {
     pub app_name: &'static str,
@@ -42,7 +39,6 @@ pub struct DiagnosticsReport {
     pub volumes_count: usize,
 }
 
-/// Summary produced by a headless filesystem scan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HeadlessScanSummary {
     pub root_path: String,
@@ -54,7 +50,6 @@ pub struct HeadlessScanSummary {
     pub top_entries: Vec<(String, u64)>,
 }
 
-/// Messages sent from background scan threads to [`AppRuntime`].
 pub enum ScanWorkerMessage {
     Event(ScanStreamEvent),
     PathWarning(String),
@@ -69,7 +64,6 @@ pub enum ScanWorkerMessage {
     },
 }
 
-/// Returns the list of compiled-in cloud providers.
 #[must_use]
 pub fn cloud_provider_names() -> Vec<String> {
     #[cfg(feature = "cloud")]
@@ -88,7 +82,6 @@ pub fn cloud_provider_names() -> Vec<String> {
     }
 }
 
-/// Collects a [`DiagnosticsReport`] from the provided volume list and motion preset.
 #[must_use]
 pub fn collect_diagnostics(volumes: &[DiskInfo], motion_pref: MotionPreset) -> DiagnosticsReport {
     DiagnosticsReport {
@@ -105,11 +98,6 @@ pub fn collect_diagnostics(volumes: &[DiskInfo], motion_pref: MotionPreset) -> D
     }
 }
 
-/// Formats a [`DiagnosticsReport`] as pretty JSON or readable text.
-///
-/// # Errors
-///
-/// Returns an error if JSON serialization fails.
 pub fn format_diagnostics(report: &DiagnosticsReport, json: bool) -> Result<String, String> {
     if json {
         return serde_json::to_string_pretty(report).map_err(|e| e.to_string());
@@ -142,7 +130,6 @@ pub fn format_diagnostics(report: &DiagnosticsReport, json: bool) -> Result<Stri
     ))
 }
 
-/// Summarizes a completed [`ScanResult`] into a serializable [`HeadlessScanSummary`].
 #[must_use]
 pub fn summarize_scan_result(result: &ScanResult) -> HeadlessScanSummary {
     let root = result.tree.node(NodeId::ROOT);
@@ -171,11 +158,6 @@ pub fn summarize_scan_result(result: &ScanResult) -> HeadlessScanSummary {
     }
 }
 
-/// Formats a [`HeadlessScanSummary`] as pretty JSON or readable text.
-///
-/// # Errors
-///
-/// Returns an error if JSON serialization fails.
 pub fn format_headless_scan(summary: &HeadlessScanSummary, json: bool) -> Result<String, String> {
     if json {
         return serde_json::to_string_pretty(summary).map_err(|e| e.to_string());
@@ -192,11 +174,6 @@ pub fn format_headless_scan(summary: &HeadlessScanSummary, json: bool) -> Result
     ))
 }
 
-/// Runs a synchronous headless scan using the provided filesystem backend and probe.
-///
-/// # Errors
-///
-/// Returns a descriptive error string when the scan fails or is cancelled.
 pub fn run_headless_scan_with_probe(
     path: &Path,
     backend: &dyn FsBackend,
@@ -208,11 +185,6 @@ pub fn run_headless_scan_with_probe(
     Ok(summarize_scan_result(&result))
 }
 
-/// Runs a synchronous headless scan using the provided backend and OS device probe.
-///
-/// # Errors
-///
-/// Returns a descriptive error string when the scan fails or is cancelled.
 pub fn run_headless_scan(
     path: &Path,
     backend: &dyn FsBackend,
@@ -222,10 +194,8 @@ pub fn run_headless_scan(
     run_headless_scan_with_probe(path, backend, &probe, opts)
 }
 
-/// Default native window title including the application version.
 pub const WINDOW_TITLE: &str = concat!("Troy Disk Auditor v", env!("CARGO_PKG_VERSION"));
 
-/// Builds default native window options for the desktop application.
 #[must_use]
 pub fn build_native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
@@ -238,7 +208,6 @@ pub fn build_native_options() -> eframe::NativeOptions {
     }
 }
 
-/// Creates real OS-backed [`UiServices`].
 #[must_use]
 pub fn build_os_services() -> UiServices {
     UiServices {
@@ -259,7 +228,6 @@ struct PendingHddScan {
     cancel: CancellationToken,
 }
 
-/// Full desktop application runtime connecting [`TroyUiApp`] with background scan workers.
 pub struct AppRuntime {
     pub ui: TroyUiApp,
     requests: Receiver<(PathBuf, String, bool)>,
@@ -274,7 +242,6 @@ pub struct AppRuntime {
 }
 
 impl AppRuntime {
-    /// Constructs a runtime wired to real OS services and background `OsFsBackend` scanning.
     #[must_use]
     pub fn new(config: &AppConfig) -> Self {
         let mut runtime = Self::from_services(build_os_services(), config);
@@ -289,7 +256,6 @@ impl AppRuntime {
             });
         }));
         if let Some(saved_dir) = crate::preferences::load_backup_dir_preference() {
-            // Keep UNC network backup paths without blocking startup on a synchronous SMB stat.
             if troy_platform::extract_unc_share_root(&saved_dir).is_some() || saved_dir.is_dir() {
                 runtime.ui.last_backup_dir = Some(saved_dir);
             } else {
@@ -343,7 +309,6 @@ impl AppRuntime {
         runtime
     }
 
-    /// Constructs a runtime using injected [`UiServices`] (ideal for unit tests).
     #[must_use]
     pub fn from_services(services: UiServices, config: &AppConfig) -> Self {
         let mut ui = match config.motion {
@@ -354,8 +319,6 @@ impl AppRuntime {
         ui.state.size_unit = config.size_unit;
 
         let (scan_tx, scan_rx) = unbounded();
-        // Route UI requests through start_os_scan so the scan screen, worker and
-        // cancel button all use the same session ID from the first frame.
         let (request_tx, requests) = unbounded();
         ui.on_scan_request = Some(Box::new(move |path, label, is_admin, _is_hdd| {
             let _ = request_tx.send((path, label, is_admin));
@@ -375,10 +338,6 @@ impl AppRuntime {
         }
     }
 
-    /// Starts a background scan using `OsFsBackend` and `OsDeviceProbe`.
-    ///
-    /// Multiple SSD/NVMe scans execute concurrently; multiple scans targeting the
-    /// same physical rotational HDD are queued strictly FIFO to avoid seek thrashing.
     pub fn start_os_scan(
         &mut self,
         path: PathBuf,
@@ -406,7 +365,6 @@ impl AppRuntime {
         );
         let cancel = CancellationToken::new();
         self.active_tokens.insert(session_id, cancel.clone());
-        // Only a volume root can be compared with whole-drive usage.
         let volume = self.ui.state.volumes.iter().find(|v| v.mount_path == path);
         let opts = ScanOptions {
             source_kind: volume.map_or(troy_model::SourceKind::Folder, |v| v.source_kind),
@@ -480,13 +438,11 @@ impl AppRuntime {
         }
     }
 
-    /// Returns a clone of the worker message sender (for tests and custom providers).
     #[must_use]
     pub fn scan_sender(&self) -> Sender<ScanWorkerMessage> {
         self.scan_tx.clone()
     }
 
-    /// Cancels all active background scan tokens.
     pub fn cancel_all_scans(&mut self) {
         for (_, token) in self.active_tokens.drain() {
             token.cancel();
@@ -496,7 +452,6 @@ impl AppRuntime {
         self.hdd_wait_queues.clear();
     }
 
-    /// Drains all pending scan worker messages and updates [`AppState`](troy_state::AppState).
     pub fn poll_scan_events(&mut self) -> usize {
         let mut count = 0;
         while let Ok(msg) = self.scan_rx.try_recv() {
@@ -533,7 +488,6 @@ impl AppRuntime {
                         self.stop_owner_indexing();
                         let media = OsDeviceProbe.probe_media_type(&tree.root_path);
                         self.ui.state.complete_scan_with_tree(session_id, tree);
-                        // Defer per-file remote security descriptor queries over Network/Cloud shares.
                         self.ui.state.owner_indexing =
                             troy_platform::should_auto_index_owners(media);
                     }
@@ -566,8 +520,6 @@ impl AppRuntime {
         }
     }
 
-    // Owner lookup opens individual files. Give directory enumeration priority,
-    // and only index the final visible tree after concurrent scans settle.
     fn sync_owner_indexing(&mut self) {
         if !self.ui.state.owner_indexing || !self.ui.state.active_scans.is_empty() {
             self.stop_owner_indexing();
@@ -594,7 +546,6 @@ impl AppRuntime {
         });
     }
 
-    /// Applies a [`RepaintSchedule`] to an `egui::Context`.
     pub fn apply_schedule(ctx: &egui::Context, schedule: RepaintSchedule) {
         match schedule {
             RepaintSchedule::None => {}
@@ -606,7 +557,6 @@ impl AppRuntime {
             }
         }
     }
-    /// Advances one UI frame, draining worker events and applying the repaint schedule.
     pub fn render_tick(&mut self, ui: &mut egui::Ui) {
         let now = std::time::Instant::now();
         let dt = now
@@ -652,8 +602,6 @@ fn spawn_os_scan_thread(
         let forward_tx = tx.clone();
         let forwarder = thread::spawn(move || {
             for ev in ev_rx {
-                // Started is already reflected in the UI. Keep the sweep alive until
-                // the actual tree arrives, even if individual paths cannot be read.
                 let message = match ev {
                     ScanStreamEvent::Error { message, .. } => {
                         ScanWorkerMessage::PathWarning(message)
@@ -695,12 +643,6 @@ impl eframe::App for AppRuntime {
     }
 }
 
-/// Executes a parsed [`CliAction`], writing CLI output to `out` and invoking
-/// `run_gui_fn` when GUI mode is requested.
-///
-/// # Errors
-///
-/// Returns a descriptive error string on I/O, scan, serialization, or GUI failure.
 pub fn execute_action<W, F>(action: CliAction, out: &mut W, run_gui_fn: F) -> Result<(), String>
 where
     W: Write,

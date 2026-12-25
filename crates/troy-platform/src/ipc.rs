@@ -1,5 +1,3 @@
-//! Length-prefixed `postcard` IPC framing and privileged helper abstraction.
-
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -10,22 +8,12 @@ use serde::Serialize;
 use troy_model::{HelperRequest, ScanStreamEvent};
 use troy_scanner::CancellationToken;
 
-/// Maximum allowed IPC frame payload size (16 MiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-/// Default Linux PolicyKit helper install path.
 pub const LINUX_HELPER_PATH: &str = "/usr/libexec/troy-disk-helper";
 
-/// Windows Named Pipe SDDL allowing SYSTEM, Administrators, and the creating owner.
 pub const WINDOWS_PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;OW)";
 
-/// Serializes `msg` with `postcard` and writes a 4-byte little-endian length prefix
-/// followed by the payload bytes.
-///
-/// # Errors
-///
-/// Returns an error if serialization fails, the payload exceeds
-/// [`MAX_IPC_FRAME_BYTES`], or the underlying writer fails.
 pub fn write_frame<T: Serialize, W: Write>(writer: &mut W, msg: &T) -> Result<(), String> {
     let payload = postcard::to_allocvec(msg).map_err(|e| format!("IPC serialize error: {e}"))?;
     if payload.len() > MAX_IPC_FRAME_BYTES {
@@ -47,14 +35,6 @@ pub fn write_frame<T: Serialize, W: Write>(writer: &mut W, msg: &T) -> Result<()
     Ok(())
 }
 
-/// Reads a single length-prefixed `postcard` frame from `reader`.
-///
-/// Returns `Ok(None)` on a clean EOF before the first header byte.
-///
-/// # Errors
-///
-/// Returns an error on truncated headers/payloads, frames larger than
-/// [`MAX_IPC_FRAME_BYTES`], I/O failures, or `postcard` deserialization errors.
 pub fn read_frame<T: DeserializeOwned, R: Read>(reader: &mut R) -> Result<Option<T>, String> {
     let mut header = [0u8; 4];
     match reader.read(&mut header[..1]) {
@@ -83,7 +63,6 @@ pub fn read_frame<T: DeserializeOwned, R: Read>(reader: &mut R) -> Result<Option
     Ok(Some(msg))
 }
 
-/// Pure description of an OS elevation command used to launch `troy-disk-helper`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElevationCommandSpec {
     pub program: String,
@@ -93,14 +72,11 @@ pub struct ElevationCommandSpec {
 }
 
 impl ElevationCommandSpec {
-    /// Generates a deterministic Windows Named Pipe path for `session_id`.
     #[must_use]
     pub fn windows_pipe_name(session_id: u64) -> String {
         format!(r"\\.\pipe\troy-disk-helper-{session_id}")
     }
 
-    /// Builds a Windows UAC `runas` elevation command specification with a
-    /// restricted Named Pipe DACL.
     #[must_use]
     pub fn for_windows(helper_exe: &Path, pipe_name: &str) -> Self {
         Self {
@@ -116,7 +92,6 @@ impl ElevationCommandSpec {
         }
     }
 
-    /// Builds a Linux PolicyKit (`pkexec`) command specification.
     #[must_use]
     pub fn for_linux(helper_exe: &Path, socket_path: &str) -> Self {
         Self {
@@ -132,14 +107,7 @@ impl ElevationCommandSpec {
     }
 }
 
-/// Abstraction over the read-only privileged helper process.
 pub trait PrivilegeHelper: Send + Sync {
-    /// Sends `req` to the helper and streams events into `tx` until completion,
-    /// error, or cancellation via `cancel`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the helper cannot be launched or the IPC channel fails.
     fn scan_privileged(
         &self,
         req: HelperRequest,
@@ -148,7 +116,6 @@ pub trait PrivilegeHelper: Send + Sync {
     ) -> Result<(), String>;
 }
 
-/// Deterministic in-memory [`PrivilegeHelper`] for unit and UI tests.
 #[derive(Debug, Clone)]
 pub struct MockPrivilegeHelper {
     events: Vec<ScanStreamEvent>,
@@ -156,7 +123,6 @@ pub struct MockPrivilegeHelper {
 }
 
 impl MockPrivilegeHelper {
-    /// Creates a mock helper emitting `events` in order.
     #[must_use]
     pub fn with_events(events: Vec<ScanStreamEvent>) -> Self {
         Self {
@@ -165,7 +131,6 @@ impl MockPrivilegeHelper {
         }
     }
 
-    /// Creates a mock helper that returns `error` immediately.
     #[must_use]
     pub fn failing(error: impl Into<String>) -> Self {
         Self {
@@ -197,14 +162,12 @@ impl PrivilegeHelper for MockPrivilegeHelper {
     }
 }
 
-/// [`PrivilegeHelper`] backed by a local `troy-disk-helper --stdio-ipc` subprocess.
 #[derive(Debug, Clone)]
 pub struct SubprocessPrivilegeHelper {
     helper_exe: PathBuf,
 }
 
 impl SubprocessPrivilegeHelper {
-    /// Creates a subprocess helper pointing to `helper_exe`.
     #[must_use]
     pub fn new(helper_exe: impl Into<PathBuf>) -> Self {
         Self {
@@ -212,7 +175,6 @@ impl SubprocessPrivilegeHelper {
         }
     }
 
-    /// Returns the configured helper executable path.
     #[must_use]
     pub fn helper_exe(&self) -> &Path {
         &self.helper_exe

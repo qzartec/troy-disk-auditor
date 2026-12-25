@@ -49,6 +49,12 @@
   <url type="bugtracker">https://github.com/qzartec/troy-disk-auditor/issues</url>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.8.0" date="2026-12-25">
+      <url type="details">https://github.com/qzartec/troy-disk-auditor/releases/tag/v0.8.0-1.fc45</url>
+      <description>
+        <p>Standardized a clean, comment-free Rust source tree with automated repository hygiene checks and synchronized cross-platform packaging for 0.8.0.</p>
+      </description>
+    </release>
     <release version="0.7.0" date="2026-12-24">
       <url type="details">https://github.com/qzartec/troy-disk-auditor/releases/tag/v0.7.0-1.fc45</url>
       <description>

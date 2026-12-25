@@ -1,6 +1,3 @@
-//! Owner multi-filter bar, Backup configuration/confirmation modal, and
-//! bottom-right asynchronous Task Queue progress overlay with dual-layer bars.
-
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -26,17 +23,14 @@ use crate::overview::NetworkFolderConnectFn;
 use crate::strings::{DefaultEnglishStrings, TroyStrings};
 use crate::theme::{scale_alpha, to_color32};
 
-/// User action emitted by [`show_owner_filter_bar`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwnerFilterAction {
     ToggleOwner(u16),
     SelectAll,
     ClearAll,
-    /// Opt-in request to index file owners (used for deferred Network/SMB scans).
     RequestIndexOwners,
 }
 
-/// Renders the vertical Owner multi-filter panel positioned above the map legend.
 pub fn show_owner_filter_bar(
     ui: &mut Ui,
     state: &AppState,
@@ -45,7 +39,6 @@ pub fn show_owner_filter_bar(
     show_owner_filter_bar_with_strings(ui, state, palette, &DefaultEnglishStrings)
 }
 
-/// Renders the vertical Owner multi-filter panel with localized [`TroyStrings`].
 pub fn show_owner_filter_bar_with_strings(
     ui: &mut Ui,
     state: &AppState,
@@ -228,7 +221,6 @@ struct DiskProbeCache {
 
 type PendingBackupAuthSlot = Arc<Mutex<Option<NetworkConnectResult>>>;
 
-/// Interactive state for the Backup modal dialog (supports local drives and SMB/UNC network shares).
 #[derive(Debug, Clone)]
 pub struct BackupDialogState {
     pub sources: Vec<BackupSourceItem>,
@@ -246,8 +238,6 @@ pub struct BackupDialogState {
     pub password: String,
     pub show_password: bool,
     pub auth_error: Option<String>,
-    /// When `true` (and a [`crate::DestinationPickerProvider`] is supplied by host),
-    /// selects a host-provided saved connection instead of a local/UNC path.
     pub use_saved_connection: bool,
     pub selected_profile_id: Option<String>,
     pub remote_path: String,
@@ -264,7 +254,6 @@ pub struct BackupDialogState {
 }
 
 impl BackupDialogState {
-    /// Creates a new dialog initialized with the staged Collector items.
     #[must_use]
     pub fn from_sources(sources: Vec<BackupSourceItem>) -> Self {
         let folder_name = default_backup_name_for_sources(BackupMode::Copy, &sources);
@@ -304,21 +293,17 @@ impl BackupDialogState {
         }
     }
 
-    /// Returns `true` while a background network authentication call or remote folder browse is in flight.
     #[must_use]
     pub fn is_authenticating(&self) -> bool {
         self.pending_auth.is_some() || self.remote_browsing
     }
 
-    /// Invalidates cached disk probe results so the destination is re-checked immediately.
     fn invalidate_probe(&self) {
         let mut cache = self.disk_probe.lock().unwrap_or_else(|e| e.into_inner());
         cache.requested = None;
         cache.result = None;
     }
 
-    /// Queries cached disk probe results or dispatches a non-blocking background probe
-    /// so the UI thread never stalls on `GetDiskFreeSpaceExW` / SMB reachability checks.
     fn poll_disk_probe(
         &mut self,
         ctx: &Context,
@@ -384,8 +369,6 @@ impl BackupDialogState {
         (None, None, false, None)
     }
 
-    /// Builds a [`BackupRequest`] from the current dialog fields, normalizing quotes and
-    /// forward slashes in UNC network paths (`//server/share` -> `\\server\share`).
     #[must_use]
     pub fn to_request(&self) -> BackupRequest {
         let mode = if self.is_zip {
@@ -414,20 +397,16 @@ impl BackupDialogState {
     }
 }
 
-/// Outcome returned by [`show_backup_dialog`] on each frame.
 pub enum BackupDialogOutcome {
     KeepOpen,
     Cancelled,
     Confirmed(BackupRequest),
-    /// Confirmed backup targeting a host-provided saved remote connection (SSH/SFTP/FTP/S3/SMB).
     ConfirmedRemote {
         request: BackupRequest,
         destination: RemoteDestinationSelection,
     },
 }
 
-/// Renders the Backup modal dialog (directory picker, network share credentials,
-/// live free-space check, Copy vs ZIP + 5 compression levels, and confirmation step).
 pub fn show_backup_dialog(
     ctx: &Context,
     dialog: &mut BackupDialogState,
@@ -438,7 +417,6 @@ pub fn show_backup_dialog(
     show_backup_dialog_with_connector(ctx, dialog, size_unit, palette, pick_folder, None)
 }
 
-/// Renders the Backup modal dialog using an optional custom network connector (for tests/runtime).
 pub fn show_backup_dialog_with_connector(
     ctx: &Context,
     dialog: &mut BackupDialogState,
@@ -458,8 +436,6 @@ pub fn show_backup_dialog_with_connector(
     )
 }
 
-/// Computes the current directory's display name (for the first row of the remote folder tree)
-/// and its parent path (`None` when already at the root).
 fn remote_dir_display_and_parent(remote_path: &str) -> (String, Option<String>) {
     let raw = remote_path.trim();
     if raw.is_empty() || raw == "/" {
@@ -507,9 +483,6 @@ fn remote_dir_display_and_parent(remote_path: &str) -> (String, Option<String>) 
     }
 }
 
-/// Renders the Backup modal dialog honoring [`TroyUiHostConfig`] (optional saved-connection
-/// [`crate::DestinationPickerProvider`], subfolder browser, inline password prompt, Streamer Mode,
-/// and localized [`TroyStrings`]).
 #[allow(clippy::too_many_arguments)]
 pub fn show_backup_dialog_with_host(
     ctx: &Context,
@@ -538,7 +511,6 @@ pub fn show_backup_dialog_with_host(
         .map(|p| p.list_profiles())
         .unwrap_or_default();
 
-    // Poll any in-flight background SMB authentication call.
     if let Some(slot) = &dialog.pending_auth {
         let finished = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(res) = finished {
@@ -579,8 +551,6 @@ pub fn show_backup_dialog_with_host(
         && dest_is_dir == Some(false)
         && !is_unc_dest
     {
-        // Clear missing local saved directory so the user starts cleanly; keep UNC paths so
-        // the user can inspect or authenticate to them.
         dialog.prefilled_from_saved = false;
         dialog.prefilled_dir_missing = true;
         dialog.destination_dir.clear();
@@ -663,7 +633,6 @@ pub fn show_backup_dialog_with_host(
                 matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
                     || c.is_control()
             });
-        // Override local-only free-space error when targeting a saved remote connection.
         validation.error = None;
         if req.sources.is_empty() {
             validation.error = Some("No items staged for backup.".to_string());
@@ -965,7 +934,6 @@ pub fn show_backup_dialog_with_host(
                     );
                 }
 
-                // Auto-load subfolders when profile/path changes (never mid-keystroke while typing).
                 let current_profile_id = dialog.selected_profile_id.clone();
                 if let (Some(picker), Some(ref prof_id)) =
                     (host.destination_picker.as_deref(), &current_profile_id)
@@ -1062,7 +1030,6 @@ pub fn show_backup_dialog_with_host(
                                     ui.spacing_mut().item_spacing.y = 1.0;
                                     let row_w = ui.available_width().max(120.0);
 
-                                    // First row: current directory name; clicking navigates up one level
                                     let (rect, resp) = ui.allocate_exact_size(
                                         vec2(row_w, row_h),
                                         if has_parent {
@@ -1095,7 +1062,6 @@ pub fn show_backup_dialog_with_host(
                                     } else {
                                         folder_amber
                                     };
-                                    // Folder tab + body for current directory
                                     p.rect_filled(
                                         egui::Rect::from_min_max(
                                             ic.min,
@@ -1181,7 +1147,6 @@ pub fn show_backup_dialog_with_host(
                                         let is_last = idx + 1 == total;
                                         let tree_x = rect.left() + 10.0;
                                         let mid_y = rect.center().y;
-                                        // Vertical tree guide line
                                         p.line_segment(
                                             [
                                                 egui::pos2(tree_x, rect.top()),
@@ -1192,7 +1157,6 @@ pub fn show_backup_dialog_with_host(
                                             ],
                                             Stroke::new(1.0, guide_col),
                                         );
-                                        // Horizontal branch tick
                                         p.line_segment(
                                             [
                                                 egui::pos2(tree_x, mid_y),
@@ -1200,7 +1164,6 @@ pub fn show_backup_dialog_with_host(
                                             ],
                                             Stroke::new(1.0, guide_col),
                                         );
-                                        // Painted vector folder icon (SSH Explorer style)
                                         let ic = egui::Rect::from_min_size(
                                             egui::pos2(tree_x + 12.0, mid_y - 6.0),
                                             vec2(14.0, 12.0),
@@ -1210,7 +1173,6 @@ pub fn show_backup_dialog_with_host(
                                         } else {
                                             folder_amber
                                         };
-                                        // Folder tab
                                         p.rect_filled(
                                             egui::Rect::from_min_max(
                                                 ic.min,
@@ -1219,7 +1181,6 @@ pub fn show_backup_dialog_with_host(
                                             CornerRadius::same(1),
                                             icon_col,
                                         );
-                                        // Folder body
                                         p.rect_filled(
                                             egui::Rect::from_min_max(
                                                 egui::pos2(ic.left(), ic.top() + 2.5),
@@ -1228,7 +1189,6 @@ pub fn show_backup_dialog_with_host(
                                             CornerRadius::same(2),
                                             scale_alpha(icon_col, 0.88),
                                         );
-                                        // Folder name (clipped cleanly before right chevron)
                                         let text_left = ic.right() + 7.0;
                                         let text_rect = egui::Rect::from_min_max(
                                             egui::pos2(text_left, rect.top()),
@@ -1242,7 +1202,6 @@ pub fn show_backup_dialog_with_host(
                                             egui::FontId::proportional(12.5),
                                             if resp.hovered() { primary } else { scale_alpha(primary, 0.92) },
                                         );
-                                        // Subtle right chevron
                                         p.text(
                                             egui::pos2(rect.right() - 8.0, mid_y),
                                             egui::Align2::RIGHT_CENTER,
@@ -1262,7 +1221,6 @@ pub fn show_backup_dialog_with_host(
                     }
                 }
             } else {
-            // Destination directory (local drive or UNC network share) + system folder picker
             ui.label(RichText::new(s.dest_folder_label().as_ref()).color(muted));
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width().max(1.0), 28.0),
@@ -1294,7 +1252,6 @@ pub fn show_backup_dialog_with_host(
             },
             );
 
-            // Optional / auto-expanded network share credentials section
             if is_unc_dest || dialog.use_credentials || auth_required.is_some() {
                 ui.add_space(4.0);
                 ui.add_enabled(
@@ -1459,9 +1416,8 @@ pub fn show_backup_dialog_with_host(
                 }
             }
 
-            } // end local/UNC vs saved-connection branch
+            }
 
-            // Live free-space readout
             ui.add_space(4.0);
             if let Some(avail) = validation.available_bytes {
                 let avail_str = format_size(avail, size_unit);
@@ -1655,7 +1611,6 @@ pub fn show_backup_dialog_with_host(
                 });
             });
         } else {
-            // Step 2: Explicit confirmation summary
             ScrollArea::vertical()
                 .id_salt("backup_confirm_body_scroll")
                 .max_height(body_max_h)
@@ -1799,7 +1754,6 @@ pub fn show_backup_dialog_with_host(
     outcome
 }
 
-/// User action emitted by [`show_task_queue_overlay`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskQueueAction {
     Pause(u64),
@@ -1812,7 +1766,6 @@ pub enum TaskQueueAction {
     DismissCompleted,
 }
 
-/// Outcome of the modal confirmation dialog shown when clicking `Cancel All`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CancelAllConfirmOutcome {
     KeepOpen,
@@ -1820,8 +1773,6 @@ pub enum CancelAllConfirmOutcome {
     ConfirmCancelAll,
 }
 
-/// Renders the modal confirmation dialog pausing all tasks until the user decides
-/// whether to cancel all active tasks or continue running them.
 pub fn show_cancel_all_confirm_dialog(
     ctx: &Context,
     active_count: usize,
@@ -1830,7 +1781,6 @@ pub fn show_cancel_all_confirm_dialog(
     show_cancel_all_confirm_dialog_with_strings(ctx, active_count, palette, &DefaultEnglishStrings)
 }
 
-/// Renders the Cancel All Tasks confirmation modal using localized [`TroyStrings`].
 pub fn show_cancel_all_confirm_dialog_with_strings(
     ctx: &Context,
     active_count: usize,
@@ -1914,8 +1864,6 @@ pub fn show_cancel_all_confirm_dialog_with_strings(
     outcome
 }
 
-/// Formats transfer byte progress with higher decimal resolution for MB/GB+ totals
-/// so multi-gigabyte copy/archive counters visibly advance on every frame.
 #[must_use]
 fn format_progress_size(bytes: u64, unit: SizeUnit) -> String {
     let base = unit.base();
@@ -1940,7 +1888,6 @@ fn format_progress_size(bytes: u64, unit: SizeUnit) -> String {
     }
 }
 
-/// Formats seconds into human-readable ETA (e.g. `~12s`, `~3m 20s`, `~1h 05m`).
 #[must_use]
 pub fn format_eta(eta_secs: Option<f64>) -> String {
     let Some(secs) = eta_secs else {
@@ -1966,10 +1913,6 @@ pub fn format_eta(eta_secs: Option<f64>) -> String {
     format!("~{hrs}h {rem_m:02}m")
 }
 
-/// Renders the bottom-right asynchronous Task Queue progress panel with:
-/// - aggregate totals & ETA across all tasks,
-/// - per-task cards with dual-layer progress bar (soft thick overall bar + vivid thin per-file bar),
-/// - extended error diagnosis + remediation + Retry / Skip / Pause / Resume / Cancel controls.
 pub fn show_task_queue_overlay(
     ctx: &Context,
     snapshot: &TaskQueueSnapshot,
@@ -1989,8 +1932,6 @@ pub fn show_task_queue_overlay(
     )
 }
 
-/// Renders the movable, static-width Task Queue overlay, persisting its screen position
-/// and falling back to the default bottom-right corner if the saved position is off-screen.
 pub fn show_task_queue_overlay_positioned(
     ctx: &Context,
     snapshot: &TaskQueueSnapshot,
@@ -2010,7 +1951,6 @@ pub fn show_task_queue_overlay_positioned(
     )
 }
 
-/// Renders the movable Task Queue overlay using localized [`TroyStrings`].
 pub fn show_task_queue_overlay_positioned_with_strings(
     ctx: &Context,
     snapshot: &TaskQueueSnapshot,
@@ -2081,7 +2021,6 @@ pub fn show_task_queue_overlay_positioned_with_strings(
                     ui.set_min_width(panel_width);
                     ui.set_max_width(panel_width);
 
-                    // Aggregate header
                     let agg = &snapshot.aggregate;
                     ui.horizontal(|ui| {
                         let status_text = if agg.errored_count > 0 {
@@ -2115,7 +2054,30 @@ pub fn show_task_queue_overlay_positioned_with_strings(
                             {
                                 actions.push(TaskQueueAction::RequestCancelAll);
                             }
-                            if snapshot.tasks.iter().any(|t| t.status.is_terminal())
+                            let all_completed_ok = !has_active
+                                && agg.errored_count == 0
+                                && !snapshot.tasks.is_empty()
+                                && snapshot
+                                    .tasks
+                                    .iter()
+                                    .all(|t| matches!(t.status, troy_platform::TaskStatus::Completed));
+                            if all_completed_ok {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(strings.done_close_button().as_ref())
+                                                .small()
+                                                .strong()
+                                                .color(ok_col),
+                                        )
+                                        .fill(scale_alpha(ok_col, 0.18))
+                                        .stroke(Stroke::new(1.0, scale_alpha(ok_col, 0.7))),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(TaskQueueAction::DismissCompleted);
+                                }
+                            } else if snapshot.tasks.iter().any(|t| t.status.is_terminal())
                                 && ui
                                     .small_button(strings.clear_done_button().as_ref())
                                     .clicked()
@@ -2125,7 +2087,6 @@ pub fn show_task_queue_overlay_positioned_with_strings(
                         });
                     });
 
-                    // Aggregate totals & ETA bar
                     if agg.total_bytes > 0 {
                         let agg_pct = agg.overall_fraction() * 100.0;
                         let speed_str = if agg.speed_bytes_per_sec > 1.0 {
@@ -2253,7 +2214,6 @@ pub fn show_task_queue_overlay_positioned_with_strings(
                                         },
                                     );
 
-                                    // Current file & progress metrics (single truncated line so height never jumps)
                                     if matches!(task.status, TaskStatus::Cancelled) {
                                         ui.horizontal(|ui| {
                                             ui.label(
@@ -2386,7 +2346,6 @@ pub fn show_task_queue_overlay_positioned_with_strings(
                                         .truncate(),
                                     );
 
-                                    // Extended Error & Recovery panel
                                     if let TaskStatus::PausedWithError(detail) = &task.status {
                                         ui.add_space(4.0);
                                         egui::Frame::NONE
@@ -2474,8 +2433,6 @@ pub fn show_task_queue_overlay_positioned_with_strings(
     actions
 }
 
-/// Builds a fixed-size red [`egui::text::LayoutJob`] with a smooth left-to-right sheen
-/// sweeping across the label once every 2 seconds, without changing font size or layout bounds.
 fn red_sheen_text_job(
     ctx: &Context,
     ui: &Ui,
@@ -2537,12 +2494,6 @@ fn red_sheen_text_job(
     job
 }
 
-/// Paints the custom dual-layer progress bar:
-/// - Standard streaming mode (`ram_batch = false`):
-///   soft wide translucent fill for overall task progress + narrow bright bottom strip for current file.
-/// - RAM-batch mode (`ram_batch = true`):
-///   soft wide translucent fill (`wide_frac`) shows reading into RAM ahead, while a prominent
-///   vivid blue bar (`chase_frac`) chases and catches up as bytes are written to disk.
 #[allow(clippy::too_many_arguments)]
 fn paint_dual_progress_bar(
     ui: &mut Ui,
@@ -2558,21 +2509,18 @@ fn paint_dual_progress_bar(
     let p = ui.painter();
     let rounding = (height * 0.35).min(5.0);
 
-    // Base track
     p.rect_filled(
         rect,
         rounding,
         scale_alpha(to_color32(palette.text_primary), 0.08),
     );
 
-    // Wide soft translucent layer (overall progress in streaming mode, or RAM Read progress in batch mode)
     let wide_w = (rect.width() * wide_frac.clamp(0.0, 1.0)).max(0.0);
     if wide_w > 0.5 {
         let wide_rect = Rect::from_min_size(rect.min, vec2(wide_w, rect.height()));
         p.rect_filled(wide_rect, rounding, scale_alpha(accent, if ram_batch { 0.28 } else { 0.32 }));
     }
 
-    // Vivid blue chasing bar: prominent write progress in RAM-batch mode, or thin per-file strip in streaming mode
     let chase_w = (rect.width() * chase_frac.clamp(0.0, 1.0)).max(0.0);
     if chase_w > 0.5 {
         let strip_h = if ram_batch {

@@ -1,6 +1,3 @@
-//! 1-pass vertex-colored sunburst renderer with cached base mesh,
-//! hover lift/spotlight overlay, and all "Zero-Waste Motion" animations.
-
 use crate::map_key::{HoveredLegendState, LegendGroup};
 use crate::selection;
 use crate::strings::{DefaultEnglishStrings, TroyStrings};
@@ -19,7 +16,6 @@ use troy_sunburst::{
 
 use crate::theme::{gauge_color, paint_ambient_glow, scale_alpha, theme_hash, to_color32};
 
-/// User interaction emitted by [`SunburstRenderer::show`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum SunburstAction {
     Hover(Option<NodeId>),
@@ -72,10 +68,6 @@ struct LensAnchor {
     node_id: NodeId,
 }
 
-/// Stateful sunburst renderer caching static wedge geometry and reusing mesh buffers.
-///
-/// Hover states are drawn strictly as a lightweight overlay (`+4..6 px` radial lift,
-/// luminescent `rim_color`, and Lineage Spotlight dimming) without rebuilding the base mesh.
 pub struct SunburstRenderer {
     pub layout_cache: LayoutCache,
     pub config: SunburstConfig,
@@ -110,7 +102,6 @@ impl Default for SunburstRenderer {
 }
 
 impl SunburstRenderer {
-    /// Creates a new renderer with empty reusable mesh buffers.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -145,37 +136,31 @@ impl SunburstRenderer {
         }
     }
 
-    /// Number of times the static base mesh has been tessellated.
     #[must_use]
     pub const fn base_mesh_builds(&self) -> u64 {
         self.base_mesh_builds
     }
 
-    /// Number of times the lightweight hover/animation overlay has been drawn.
     #[must_use]
     pub const fn overlay_draws(&self) -> u64 {
         self.overlay_draws
     }
 
-    /// Current interactive zoom scale (`1.0` = default fit).
     #[must_use]
     pub const fn zoom_scale(&self) -> f32 {
         self.zoom_scale
     }
 
-    /// Current interactive pan offset in logical pixels (`Vec2::ZERO` = centered).
     #[must_use]
     pub const fn pan_offset(&self) -> egui::Vec2 {
         self.pan_offset
     }
 
-    /// Returns `true` when the diagram is currently zoomed or panned away from its default fit.
     #[must_use]
     pub fn is_zoomed_or_panned(&self) -> bool {
         (self.zoom_scale - 1.0).abs() > 1e-3 || self.pan_offset.length() > 0.5
     }
 
-    /// Resets interactive zoom and pan back to the default centered `1.0x` fit.
     pub fn reset_zoom(&mut self) {
         if self.is_zoomed_or_panned() || self.panning {
             self.zoom_scale = 1.0;
@@ -224,7 +209,6 @@ impl SunburstRenderer {
         }
     }
 
-    /// Renders the sunburst diagram inside the current `ui` region and returns actions.
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -289,8 +273,6 @@ impl SunburstRenderer {
             .any(|r| (motion.blossom_ring_progress(r as usize) - 1.).abs() > 0.001);
         let moving = blossoming || zooming;
 
-        // Interactive sunburst zoom (Ctrl+Plus / Ctrl+Minus / Ctrl+0 / Ctrl+MouseWheel)
-        // and zero-lag active pan continuation before computing this frame's layout.
         if !zooming {
             if !ui.ctx().egui_wants_keyboard_input() {
                 let (kb_in, kb_out, kb_reset) = ui.input_mut(|i| {
@@ -380,8 +362,6 @@ impl SunburstRenderer {
         let max_radius = (base_max_radius * self.zoom_scale).max(16.);
         let center_pos = base_center + self.pan_offset;
 
-        // Layout is independent of transition progress. Reuse sector angles,
-        // colors and hit-test geometry for the whole animation.
         let key = GeometryCacheKey {
             tree_revision: state.tree_revision,
             root_id: state.current_root,
@@ -413,7 +393,6 @@ impl SunburstRenderer {
                 cfg,
                 state.filtered_bytes.as_deref(),
             );
-            // Use the available space even when there are fewer than six levels.
             let hub = layout.inner_radius;
             let extent = layout
                 .sectors
@@ -502,12 +481,10 @@ impl SunburstRenderer {
                     fill,
                 );
             }
-            // Rebuild once at the exact final geometry, then keep the mesh until navigation or resize.
             self.base_mesh_key = (!moving).then_some(key);
             self.base_mesh_builds += 1;
         }
 
-        // 2. Adaptive 1-pass ambient glow beneath the diagram (disabled in Eco mode).
         if state.clock.preset() != MotionPreset::Eco {
             let glow_tint = if is_admin {
                 Color32::from_rgba_unmultiplied(124, 58, 237, 42)
@@ -544,12 +521,10 @@ impl SunburstRenderer {
             paint_ambient_glow(&painter, center_pos, max_radius * 1.18, glow_tint);
         }
 
-        // 3. Draw cached base mesh in 1 pass.
         if !self.base_mesh.is_empty() {
             painter.add(Shape::mesh(self.base_mesh.clone()));
         }
 
-        // Top-left Owner multi-filter panel positioned directly above the map legend.
         let mut legend_area = area;
         if !compact {
             let max_right = (center_pos.x - max_radius - 6.0).max(area.left() + legend_col_w);
@@ -580,7 +555,6 @@ impl SunburstRenderer {
             }
         }
 
-        // Top-right Volume capacity badge (total space + remaining free space) above the donut.
         let mut volume_panel_rect: Option<Rect> = None;
         if let Some((vol_total, vol_free)) = resolve_volume_capacity(state, tree) {
             let card_w = 184.0_f32.min((area.width() * 0.28).max(136.0));
@@ -678,7 +652,6 @@ impl SunburstRenderer {
             );
         }
 
-        // 4. Lightweight overlay mesh: Lineage Spotlight dimming, hover lift, rim, collapse, ghosts.
         self.overlay_mesh.clear();
         if state.hovered_node.is_some() || motion.hub_crossfade() <= 0.001 || moving {
             self.last_focus = state.hovered_node;
@@ -690,7 +663,6 @@ impl SunburstRenderer {
         let selected_sector_idx = state
             .selected_node
             .and_then(|id| layout.sectors.iter().position(|s| s.node_id == Some(id)));
-        // Drawn magnified/lifted sectors in back-to-front draw order for accurate pointer hit-testing.
         let mut lifted_hits: Vec<(usize, SunburstSector, f32)> = Vec::new();
         let mut rims: Vec<(SunburstSector, f32, Color32)> = Vec::new();
 
@@ -700,9 +672,6 @@ impl SunburstRenderer {
                 || motion.sector_lifts().next().is_some()
                 || self.map_key.is_highlighting())
         {
-            // Outgoing sectors lose height at the same time the incoming one grows.
-            // Narrow sectors magnify ~2x angularly + radially with a smooth lens wave,
-            // while immediate neighbors on the same ring gently ripple and slide aside.
             let mut sources: Vec<(usize, &SunburstSector, f32, bool)> = motion
                 .sector_lifts()
                 .filter_map(|(index, height)| {
@@ -730,9 +699,6 @@ impl SunburstRenderer {
                 }
             }
 
-            // Maintain a stable magnification lens anchor so moving the pointer from a
-            // magnified parent onto any of its magnified subsectors keeps the entire cone
-            // locked in magnified coordinates instead of snapping back to the base donut.
             let prev_anchor_id = self
                 .lens_anchor
                 .filter(|a| {
@@ -781,9 +747,6 @@ impl SunburstRenderer {
                     node_id,
                 });
             let active_lens_idx = lens_idx.filter(|_| lens_strength > 0.002);
-            // If the lens just advanced from a wide settling ancestor into a subsector,
-            // carry the ancestor's remaining lift so the subsector and its children glide
-            // seamlessly without dipping back toward the base donut.
             let lens_outgoing_anc: Option<(&SunburstSector, f32)> =
                 active_lens_idx.and_then(|p_idx| {
                     let p_sec = &layout.sectors[p_idx];
@@ -817,8 +780,6 @@ impl SunburstRenderer {
             });
 
             let dock_neighbors = state.clock.preset() == MotionPreset::FullMotion;
-            // (sec_idx, transformed_sector, lift_px, alpha_strength, tier, shadow_mul, rim_alpha, dim_on_lifted)
-            // tier: 0 = neighbor, 1 = descendant / lens cone, 2 = active primary
             type LiftedSectorEntry = (usize, SunburstSector, f32, f32, u8, f32, f32, f32);
             let mut lifted: Vec<LiftedSectorEntry> = Vec::new();
 
@@ -859,9 +820,6 @@ impl SunburstRenderer {
                                 best_descendant = Some((source, strength));
                             }
                         }
-                        // When a lens anchor holds a magnified cone open while a subsector is
-                        // hovered, keep the anchor's ring neighbors smoothly pushed aside rather
-                        // than pushing neighbors from the base-donut position of the subsector.
                         let skip_neighbor_from_subsector = active_lens_idx.is_some_and(|p_idx| {
                             src_idx != p_idx && is_descendant_sector(&layout.sectors[p_idx], source)
                         });
@@ -1117,8 +1075,6 @@ impl SunburstRenderer {
                 }
             }
 
-            // Draw neighbors first, then lens cone / descendants, and the active magnified
-            // sector last on top so expanded wedges cleanly overlap neighbors.
             lifted.sort_by(|a, b| a.4.cmp(&b.4).then_with(|| a.3.total_cmp(&b.3)));
 
             let shadow_alpha_base = if palette.is_dark { 0.30 } else { 0.16 };
@@ -1203,7 +1159,6 @@ impl SunburstRenderer {
         self.last_lifted_key = Some(key);
         self.last_lifted_hits.clone_from(&lifted_hits);
 
-        // Post-Delete Collapse ghost arcs shrinking Δθ → 0°
         for collapse in state.clock.motion.collapses().iter().flatten() {
             let span = collapse.current_span();
             if span > 0.005 {
@@ -1224,7 +1179,6 @@ impl SunburstRenderer {
             }
         }
 
-        // Gravitational Arc ghost petals (pool ≤ 4)
         for petal in state.clock.motion.ghost_petals().iter().flatten() {
             let pos = petal.current_pos();
             let radius = 10.0 * petal.current_scale();
@@ -1232,8 +1186,6 @@ impl SunburstRenderer {
             painter.circle_filled(Pos2::new(pos.x, pos.y), radius, color);
         }
 
-        // The legend dims symbols along with their wedges. During normal hover,
-        // draw symbols on top so they follow their sector's spring.
         let highlight = self.map_key.is_highlighting();
         if !moving && highlight {
             self.map_key.paint_symbols(&painter, center_pos, state);
@@ -1248,7 +1200,6 @@ impl SunburstRenderer {
             self.map_key.paint_symbols(&painter, center_pos, state);
         }
 
-        // Bottom-right compact Zoom badge when zoomed or panned (click to reset to 100%).
         let zoomed_or_panned =
             (self.zoom_scale - 1.0).abs() > 1e-3 || self.pan_offset.length() > 0.5;
         let mut pending_reset_zoom = false;
@@ -1287,7 +1238,6 @@ impl SunburstRenderer {
             }
         }
 
-        // Drop stale context menu when navigating, rescanning, or pressing Escape.
         if let Some(menu) = self.context_menu {
             let target_valid = match menu.target {
                 ContextMenuTarget::Sector { node_id, .. } => tree
@@ -1303,8 +1253,6 @@ impl SunburstRenderer {
             }
         }
 
-        // Compute live pointer hit before painting the under-donut readout bar
-        // so the explicit folder/file & name label updates on the exact same frame.
         let pointer_pos = response
             .hover_pos()
             .or_else(|| response.interact_pointer_pos())
@@ -1317,7 +1265,6 @@ impl SunburstRenderer {
         let live_hit =
             pointer_pos.map(|pos| hit_test_with_lifted(pos, center_pos, layout, &lifted_hits));
 
-        // Clicking anywhere on the sunburst canvas outside the legend unpins an active legend selection.
         if response.clicked()
             && !self.map_key.pointer_over_legend()
             && !zoom_badge_rect.is_some_and(|r| {
@@ -1329,8 +1276,6 @@ impl SunburstRenderer {
             self.map_key.clear_pinned();
         }
 
-        // When a legend category is hovered or pinned (and pointer is not over a concrete sector),
-        // compute exact matching bytes & count under `current_root` so empty categories show `0 B`.
         let active_legend_summary = self
             .map_key
             .active_group()
@@ -1347,7 +1292,6 @@ impl SunburstRenderer {
         };
         paint_hover_readout(ui, hover_rect, &readout, palette);
 
-        // The hub shows size and share. Keep the full path directly beneath the rings.
         paint_center_hub(
             ui,
             &painter,
@@ -1373,8 +1317,6 @@ impl SunburstRenderer {
         });
         let released = response.drag_stopped_by(primary);
 
-        // Start mouse panning when dragging with middle button, or primary button while
-        // zoomed/panned, or primary button starting on empty space / center hub.
         let origin_over_overlay = origin.is_some_and(|p| {
             self.map_key.pointer_over_legend()
                 || owner_panel_rect.is_some_and(|r| r.contains(p))
@@ -1539,7 +1481,6 @@ impl SunburstRenderer {
             return actions;
         }
 
-        // 6. Interactive hit-testing (hover, click, right-click, drag).
         let mut opened_ctx_menu_this_frame = false;
         let menu_open_before_input = self.context_menu.is_some();
         if !menu_open_before_input {
@@ -1608,9 +1549,6 @@ impl SunburstRenderer {
                                     }
                                     SectorKind::Folder | SectorKind::HiddenSpace => {
                                         if let Some(id) = sec.node_id {
-                                            // Under an active owner filter, never drill into a leaf
-                                            // folder/restricted node that has zero visible children
-                                            // (select it instead so its filtered bytes stay visible).
                                             if !state.is_owner_filter_active()
                                                 || state.has_visible_children(id)
                                             {
@@ -1709,10 +1647,8 @@ impl SunburstRenderer {
                     }
                 }
             } else if !response.hovered() && state.hovered_node.is_some() {
-                // Keep hover when driven from Sidebar; do not clear here.
             }
         } else if response.secondary_clicked() {
-            // Re-target or close an already-open context menu on another right-click.
             if let (Some(pos), Some(hit)) = (pointer_pos, live_hit) {
                 match hit {
                     HitResult::Sector(idx) => {
@@ -1759,7 +1695,6 @@ impl SunburstRenderer {
             }
         }
 
-        // 7. Right-click context menu (Add/Remove Collector + navigation/file actions + Reset Zoom).
         if let Some(menu) = self.context_menu {
             let mut reset_zoom_requested = false;
             let keep_open = show_sector_context_menu(
@@ -1793,8 +1728,6 @@ impl SunburstRenderer {
     }
 }
 
-/// Track an unwrapped angle so a sweep can cross twelve o'clock in either direction.
-/// The original ring stays locked even if the pointer drifts radially.
 struct Sweep {
     key: GeometryCacheKey,
     origin: NodeId,
@@ -1846,7 +1779,6 @@ enum SectorFill<'a> {
     Surface {
         crosshatch: bool,
     },
-    /// Radial proportional category bands (inner → outer in legend order) with 45° folder cross-hatching.
     RadialBands {
         bands: &'a [(f32, Color32)],
         crosshatch: bool,
@@ -1855,7 +1787,6 @@ enum SectorFill<'a> {
 }
 
 impl SectorFill<'_> {
-    /// Folders use fine 45° cross-hatching over flat color; files stay a clean flat fill.
     fn from_sector(sector: &SunburstSector) -> Self {
         Self::Surface {
             crosshatch: sector.kind == SectorKind::Folder,
@@ -1863,8 +1794,6 @@ impl SectorFill<'_> {
     }
 }
 
-/// Computes normalized radial `(share, color)` bands in exact legend order (inner → outer)
-/// plus a matching luminescent `rim_color` for a folder sector based on its file composition.
 fn folder_radial_bands(
     shares: &[f32; 8],
     ring: u8,
@@ -2042,8 +1971,6 @@ fn tessellate_arc_strip_aa(
 
     let segs = ((span / TAU) * 180.0).ceil().clamp(2.0, 180.0) as usize;
     let base_idx = mesh.vertices.len() as u32;
-    // A transparent fringe blends exposed circular and radial edges into the canvas,
-    // while internal seams between adjacent radial bands stay 100% solid.
     let aa_r = 0.55_f32.min((outer_r - inner_r) * 0.45);
     let aa_in = if aa_inner { aa_r } else { 0.0 };
     let aa_out = if aa_outer { aa_r } else { 0.0 };
@@ -2060,8 +1987,6 @@ fn tessellate_arc_strip_aa(
             start_angle + da + (i - 1) as f32 / segs as f32 * (span - 2. * da)
         };
         let dir = egui::Vec2::angled(angle);
-        // Folders map screen-space coordinates onto the seamless 45° cross-hatch tile;
-        // files and overlays sample uv = (0, 0) (pure white diamond center).
         let rows = [
             if aa_inner {
                 (inner_r - aa_in, Color32::TRANSPARENT)
@@ -2240,24 +2165,14 @@ fn paint_center_hub(
     }
 }
 
-/// Minimum comfortable arc length (px) a razor-thin magnified sector reaches (capped at 3x).
 const DOCK_MIN_ARC_PX: f32 = 14.0;
-/// Sectors up to this resting arc length (px) get full ~2x angular magnification.
 const DOCK_FULL_MAG_ARC_PX: f32 = 40.0;
-/// Sectors at or above this resting arc length (px) keep their original angular span.
 const DOCK_TAPER_END_ARC_PX: f32 = 96.0;
-/// Target angular magnification factor for narrow sectors (~2x radial lens feel).
 const DOCK_ANGULAR_SCALE: f32 = 2.0;
-/// Additional outward radial growth (px) for narrow sectors (fits inside the 18 px viewport margin).
 const DOCK_NARROW_RADIAL_BOOST_PX: f32 = 9.0;
-/// Subtle inward radial expansion (px) so narrow wedges swell cleanly in both directions.
 const DOCK_NARROW_INNER_PULL_PX: f32 = 2.5;
-/// Arc distance (px along the ring) over which the radial lens neighbor wave decays.
 const DOCK_NEIGHBOR_RADIUS_PX: f32 = 72.0;
 
-/// Returns a smooth `[0.0, 1.0]` weight indicating how narrow `sector` is:
-/// `1.0` for narrow sectors (`arc_px <= DOCK_FULL_MAG_ARC_PX`) tapering smoothly
-/// down to `0.0` for wide sectors (`arc_px >= DOCK_TAPER_END_ARC_PX`).
 fn narrow_sector_factor(sector: &SunburstSector) -> f32 {
     let arc_px = sector.angular_span() * sector.mid_radius().max(1.0);
     if arc_px <= DOCK_FULL_MAG_ARC_PX {
@@ -2270,7 +2185,6 @@ fn narrow_sector_factor(sector: &SunburstSector) -> f32 {
     }
 }
 
-/// Extra angular span (radians) added when `sector` is magnified at `strength ∈ [0, 1]`.
 fn dock_extra_angular_span(sector: &SunburstSector, strength: f32) -> f32 {
     let span = sector.angular_span();
     if span <= 1e-5 || strength <= 0.0 {
@@ -2290,12 +2204,10 @@ fn dock_extra_angular_span(sector: &SunburstSector, strength: f32) -> f32 {
     (target_span - span).max(0.0) * strength.clamp(0.0, 1.0)
 }
 
-/// Shortest signed angular offset from `from` to `to` in `[-π, π)`.
 fn signed_angle_delta(from: f32, to: f32) -> f32 {
     (to - from + std::f32::consts::PI).rem_euclid(TAU) - std::f32::consts::PI
 }
 
-/// C¹ raised-cosine radial lens bell curve over `distance_px ∈ [0, DOCK_NEIGHBOR_RADIUS_PX]`.
 fn dock_bell_influence(distance_px: f32) -> f32 {
     if distance_px >= DOCK_NEIGHBOR_RADIUS_PX {
         return 0.0;
@@ -2304,7 +2216,6 @@ fn dock_bell_influence(distance_px: f32) -> f32 {
     0.5 - 0.5 * (u * std::f32::consts::PI).cos()
 }
 
-/// Computes the radial-lens magnified geometry `(sector, lift_px)` for a focused sector.
 fn dock_magnify_sector(
     mut sector: SunburstSector,
     hub_inner_radius: f32,
@@ -2324,7 +2235,6 @@ fn dock_magnify_sector(
     (sector, lift)
 }
 
-/// Returns `true` when `candidate` lies on a deeper ring strictly beneath `ancestor`'s angular span.
 fn is_descendant_sector(ancestor: &SunburstSector, candidate: &SunburstSector) -> bool {
     if candidate.ring <= ancestor.ring {
         return false;
@@ -2333,13 +2243,6 @@ fn is_descendant_sector(ancestor: &SunburstSector, candidate: &SunburstSector) -
     mid > ancestor.start_angle && mid < ancestor.end_angle
 }
 
-/// Resolves which sector anchors the radial-lens magnification cone.
-///
-/// Once a narrow sector magnifies and fans out its subsectors, moving the pointer onto any
-/// of those subsectors keeps the anchor locked so every subsector retains its exact magnified
-/// coordinates instead of snapping back to the base donut. When an anchor had no angular
-/// magnification (a wide sector), the anchor advances into the hovered subsector so narrow
-/// subsectors can magnify around the cursor.
 fn resolve_lens_anchor(
     prev_anchor: Option<NodeId>,
     active_node: Option<NodeId>,
@@ -2372,7 +2275,6 @@ fn resolve_lens_anchor(
     }
 }
 
-/// Linearly blends a lifted sector's polar geometry and lift toward `target` by `t ∈ [0, 1]`.
 fn lerp_lifted_sector(
     sec: &mut SunburstSector,
     lift: &mut f32,
@@ -2388,8 +2290,6 @@ fn lerp_lifted_sector(
     *lift += (target_lift - *lift) * t;
 }
 
-/// Transforms a descendant sector so it lifts, fans out angularly in lockstep with a
-/// magnified ancestor, and stays seamlessly aligned outside the ancestor's outer edge.
 fn dock_magnify_descendant(
     mut sector: SunburstSector,
     source: &SunburstSector,
@@ -2411,7 +2311,6 @@ fn dock_magnify_descendant(
     (sector, lift)
 }
 
-/// Computes the gentle radial-lens neighbor wave geometry (sliding aside + subtle swell).
 fn dock_magnify_neighbor(
     mut sector: SunburstSector,
     hub_inner_radius: f32,
@@ -2432,7 +2331,6 @@ fn dock_magnify_neighbor(
     (sector, lift)
 }
 
-/// Checks whether `pos` lies inside a lifted/magnified wedge (wrapping across `0 / 2π`).
 fn point_in_lifted_sector(pos: Pos2, center: Pos2, sector: &SunburstSector, lift_px: f32) -> bool {
     let d = pos - center;
     let r = d.length();
@@ -2453,8 +2351,6 @@ fn point_in_lifted_sector(pos: Pos2, center: Pos2, sector: &SunburstSector, lift
     delta <= span + 1e-4
 }
 
-/// Hit-tests `pos` against drawn magnified/lifted sectors first (topmost first: primary,
-/// then descendants, then neighbors), falling back to the resting `layout`.
 fn hit_test_with_lifted(
     pos: Pos2,
     center: Pos2,
@@ -2469,8 +2365,6 @@ fn hit_test_with_lifted(
     layout.hit_test(Point2::new(pos.x, pos.y))
 }
 
-/// Explicit live readout displayed directly underneath the sunburst donut so the user
-/// always sees whether the pointer targets a folder, file, or special sector, plus its full path.
 #[derive(Clone)]
 struct HoverReadout {
     badge: String,
@@ -2749,8 +2643,6 @@ fn resolve_hover_readout(
     root_readout
 }
 
-/// Fits a full filesystem path into `max_width` using middle-ellipsis so both the
-/// root/drive prefix and the final folder or file name remain legible.
 fn fit_middle_path(p: &Painter, path: &str, font: &FontId, color: Color32, max_width: f32) -> String {
     if p.layout_no_wrap(path.to_owned(), font.clone(), color).size().x <= max_width {
         return path.to_owned();
@@ -2760,8 +2652,6 @@ fn fit_middle_path(p: &Painter, path: &str, font: &FontId, color: Color32, max_w
     if chars.len() <= 5 {
         return path.to_owned();
     }
-    // Preserve a short root prefix (e.g. `C:\` or `/`) and keep as much of the
-    // trailing path (including the complete leaf filename) as fits.
     let prefix_len = path
         .find(sep)
         .map_or(0, |idx| path[..=idx].chars().count().min(12));
@@ -2932,15 +2822,12 @@ fn path_matches_volume_mount(target_norm: &str, mount_norm: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('\\'))
 }
 
-/// Clamps the sunburst pan offset so the diagram can never be dragged completely off-screen.
 fn clamp_pan_offset(offset: egui::Vec2, radius: f32, area_size: egui::Vec2) -> egui::Vec2 {
     let max_x = (radius + area_size.x * 0.35).max(80.0);
     let max_y = (radius + area_size.y * 0.35).max(80.0);
     vec2(offset.x.clamp(-max_x, max_x), offset.y.clamp(-max_y, max_y))
 }
 
-/// Returns `true` when `sector` matches `group` for legend highlighting, including
-/// folders and `…smaller objects…` groups whose subtrees contain matching file categories.
 fn sector_matches_legend_group(
     group: LegendGroup,
     sector: &SunburstSector,
@@ -3020,8 +2907,6 @@ fn smaller_group_has_match(
         if eff == 0 && filtering {
             return false;
         }
-        // Only check children that were actually folded into the SmallerObjects wedge
-        // (i.e. not rendered as their own standalone sector on `ring`).
         let is_standalone = layout
             .sectors
             .iter()
@@ -3048,10 +2933,6 @@ fn smaller_group_has_match(
     })
 }
 
-/// Computes normalized per-category byte proportions `[f32; 8]` (in
-/// [`crate::map_key::ALL_FILE_CATEGORIES`] legend order) for every visible directory under
-/// `root_id` (up to `max_cache_depth` levels), together with `[bool; 8]` indicating which
-/// file categories exist at least once under `root_id`, in a single O(N) iterative pass.
 pub(crate) fn compute_folder_category_shares_and_presence(
     state: &AppState,
     tree: &ScanTree,
@@ -3153,7 +3034,6 @@ pub(crate) fn compute_folder_category_shares_and_presence(
     (out, present)
 }
 
-/// Convenience wrapper returning only per-directory category shares.
 pub(crate) fn compute_folder_category_shares(
     state: &AppState,
     tree: &ScanTree,
@@ -3163,11 +3043,8 @@ pub(crate) fn compute_folder_category_shares(
     compute_folder_category_shares_and_presence(state, tree, root_id, max_cache_depth).0
 }
 
-/// Returns the dominant [`troy_model::FileCategory`] for `folder_id` (used in tests/helpers).
 
 
-/// Computes `(total_bytes, item_count)` matching `group` inside `state.current_root`
-/// (honoring active owner filtering and avoiding double-counting nested folders).
 pub(crate) fn legend_group_summary(
     state: &AppState,
     tree: &ScanTree,
@@ -3178,8 +3055,6 @@ pub(crate) fn legend_group_summary(
         LegendGroup::Folders => {
             let mut total_bytes = 0u64;
             let mut folder_count = 0u64;
-            // Sum direct non-removed child folders to avoid double-counting nested subtrees,
-            // while counting all visible folders under `current_root`.
             let mut stack: Vec<(NodeId, bool)> = tree
                 .children(state.current_root)
                 .map(|c| (c, true))
@@ -3296,10 +3171,6 @@ fn readout_for_legend_group(
     }
 }
 
-/// Resolves `(total_bytes, free_bytes)` for the currently scanned volume or folder.
-///
-/// Prefers live volume stats stored directly on [`ScanTree`], falling back to the
-/// longest-prefix matching entry in [`AppState::volumes`] when `tree.volume_total_bytes == 0`.
 pub(crate) fn resolve_volume_capacity(state: &AppState, tree: &ScanTree) -> Option<(u64, u64)> {
     if tree.volume_total_bytes > 0 {
         let free = tree

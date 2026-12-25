@@ -1,6 +1,3 @@
-//! Top toolbar (Overview, Back/Forward, pill-breadcrumbs, Rescan, toggles, Admin badge),
-//! Quick Preview modal, Toast notifications, and ErrorBanner.
-
 use std::path::PathBuf;
 
 use egui::{Align, Context, CornerRadius, Layout, RichText, ScrollArea, Stroke, Ui, Window};
@@ -14,14 +11,11 @@ use crate::theme::{scale_alpha, to_color32};
 use crate::widgets::{button, centered_line, icon_button, line, measure_button_width, title, Icon, Kind};
 use egui::{pos2, vec2, Rect, Sense};
 
-/// User action emitted by toolbar, Quick Preview, toast, or error banner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChromeAction {
     ReturnToOverview,
     StepUp,
-    /// Embedded-mode action requesting the host to navigate up above the current scan root.
     NavigateParent,
-    /// Embedded-mode action requesting the host to jump to the protocol/volume/bucket/share root.
     NavigateRoot,
     GoBack,
     GoForward,
@@ -35,18 +29,14 @@ pub enum ChromeAction {
     DismissError,
 }
 
-/// Renders the top navigation & settings toolbar (standalone defaults).
 pub fn show_toolbar(ui: &mut Ui, state: &AppState, palette: &ThemePalette) -> Vec<ChromeAction> {
     show_toolbar_with_config(ui, state, palette, &TroyUiHostConfig::default())
 }
 
-/// Measures the horizontal pill width needed for a toolbar button label so localized
-/// strings in all languages (e.g. German, Russian, Spanish, Chinese) never clip or overlap.
 fn measure_toolbar_button_width(ui: &Ui, label: &str, has_icon: bool, min_width: f32) -> f32 {
     measure_button_width(ui, label, has_icon, 34.0, min_width)
 }
 
-/// Measures the horizontal pill width needed for a status badge label.
 fn measure_badge_width(ui: &Ui, label: &str, font_size: f32, min_width: f32, max_width: f32) -> f32 {
     let text_w = ui
         .painter()
@@ -67,7 +57,6 @@ fn paint_centered_pill_text(
     centered_line(p, rect.center(), max_w, text, font, color);
 }
 
-/// Renders the top navigation & settings toolbar honoring [`TroyUiHostConfig`].
 pub fn show_toolbar_with_config(
     ui: &mut Ui,
     state: &AppState,
@@ -80,8 +69,6 @@ pub fn show_toolbar_with_config(
     let in_map = state.tree.is_some() && state.active_scans.is_empty();
     let show_nav_row = in_map || host.embedded_mode;
 
-    // Pre-measure right-side and left-side toolbar controls so narrow windows or
-    // high-DPI viewports wrap cleanly into two rows instead of colliding or clipping.
     let theme_label = (host.theme_override.is_none()).then(|| s.theme_label(state.theme_mode));
     let theme_w = theme_label
         .as_deref()
@@ -312,7 +299,6 @@ pub fn show_toolbar_with_config(
         };
 
         if host.embedded_mode {
-            // Source badge pill (respecting Streamer Mode masking)
             if let Some(ref badge_text) = source_badge_text {
                 let effective_badge_w = if two_rows {
                     source_badge_w.min((bar.width() - left_nav_w - 16.0).max(96.0))
@@ -339,7 +325,6 @@ pub fn show_toolbar_with_config(
                     .on_hover_text(badge_text);
             }
 
-            // "Up" button: steps up in ScanTree, or navigates host to parent folder at NodeId::ROOT
             let can_up = (in_map && state.current_root != NodeId::ROOT)
                 || host
                     .source_info
@@ -369,7 +354,6 @@ pub fn show_toolbar_with_config(
                 }
             }
 
-            // "Root" button: jumps to NodeId::ROOT, or asks host to navigate to protocol/volume root
             let can_root = (in_map && state.current_root != NodeId::ROOT)
                 || host
                     .source_info
@@ -531,7 +515,6 @@ pub fn show_toolbar_with_config(
     actions
 }
 
-/// Renders transient toast notifications and persistent error banners.
 pub fn show_toast_and_error(
     ui: &mut Ui,
     state: &AppState,
@@ -540,7 +523,6 @@ pub fn show_toast_and_error(
     show_toast_and_error_with_strings(ui, state, palette, &DefaultEnglishStrings)
 }
 
-/// Renders transient toast notifications and persistent error banners with localized strings.
 pub fn show_toast_and_error_with_strings(
     ui: &mut Ui,
     state: &AppState,
@@ -596,7 +578,6 @@ pub fn show_toast_and_error_with_strings(
     actions
 }
 
-/// Renders the modal Quick Preview popover when `state.preview` is present.
 pub fn show_quick_preview(
     ctx: &Context,
     state: &AppState,
@@ -605,7 +586,6 @@ pub fn show_quick_preview(
     show_quick_preview_with_strings(ctx, state, palette, &DefaultEnglishStrings)
 }
 
-/// Renders the modal Quick Preview popover with localized strings.
 pub fn show_quick_preview_with_strings(
     ctx: &Context,
     state: &AppState,

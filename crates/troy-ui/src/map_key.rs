@@ -1,4 +1,3 @@
-//! Fine 45° cross-hatching for folders and crisp flat fills for files distinguish object types even when staged.
 use crate::strings::TroyStrings;
 use crate::theme::{scale_alpha, to_color32};
 use crate::widgets::{hover, icon, title, Icon};
@@ -8,14 +7,8 @@ use troy_state::AppState;
 use troy_sunburst::{SectorKind, SunburstSector};
 
 const FOLDER_HATCH_TEX_RES: usize = 32;
-/// Logical pixel period of the seamless repeating 45° cross-hatch tile for folders.
-/// Parallel ±45° lines are spaced `FOLDER_HATCH_TILE_PX / √2 ≈ 5.66 px` apart.
 pub const FOLDER_HATCH_TILE_PX: f32 = 8.0;
 
-/// Builds a seamless repeating 32×32 anti-aliased ±45° cross-hatch tile for folder wedges:
-/// - The diagonals pass through `(u + v) mod 1 = 0.5` and `(u - v) mod 1 = 0.5`, leaving a
-///   wide pure-white diamond centered at `(0, 0)` so all files and overlays sampling `uv = (0, 0)`
-///   remain 100% pure flat color.
 pub fn folder_texture(ui: &Ui) -> TextureHandle {
     let mut tile =
         egui::ColorImage::filled([FOLDER_HATCH_TEX_RES, FOLDER_HATCH_TEX_RES], Color32::WHITE);
@@ -66,7 +59,6 @@ pub(crate) const ALL_FILE_CATEGORIES: [FileCategory; 8] = [
     FileCategory::Other,
 ];
 
-/// Returns the canonical index of `category` in [`ALL_FILE_CATEGORIES`] (legend order).
 #[must_use]
 pub(crate) const fn file_category_index(category: FileCategory) -> usize {
     match category {
@@ -81,11 +73,9 @@ pub(crate) const fn file_category_index(category: FileCategory) -> usize {
     }
 }
 
-/// Active hover state passed from the sunburst to [`MapKey::paint_legend`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct HoveredLegendState {
     pub kind: Option<SectorKind>,
-    /// Normalized `[0.0, 1.0]` share per [`FileCategory`] in [`ALL_FILE_CATEGORIES`] order.
     pub category_shares: [f32; 8],
 }
 
@@ -111,9 +101,6 @@ impl HoveredLegendState {
     }
 }
 
-/// Returns Original Troy's canonical dark or light theme palette for the sunburst
-/// legend, selected from canvas darkness so embedded host themes (e.g. terminal green
-/// or custom palettes) never alter the legend's colors.
 #[must_use]
 pub(crate) fn canonical_legend_palette(pal: &ThemePalette) -> ThemePalette {
     if pal.canvas.relative_luminance() < 0.35 {
@@ -123,8 +110,6 @@ pub(crate) fn canonical_legend_palette(pal: &ThemePalette) -> ThemePalette {
     }
 }
 
-/// Returns Original Troy's canonical sky-blue swatch tint for the `Folders` and
-/// `Files` legend entries.
 #[must_use]
 pub(crate) fn legend_swatch_tint(is_dark: bool) -> Color32 {
     if is_dark {
@@ -134,9 +119,6 @@ pub(crate) fn legend_swatch_tint(is_dark: bool) -> Color32 {
     }
 }
 
-/// Computes the logical width required by the vertical sunburst legend column for the
-/// active localization so the sunburst stays clear of long category names without
-/// shifting wide Original Troy layouts unnecessarily.
 #[must_use]
 pub(crate) fn vertical_legend_width(ui: &Ui, strings: &dyn TroyStrings) -> f32 {
     let p = ui.painter();
@@ -191,9 +173,7 @@ struct VerticalLegendMetrics {
 }
 
 impl VerticalLegendMetrics {
-    /// Default Original Troy vertical legend height (`25 + 58 + 49 + 7*23 + 11`).
     const FULL_HEIGHT_PX: f32 = 304.0;
-    /// Tightest vertical legend height where all 8 file categories still fit cleanly.
     const MIN_HEIGHT_PX: f32 = 192.0;
 
     fn for_height(avail_h: f32) -> Self {
@@ -260,7 +240,6 @@ fn paint_clamped_text(
     drawn_w
 }
 
-/// Smooth continuous animation toward `target ∈ [0.0, 1.0]` for proportional 1x..2x legend scaling.
 fn legend_scale_anim(ui: &Ui, id: egui::Id, target: f32) -> f32 {
     let target = target.clamp(0.0, 1.0);
     let base = ui.style().animation_time;
@@ -302,7 +281,6 @@ impl MapKey {
 
     pub fn record(&mut self, sector: &SunburstSector) {
         let radius = sector.mid_radius();
-        // An upright icon must fit within the sector even at diagonal angles.
         if sector.outer_radius - sector.inner_radius < 28. || radius * sector.angular_span() < 37. {
             return;
         }
@@ -343,8 +321,6 @@ impl MapKey {
         !self.highlights.is_empty()
     }
 
-    /// Computes legend-driven dimming using a custom matcher so selecting a file category
-    /// keeps folders and `…smaller objects…` sectors containing that category highlighted.
     pub(crate) fn dim_with(
         &self,
         sector: &SunburstSector,
@@ -357,7 +333,6 @@ impl MapKey {
             .fold(0., f32::max)
     }
 
-    /// Returns `(group, color, strength)` for the strongest active legend highlight matching `sector`.
     pub(crate) fn active_highlight_match(
         &self,
         sector: &SunburstSector,
@@ -419,8 +394,6 @@ impl MapKey {
             }
         };
 
-        // Direct legend hover or click highlights the legend item and dims unrelated sunburst wedges;
-        // clicking toggles a pinned category filter preview (with exact 0 B hub readout when absent).
         let mut interact_group = |group: LegendGroup, hit: Rect, color: Color32| -> f32 {
             let inside = ui.rect_contains_pointer(hit);
             if inside {
@@ -623,7 +596,6 @@ impl MapKey {
                 );
             }
         }
-        // Paint enlarged category labels in ascending weight order so the dominant category sits on top.
         deferred_enlarged.sort_by(|a, b| a.3.total_cmp(&b.3));
         for (at, color, cat_label, sync_k) in deferred_enlarged {
             let dot_r = metrics.dot_r * (1.0 + 0.65 * sync_k);
@@ -647,7 +619,6 @@ fn paint_folder_swatch(p: &Painter, swatch: Rect, texture: &TextureHandle, tint:
     let mut mesh = egui::epaint::Mesh::with_texture(texture.id());
     let u1 = swatch.width() / FOLDER_HATCH_TILE_PX;
     let v1 = swatch.height() / FOLDER_HATCH_TILE_PX;
-    // Fine 45° cross-hatching over flat folder color, matching folder wedges on the sunburst.
     mesh.vertices.extend_from_slice(&[
         egui::epaint::Vertex {
             pos: swatch.left_top(),

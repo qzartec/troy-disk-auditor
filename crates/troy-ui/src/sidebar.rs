@@ -1,6 +1,3 @@
-//! Synchronized right-hand Sidebar with bidirectional Sunburst hover,
-//! proportional bars, type markers, `…smaller objects…` expansion, and context menu.
-
 use crate::selection;
 use crate::strings::{DefaultEnglishStrings, TroyStrings};
 use crate::widgets::{hover, icon, line, title, Icon};
@@ -10,7 +7,6 @@ use troy_state::{AppState, SidebarItem, SidebarMarker};
 
 use crate::theme::{scale_alpha, to_color32};
 
-/// User action emitted by [`show_sidebar`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarAction {
     Hover(Option<NodeId>),
@@ -26,7 +22,6 @@ pub enum SidebarAction {
     RescanFolder(NodeId),
 }
 
-/// Renders the synchronized Sidebar panel (minimum 280 px wide).
 pub fn show_sidebar(ui: &mut Ui, state: &AppState, palette: &ThemePalette) -> Vec<SidebarAction> {
     show_sidebar_with_policy_and_strings(ui, state, palette, None, &DefaultEnglishStrings)
 }

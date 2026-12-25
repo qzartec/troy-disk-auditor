@@ -1,5 +1,3 @@
-//! Read-only IPC request dispatcher and streaming loop for `troy-disk-helper`.
-
 use std::io::{Read, Write};
 
 use troy_model::{HelperRequest, ScanErrorKind, ScanProgress, ScanStreamEvent};
@@ -19,8 +17,6 @@ fn map_scan_error(err: &ScanError) -> ScanErrorKind {
     }
 }
 
-/// Handles a single allow-listed [`HelperRequest`] and writes resulting
-/// [`ScanStreamEvent`] frames to `writer`.
 pub fn handle_request<W: Write, B: FsBackend>(
     req: HelperRequest,
     writer: &mut W,
@@ -116,10 +112,6 @@ pub fn handle_request<W: Write, B: FsBackend>(
     }
 }
 
-/// Reads framed [`HelperRequest`] messages until clean EOF and dispatches each request.
-///
-/// On a framing or deserialization error, emits a best-effort `ScanStreamEvent::Error`
-/// with `ScanErrorKind::Protocol` and returns `Err(_)`.
 pub fn run_ipc_loop<R: Read, W: Write, B: FsBackend>(
     reader: &mut R,
     writer: &mut W,

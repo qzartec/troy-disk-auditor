@@ -1,5 +1,3 @@
-//! Platform integration layer for Windows and Linux (Fedora).
-
 pub mod backup;
 pub mod deletion;
 pub mod integration;
@@ -60,7 +58,6 @@ pub use volumes::{
     unescape_mountinfo_field, MockVolumeMonitor, MountEntry, OsVolumeMonitor, VolumeMonitor,
 };
 
-/// Returns the crate identifier for workspace bootstrap checks.
 #[must_use]
 pub const fn crate_name() -> &'static str {
     "troy-platform"

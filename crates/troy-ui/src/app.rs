@@ -1,6 +1,3 @@
-//! Root `TroyUiApp`, injectable `UiServices`, keyboard shortcut bridge,
-//! and strict Zero-Waste `RepaintSchedule` enforcement.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -39,7 +36,6 @@ use crate::sidebar::{show_sidebar_with_policy_and_strings, SidebarAction};
 use crate::sunburst_view::{SunburstAction, SunburstRenderer};
 use crate::theme::{apply_theme, resolve_palette};
 
-/// Injectable platform services powering [`TroyUiApp`] (100% mockable in tests).
 pub struct UiServices {
     pub policy: Arc<dyn SystemPathsPolicy>,
     pub deletion: DeletionService,
@@ -50,22 +46,14 @@ pub struct UiServices {
     pub motion_prefs: Box<dyn MotionPreferencesProvider>,
 }
 
-/// Callback hook allowing host apps (`troy-app`) to start real scans on demand.
 pub type ScanRequestCallback = Box<dyn FnMut(PathBuf, String, bool, bool)>;
-/// Callback hook for picking a save destination for `.xlsx` exports.
 pub type PickSaveXlsxCallback = Box<dyn FnMut(&str) -> Option<PathBuf>>;
-/// Callback hook invoked when the preferred backup destination directory changes.
 pub type BackupDirChangeCallback = Box<dyn FnMut(Option<&Path>)>;
-/// Callback hook invoked when the user drags the Task Queue overlay to a new screen position.
 pub type TaskQueuePosChangeCallback = Box<dyn FnMut(Option<[f32; 2]>)>;
-/// Callback hook invoked in embedded mode when the user clicks "Stop & Show Collected".
 pub type StopAndShowPartialCallback = Box<dyn FnMut(u64)>;
-/// Callback hook invoked when the user confirms a Backup targeting a host saved connection.
 pub type RemoteBackupConfirmCallback =
     Box<dyn FnMut(troy_platform::BackupRequest, RemoteDestinationSelection)>;
 
-/// Top-level Luminous Precision UI application wrapping [`AppState`],
-/// [`UiServices`], and the cached [`SunburstRenderer`].
 pub struct TroyUiApp {
     pub state: AppState,
     pub services: UiServices,
@@ -99,7 +87,6 @@ pub struct TroyUiApp {
 }
 
 impl TroyUiApp {
-    /// Creates a new `TroyUiApp`, syncing OS motion preferences and initial volumes.
     #[must_use]
     pub fn new(services: UiServices) -> Self {
         let preset = services.motion_prefs.detect_preset();
@@ -138,12 +125,10 @@ impl TroyUiApp {
         }
     }
 
-    /// Lazily initializes and returns the asynchronous background [`TaskQueueManager`].
     pub fn ensure_task_queue(&mut self) -> &TaskQueueManager {
         self.task_queue.get_or_insert_with(TaskQueueManager::new)
     }
 
-    /// Lazily initializes [`TaskQueueManager`] and wires direct background repaint wakeup to `ctx`.
     fn ensure_task_queue_with_ctx(&mut self, ctx: &Context) -> &TaskQueueManager {
         self.task_queue.get_or_insert_with(|| {
             let mgr = TaskQueueManager::new();
@@ -155,7 +140,6 @@ impl TroyUiApp {
         })
     }
 
-    /// Creates a new `TroyUiApp` with an explicit motion preset override.
     #[must_use]
     pub fn with_preset(services: UiServices, preset: MotionPreset) -> Self {
         let mut app = Self::new(services);
@@ -163,14 +147,11 @@ impl TroyUiApp {
         app
     }
 
-    /// Renders a single frame into `ui`, advancing animations by `dt_sec`,
-    /// dispatching UI & keyboard actions, and returning the exact [`RepaintSchedule`].
     pub fn render_ui(&mut self, ui: &mut egui::Ui, dt_sec: f32) -> RepaintSchedule {
         let ctx = ui.ctx().clone();
         let was_countdown = self.state.collector.is_countdown_active();
         let mut schedule = self.state.tick(dt_sec);
 
-        // Enqueue asynchronous transactional deletion if the 10-second Orbital Fuse countdown just hit 0.0.
         if was_countdown
             && !self.state.collector.is_countdown_active()
             && !self.state.collector.delete_cancelled_flash()
@@ -189,7 +170,6 @@ impl TroyUiApp {
             schedule = schedule.merge(RepaintSchedule::Immediate);
         }
 
-        // Apply any completed asynchronous delete batches to the in-memory ScanTree & Collector.
         let completed_deletes = self
             .task_queue
             .as_ref()
@@ -206,7 +186,6 @@ impl TroyUiApp {
             schedule = schedule.merge(RepaintSchedule::Immediate);
         }
 
-        // Dispatch keyboard shortcuts from egui input state (skip when typing in text fields).
         if !ctx.egui_wants_keyboard_input()
             && self.backup_dialog.is_none()
             && self.network_folder_dialog.is_none()
@@ -367,7 +346,6 @@ impl TroyUiApp {
             self.host_config.strings.as_ref(),
         ));
 
-        // Backup modal dialog (supports local drives, SMB/UNC, and host saved connections)
         if let Some(mut dialog) = self.backup_dialog.take() {
             let res = show_backup_dialog_with_host(
                 &ctx,
@@ -424,7 +402,6 @@ impl TroyUiApp {
             }
         }
 
-        // Local / Network Folder path modal dialog (with SMB username/password authentication)
         if let Some(mut dialog) = self.network_folder_dialog.take() {
             match show_network_folder_dialog(
                 &ctx,
@@ -450,7 +427,6 @@ impl TroyUiApp {
             }
         }
 
-        // Delete confirmation modal dialog
         if self.confirm_delete_dialog {
             if !in_map
                 || self.state.collector.is_empty()
@@ -479,7 +455,6 @@ impl TroyUiApp {
             }
         }
 
-        // Cancel All Tasks confirmation modal dialog (tasks remain paused until user decides)
         if let Some(paused_ids) = self.confirm_cancel_all_paused.take() {
             let has_uncancelled = self
                 .task_queue
@@ -500,7 +475,6 @@ impl TroyUiApp {
                 0
             };
             if active_count == 0 {
-                // All tasks already finished or were already cancelled before user responded.
             } else {
                 match show_cancel_all_confirm_dialog_with_strings(
                     &ctx,
@@ -527,7 +501,6 @@ impl TroyUiApp {
             }
         }
 
-        // Bottom-right asynchronous Task Queue progress overlay
         if let Some(ref mgr) = self.task_queue {
             let snap = mgr.snapshot();
             let active_ids: Vec<u64> = snap
@@ -593,8 +566,6 @@ impl TroyUiApp {
         schedule
     }
 
-    /// Runs a complete headless frame on `ctx` with `raw_input` and returns both
-    /// the [`egui::FullOutput`] and the [`RepaintSchedule`].
     pub fn render_frame(
         &mut self,
         ctx: &Context,
@@ -1116,7 +1087,6 @@ impl eframe::App for TroyUiApp {
     }
 }
 
-/// Extracts semantic [`ShortcutAction`]s from pressed key events in [`egui::InputState`].
 #[must_use]
 pub fn extract_shortcuts(input: &InputState) -> Vec<ShortcutAction> {
     let mut out = Vec::new();
@@ -1144,7 +1114,6 @@ pub fn extract_shortcuts(input: &InputState) -> Vec<ShortcutAction> {
     out
 }
 
-/// Maps an [`egui::Key`] to a platform-independent [`troy_state::KeyCode`].
 #[must_use]
 pub const fn map_egui_key(key: Key) -> Option<KeyCode> {
     match key {

@@ -1,6 +1,3 @@
-//! Concrete cloud storage provider implementations (Google Drive, Dropbox,
-//! OneDrive, Box) and conversion from [`CloudEntry`] lists into [`ScanTree`].
-
 use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
@@ -43,9 +40,6 @@ fn parse_u64_field(value: &Option<serde_json::Value>) -> u64 {
     }
 }
 
-/// Converts a flat list of [`CloudEntry`] items into a [`ScanTree`] tagged with
-/// [`SourceKind::CloudRemote`], properly nesting directories, attaching orphaned
-/// entries to [`NodeId::ROOT`], and calling [`ScanTree::recompute_aggregates`].
 #[must_use]
 pub fn entries_to_scan_tree(
     account: &CloudAccount,
@@ -70,7 +64,6 @@ pub fn entries_to_scan_tree(
     let mut dir_nodes: HashMap<&str, NodeId> = HashMap::new();
     let mut visiting: HashSet<&str> = HashSet::new();
 
-    // Create directory nodes recursively (with cycle guard), returning their NodeId.
     fn ensure_dir<'a>(
         idx: usize,
         entries: &'a [CloudEntry],
@@ -107,7 +100,6 @@ pub fn entries_to_scan_tree(
         node_id
     }
 
-    // First pass: materialize all directories.
     for (idx, entry) in entries.iter().enumerate() {
         if entry.is_dir {
             ensure_dir(
@@ -121,7 +113,6 @@ pub fn entries_to_scan_tree(
         }
     }
 
-    // Second pass: attach all files to their parent directory (or root if orphaned).
     for entry in entries {
         if entry.is_dir {
             continue;
@@ -146,11 +137,6 @@ pub fn entries_to_scan_tree(
     tree
 }
 
-// ============================================================================
-// Google Drive (v3)
-// ============================================================================
-
-/// Google Drive REST API v3 provider.
 pub struct GoogleDriveProvider<C: CloudHttpClient> {
     client: C,
     access_token: String,
@@ -160,7 +146,6 @@ pub struct GoogleDriveProvider<C: CloudHttpClient> {
 impl<C: CloudHttpClient> GoogleDriveProvider<C> {
     pub const DEFAULT_BASE_URL: &'static str = "https://www.googleapis.com";
 
-    /// Creates a provider targeting the default Google Drive API base URL.
     #[must_use]
     pub fn new(client: C, access_token: impl Into<String>) -> Self {
         Self {
@@ -274,11 +259,6 @@ impl<C: CloudHttpClient> CloudProvider for GoogleDriveProvider<C> {
     }
 }
 
-// ============================================================================
-// Dropbox (v2)
-// ============================================================================
-
-/// Dropbox HTTP API v2 provider.
 pub struct DropboxProvider<C: CloudHttpClient> {
     client: C,
     access_token: String,
@@ -288,7 +268,6 @@ pub struct DropboxProvider<C: CloudHttpClient> {
 impl<C: CloudHttpClient> DropboxProvider<C> {
     pub const DEFAULT_BASE_URL: &'static str = "https://api.dropboxapi.com";
 
-    /// Creates a provider targeting the default Dropbox API base URL.
     #[must_use]
     pub fn new(client: C, access_token: impl Into<String>) -> Self {
         Self {
@@ -418,11 +397,6 @@ impl<C: CloudHttpClient> CloudProvider for DropboxProvider<C> {
     }
 }
 
-// ============================================================================
-// OneDrive (Microsoft Graph v1.0)
-// ============================================================================
-
-/// Microsoft OneDrive (Graph API v1.0) provider.
 pub struct OneDriveProvider<C: CloudHttpClient> {
     client: C,
     access_token: String,
@@ -432,7 +406,6 @@ pub struct OneDriveProvider<C: CloudHttpClient> {
 impl<C: CloudHttpClient> OneDriveProvider<C> {
     pub const DEFAULT_BASE_URL: &'static str = "https://graph.microsoft.com";
 
-    /// Creates a provider targeting the default Microsoft Graph API base URL.
     #[must_use]
     pub fn new(client: C, access_token: impl Into<String>) -> Self {
         Self {
@@ -540,11 +513,6 @@ impl<C: CloudHttpClient> CloudProvider for OneDriveProvider<C> {
     }
 }
 
-// ============================================================================
-// Box (v2.0)
-// ============================================================================
-
-/// Box REST API v2.0 provider.
 pub struct BoxProvider<C: CloudHttpClient> {
     client: C,
     access_token: String,
@@ -554,7 +522,6 @@ pub struct BoxProvider<C: CloudHttpClient> {
 impl<C: CloudHttpClient> BoxProvider<C> {
     pub const DEFAULT_BASE_URL: &'static str = "https://api.box.com";
 
-    /// Creates a provider targeting the default Box API base URL.
     #[must_use]
     pub fn new(client: C, access_token: impl Into<String>) -> Self {
         Self {

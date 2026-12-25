@@ -1,7 +1,3 @@
-//! Bulletproof asynchronous Backup (Copy & ZIP) and multi-task queue engine
-//! with checkpoint persistence, mid-job error recovery (Retry / Skip / Pause / Resume),
-//! free-space verification, and live per-file + aggregate ETA tracking.
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -20,30 +16,23 @@ use crate::safety::SystemPathsPolicy;
 use crate::storage_ops::{ServerSideTransferOutcome, StorageOpsBackend};
 use crate::zip_writer::{StreamingZipWriter, ZipCompressionLevel, ZipStreamWriter};
 
-/// Backup mode chosen in the Backup dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum BackupMode {
-    /// Copy files and folders into a named subdirectory.
     #[default]
     Copy,
-    /// Archive files and folders into a `.zip` file with selectable compression.
     Zip(ZipCompressionLevel),
 }
 
-/// Request parameters for starting a new backup job.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupRequest {
     pub destination_dir: PathBuf,
     pub target_name: String,
     pub mode: BackupMode,
     pub sources: Vec<BackupSourceItem>,
-    /// When `true`, permanently deletes the original source items ONLY after
-    /// the entire backup (copy or ZIP archive) completes with zero skipped/failed files.
     #[serde(default)]
     pub delete_originals_after: bool,
 }
 
-/// Single top-level source item captured from the Collector when scheduling a backup.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupSourceItem {
     pub path: PathBuf,
@@ -63,7 +52,6 @@ impl From<&CollectorEntry> for BackupSourceItem {
     }
 }
 
-/// Result of validating a [`BackupRequest`] (free space, path legality, recursion check).
 #[derive(Debug, Clone)]
 pub struct BackupValidation {
     pub resolved_target_path: PathBuf,
@@ -75,7 +63,6 @@ pub struct BackupValidation {
     pub warning: Option<String>,
 }
 
-/// Rich, actionable error report surfaced when a file fails during backup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupErrorDetail {
     pub path: PathBuf,
@@ -84,7 +71,6 @@ pub struct BackupErrorDetail {
     pub remediation: String,
 }
 
-/// Lifecycle state of a single queued or running task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskStatus {
     Queued,
@@ -112,7 +98,6 @@ impl TaskStatus {
     }
 }
 
-/// High-level category of a background task in the queue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskKindSummary {
     BackupCopy { target_path: PathBuf },
@@ -123,20 +108,16 @@ pub enum TaskKindSummary {
     Delete { item_count: usize },
 }
 
-/// Live UI-facing progress snapshot for a single task.
 #[derive(Debug, Clone)]
 pub struct TaskProgressSnapshot {
     pub id: u64,
     pub title: String,
-    /// Optional source/protocol scope label (e.g. `"SSH prod-01"`, `"S3 backups"`) displayed for remote tasks.
     pub source_scope: Option<String>,
     pub kind: TaskKindSummary,
     pub status: TaskStatus,
     pub total_bytes: u64,
     pub completed_bytes: u64,
-    /// Total bytes buffered/read into RAM ahead of disk writes in RAM-batch mode.
     pub buffered_bytes: u64,
-    /// `true` while adaptive RAM-batched read-then-write mode is active (wide bar = read, blue bar = write).
     pub ram_batch_active: bool,
     pub total_files: usize,
     pub completed_files: usize,
@@ -149,7 +130,6 @@ pub struct TaskProgressSnapshot {
 }
 
 impl TaskProgressSnapshot {
-    /// Overall committed/written task progress in `[0.0, 1.0]`.
     #[must_use]
     pub fn overall_fraction(&self) -> f32 {
         if self.status == TaskStatus::Completed
@@ -166,7 +146,6 @@ impl TaskProgressSnapshot {
         }
     }
 
-    /// Buffered/read-ahead progress in `[0.0, 1.0]` for RAM-batch mode (always `>= overall_fraction()`).
     #[must_use]
     pub fn buffered_fraction(&self) -> f32 {
         if self.status == TaskStatus::Completed
@@ -182,7 +161,6 @@ impl TaskProgressSnapshot {
         }
     }
 
-    /// Current file progress in `[0.0, 1.0]`.
     #[must_use]
     pub fn current_file_fraction(&self) -> f32 {
         if self.current_file_total > 0 {
@@ -193,7 +171,6 @@ impl TaskProgressSnapshot {
     }
 }
 
-/// Aggregate progress across all active and queued tasks.
 #[derive(Debug, Clone, Default)]
 pub struct AggregateTaskProgress {
     pub active_count: usize,
@@ -217,7 +194,6 @@ impl AggregateTaskProgress {
     }
 }
 
-/// Combined snapshot of the entire task queue for UI rendering.
 #[derive(Debug, Clone, Default)]
 pub struct TaskQueueSnapshot {
     pub tasks: Vec<TaskProgressSnapshot>,
@@ -241,7 +217,6 @@ impl TaskQueueSnapshot {
     }
 }
 
-/// Per-file checkpoint status stored on disk for crash/error resumption.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileCheckpointState {
     Pending,
@@ -249,7 +224,6 @@ pub enum FileCheckpointState {
     Skipped,
 }
 
-/// Single file entry in a persisted backup manifest.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupManifestFile {
     pub source_path: PathBuf,
@@ -258,7 +232,6 @@ pub struct BackupManifestFile {
     pub state: FileCheckpointState,
 }
 
-/// Persistent checkpoint journal enabling safe resume after interruption or error.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupCheckpoint {
     pub job_id: u64,
@@ -269,7 +242,6 @@ pub struct BackupCheckpoint {
 }
 
 impl BackupCheckpoint {
-    /// Atomically writes this checkpoint JSON to `path`.
     pub fn save_atomic(&self, path: &Path) -> io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -286,14 +258,12 @@ impl BackupCheckpoint {
         fs::rename(&tmp, path)
     }
 
-    /// Loads a checkpoint from `path`.
     pub fn load(path: &Path) -> io::Result<Self> {
         let data = fs::read(path)?;
         serde_json::from_slice(&data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 }
 
-/// Queries available free bytes on the volume containing `path` (or its nearest existing ancestor).
 pub fn query_available_space(path: &Path) -> Result<u64, String> {
     let mut probe = path.to_path_buf();
     while !probe.exists() {
@@ -352,16 +322,11 @@ pub fn query_available_space(path: &Path) -> Result<u64, String> {
     }
 }
 
-/// Resolves the final target path for `req` purely in memory without touching the filesystem,
-/// preserving POSIX `/` separators for POSIX/URI remote destinations even on Windows.
 #[must_use]
 pub fn resolve_backup_target_path(req: &BackupRequest) -> PathBuf {
     resolve_backup_target_path_for_kind(req, troy_model::SourceKind::Folder)
 }
 
-/// Resolves the final target path for `req` using `source_kind` to preserve POSIX `/`
-/// separators for remote destinations (including bare S3 prefixes) while keeping native
-/// separators for Windows local/UNC paths.
 #[must_use]
 pub fn resolve_backup_target_path_for_kind(
     req: &BackupRequest,
@@ -383,12 +348,6 @@ pub fn resolve_backup_target_path_for_kind(
     troy_model::join_path_preserving_style(&req.destination_dir, &final_name, source_kind)
 }
 
-/// Validates a [`BackupRequest`] purely in memory using pre-probed disk information
-/// (`dest_is_dir`, `available_bytes`, `target_exists`), assuming source and destination
-/// reside on the same filesystem/endpoint.
-///
-/// For cross-endpoint backups (e.g. remote SSH/SFTP/FTP/S3 source -> local destination),
-/// use [`validate_backup_request_with_endpoint_info`] with `same_endpoint = false`.
 #[must_use]
 pub fn validate_backup_request_with_disk_info(
     req: &BackupRequest,
@@ -405,17 +364,6 @@ pub fn validate_backup_request_with_disk_info(
     )
 }
 
-/// Validates a [`BackupRequest`] purely in memory using pre-probed disk information
-/// (`dest_is_dir`, `available_bytes`, `target_exists`), avoiding blocking filesystem
-/// syscalls on the UI thread.
-///
-/// When `same_endpoint` is `true`, rejects destinations inside any source directory
-/// to prevent infinite recursion. Set `same_endpoint = false` when source and
-/// destination live on different hosts/endpoints (e.g. remote SSH `/` or `/home/...`
-/// backed up to local Linux `/home/user/Backups`) so unrelated paths with matching
-/// POSIX prefixes are never falsely flagged as recursive.
-///
-/// When `dest_is_dir` is `None`, the disk probe is still pending in the background.
 #[must_use]
 pub fn validate_backup_request_with_endpoint_info(
     req: &BackupRequest,
@@ -540,8 +488,6 @@ pub fn validate_backup_request_with_endpoint_info(
     }
 }
 
-/// Validates a [`BackupRequest`] before confirmation: checks name legality,
-/// self-recursion, destination existence, and available disk space.
 #[must_use]
 pub fn validate_backup_request(req: &BackupRequest) -> BackupValidation {
     let resolved = resolve_backup_target_path(req);
@@ -599,7 +545,6 @@ fn components_eq(a: Component<'_>, b: Component<'_>) -> bool {
     }
 }
 
-/// Returns `true` when `err` looks like a transient network/SMB hiccup worth retrying automatically.
 #[must_use]
 pub fn is_transient_network_io_error(err: &io::Error) -> bool {
     if matches!(
@@ -616,8 +561,6 @@ pub fn is_transient_network_io_error(err: &io::Error) -> bool {
     )
 }
 
-/// Classifies an `io::Error` into an extended user-friendly [`BackupErrorDetail`]
-/// with specific OS code diagnosis and step-by-step remediation instructions.
 #[must_use]
 pub fn classify_io_error(path: &Path, err: &io::Error) -> BackupErrorDetail {
     let os_code = err.raw_os_error();
@@ -678,12 +621,8 @@ pub fn classify_io_error(path: &Path, err: &io::Error) -> BackupErrorDetail {
     }
 }
 
-/// Maximum character length (strictly `< 100`) allowed for item-named default backups
-/// before falling back to `TroyBackup_{DD.MM.YYYY_HH-MM-SS}[.zip]`.
 pub const MAX_NAMED_BACKUP_LEN_CHARS: usize = 100;
 
-/// Sanitizes a single source item base name for safe cross-platform (Windows + Linux)
-/// backup folder/archive naming.
 fn sanitize_backup_item_name(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut pending_sep = false;
@@ -761,17 +700,11 @@ fn format_backup_name_for_sources(
     }
 }
 
-/// Generates a default timestamped backup name (e.g. `TroyBackup_23.12.2026_13-07-06.zip`).
 #[must_use]
 pub fn default_backup_name(mode: BackupMode) -> String {
     default_backup_name_for_sources(mode, &[])
 }
 
-/// Generates a descriptive timestamped backup name based on staged `sources`:
-/// - 1 item: `{Name}_TroyBackup_{DD.MM.YYYY_HH-MM-SS}[.zip]`
-/// - 2+ items: `{Name1, Name2}_TroyBackup_{DD.MM.YYYY_HH-MM-SS}[.zip]`
-/// - Falls back to `TroyBackup_{DD.MM.YYYY_HH-MM-SS}[.zip]` if any item has an empty
-///   sanitized base name or the total length is `>= 100` characters.
 #[must_use]
 pub fn default_backup_name_for_sources(
     mode: BackupMode,
@@ -783,7 +716,6 @@ pub fn default_backup_name_for_sources(
     format_backup_name_for_sources(mode, sources, secs)
 }
 
-/// Default directory for persisted backup job checkpoints.
 #[must_use]
 pub fn default_checkpoint_dir() -> PathBuf {
     #[cfg(windows)]
@@ -881,7 +813,6 @@ fn fire_repaint(cb: Option<Arc<dyn Fn() + Send + Sync>>) {
     }
 }
 
-/// Thread-safe asynchronous multi-task queue managing Backup (Copy / ZIP) and Delete jobs.
 pub struct TaskQueueManager {
     shared: Arc<(Mutex<QueueInner>, Condvar)>,
     shutdown_flag: Arc<AtomicBool>,
@@ -898,13 +829,11 @@ impl Default for TaskQueueManager {
 }
 
 impl TaskQueueManager {
-    /// Creates a new `TaskQueueManager` using the default OS checkpoint directory.
     #[must_use]
     pub fn new() -> Self {
         Self::with_checkpoint_dir(default_checkpoint_dir())
     }
 
-    /// Creates a new `TaskQueueManager` storing checkpoints in `checkpoint_dir` (ideal for tests).
     #[must_use]
     pub fn with_checkpoint_dir(checkpoint_dir: PathBuf) -> Self {
         let shared = Arc::new((
@@ -951,22 +880,17 @@ impl TaskQueueManager {
         }
     }
 
-    /// Returns the checkpoint directory used by this manager.
     #[must_use]
     pub fn checkpoint_dir(&self) -> &Path {
         &self.checkpoint_dir
     }
 
-    /// Registers a thread-safe UI wakeup callback invoked whenever task progress or status changes.
     pub fn set_repaint_callback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
         let (lock, _) = &*self.shared;
         let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
         inner.repaint_cb = Some(cb);
     }
 
-    /// Enqueues an asynchronous Backup task (Copy or ZIP) and returns its task ID.
-    ///
-    /// Performs zero blocking filesystem syscalls on the calling (UI) thread.
     pub fn enqueue_backup(&self, req: BackupRequest) -> u64 {
         let target_path = resolve_backup_target_path(&req);
         let total_bytes: u64 = req
@@ -1030,8 +954,6 @@ impl TaskQueueManager {
         id
     }
 
-    /// Enqueues an asynchronous Delete task so deletions can run in the background queue
-    /// alongside backups without freezing the UI.
     pub fn enqueue_delete(
         &self,
         items: Vec<(PathBuf, u64)>,
@@ -1085,8 +1007,6 @@ impl TaskQueueManager {
         id
     }
 
-    /// Enqueues an asynchronous Backup task (Copy or Streaming ZIP64) executing against a single
-    /// pluggable [`StorageOpsBackend`] (for same-endpoint remote/custom operations).
     pub fn enqueue_backup_with_backend(
         &self,
         req: BackupRequest,
@@ -1096,8 +1016,6 @@ impl TaskQueueManager {
         self.enqueue_backup_with_backends(req, source_scope, Arc::clone(&backend), backend)
     }
 
-    /// Enqueues an asynchronous Backup task (Copy or Streaming ZIP64) bridging `source_backend`
-    /// to `dest_backend` with source-scoped titles and zero local temporary files.
     pub fn enqueue_backup_with_backends(
         &self,
         req: BackupRequest,
@@ -1180,7 +1098,6 @@ impl TaskQueueManager {
         id
     }
 
-    /// Enqueues an asynchronous Delete task executing against a pluggable [`StorageOpsBackend`].
     pub fn enqueue_delete_with_backend(
         &self,
         items: Vec<(PathBuf, u64)>,
@@ -1245,27 +1162,22 @@ impl TaskQueueManager {
         id
     }
 
-    /// Pauses a running or queued task.
     pub fn pause_task(&self, id: u64) {
         self.set_control(id, TaskControl::Pause);
     }
 
-    /// Resumes a paused task.
     pub fn resume_task(&self, id: u64) {
         self.set_control(id, TaskControl::Run);
     }
 
-    /// Retries a task paused on an error.
     pub fn retry_task(&self, id: u64) {
         self.set_control(id, TaskControl::Retry);
     }
 
-    /// Skips the currently failing file and continues the task.
     pub fn skip_failed_file(&self, id: u64) {
         self.set_control(id, TaskControl::Skip);
     }
 
-    /// Cancels a queued, running, or paused task cleanly.
     pub fn cancel_task(&self, id: u64) {
         let (lock, cv) = &*self.shared;
         let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1293,8 +1205,6 @@ impl TaskQueueManager {
         fire_repaint(repaint);
     }
 
-    /// Pauses all active/queued tasks that are not already paused and returns their IDs
-    /// so they can be resumed if the user declines a "Cancel All" confirmation.
     #[must_use]
     pub fn pause_all_active(&self) -> Vec<u64> {
         let (lock, cv) = &*self.shared;
@@ -1318,7 +1228,6 @@ impl TaskQueueManager {
         paused_ids
     }
 
-    /// Resumes tasks previously paused by [`TaskQueueManager::pause_all_active`].
     pub fn resume_tasks(&self, ids: &[u64]) {
         if ids.is_empty() {
             return;
@@ -1340,7 +1249,6 @@ impl TaskQueueManager {
         fire_repaint(repaint);
     }
 
-    /// Cancels all active, queued, and paused tasks cleanly.
     pub fn cancel_all_active(&self) {
         let (lock, cv) = &*self.shared;
         let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1374,7 +1282,6 @@ impl TaskQueueManager {
         fire_repaint(repaint);
     }
 
-    /// Removes a completed/cancelled task card from the visible list.
     pub fn dismiss_task(&self, id: u64) {
         let (lock, _) = &*self.shared;
         let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1386,7 +1293,6 @@ impl TaskQueueManager {
         fire_repaint(repaint);
     }
 
-    /// Dismisses all finished/cancelled tasks.
     pub fn dismiss_completed(&self) {
         let (lock, _) = &*self.shared;
         let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1409,7 +1315,6 @@ impl TaskQueueManager {
         fire_repaint(repaint);
     }
 
-    /// Drains any completed async delete reports so the UI can update `ScanTree`.
     #[must_use]
     pub fn poll_completed_deletes(&self) -> Vec<DeleteBatchReport> {
         if !self.has_completed_deletes.load(Ordering::Acquire) {
@@ -1421,10 +1326,6 @@ impl TaskQueueManager {
         std::mem::take(&mut inner.completed_deletes)
     }
 
-    /// Returns `true` if any active or queued task has not already been asked to cancel.
-    ///
-    /// Close guards should prefer this over checking `TaskStatus::is_active_or_queued` alone
-    /// so an already-cancelled task waiting on slow/hung network cleanup never blocks closing.
     #[must_use]
     pub fn has_uncancelled_active_tasks(&self) -> bool {
         let (lock, _) = &*self.shared;
@@ -1435,7 +1336,6 @@ impl TaskQueueManager {
             .any(|t| t.snapshot.status.is_active_or_queued() && t.control != TaskControl::Cancel)
     }
 
-    /// Captures a point-in-time snapshot of all tasks and aggregate progress/ETA.
     #[must_use]
     pub fn snapshot(&self) -> TaskQueueSnapshot {
         let (lock, _) = &*self.shared;
@@ -1483,8 +1383,6 @@ impl Drop for TaskQueueManager {
             }
             cv.notify_all();
         }
-        // Wait briefly for any fast local job to finish wiping partial files, but never stall
-        // the UI thread for multi-second network hangs when closing/exiting.
         let deadline = Instant::now() + Duration::from_millis(200);
         let (aj_lock, aj_cv) = &*self.active_jobs;
         let mut count = aj_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1506,10 +1404,6 @@ impl Drop for TaskQueueManager {
     }
 }
 
-/// Collects the unique physical disk IDs of any confirmed rotational HDDs touched by `paths`.
-///
-/// SSD/NVMe, Network, Cloud, and Unknown media types all return an empty list so tasks
-/// targeting them run immediately in parallel without waiting on any HDD lock.
 fn collect_hdd_disks_with_probe(paths: &[PathBuf], probe: &dyn DeviceProbe) -> Vec<String> {
     let mut disks: Vec<String> = Vec::new();
     let mut seen_ancestors: HashSet<PathBuf> = HashSet::new();
@@ -1551,9 +1445,6 @@ fn payload_probe_paths(payload: &QueuedJobPayload) -> Vec<PathBuf> {
     }
 }
 
-/// Finds the first pending task whose required HDD disk IDs are all currently idle,
-/// allowing SSD, network, unknown-media, and different-HDD tasks to run in parallel
-/// without head-of-line blocking behind a queued HDD task.
 fn find_next_runnable_pending(
     pending_order: &VecDeque<u64>,
     tasks: &[TaskRecord],
@@ -1576,9 +1467,6 @@ fn find_next_runnable_pending(
     None
 }
 
-/// RAII per-physical-HDD lock token allowing tasks on SSD, network, unknown media,
-/// or distinct HDDs to run concurrently while serializing tasks sharing the same physical HDD.
-/// Temporarily releases its HDD locks whenever a task parks in `Paused` or `PausedWithError`.
 struct RunningSlotGuard {
     shared: Arc<(Mutex<QueueInner>, Condvar)>,
     hdd_disks: Vec<String>,
@@ -1657,8 +1545,6 @@ impl TaskCtx<'_> {
         update_task(self.shared, self.task_id, f);
     }
 
-    /// Fast-path lock-free check for Pause/Cancel/Shutdown; acquires the queue mutex
-    /// ONLY when the user actually paused/cancelled the task or the app is shutting down.
     fn check_control(&self) -> Result<(), ()> {
         if !self.shutdown.load(Ordering::Relaxed)
             && self.control.load(Ordering::Acquire) == CTRL_RUN
@@ -1716,7 +1602,6 @@ fn worker_loop(
 ) {
     let (lock, cv) = &*shared;
     loop {
-        // Lazily probe physical HDD affinity for newly queued tasks outside the queue mutex.
         let unprobed: Vec<(u64, Vec<PathBuf>)> = {
             let inner = lock.lock().unwrap_or_else(|e| e.into_inner());
             if inner.shutdown {
@@ -1798,7 +1683,6 @@ fn worker_loop(
                     break (job, cb);
                 }
 
-                // Mark pending tasks waiting on a busy physical HDD so the UI explains why.
                 let mut updated_wait_msg = false;
                 let pending_ids: Vec<u64> = inner.pending_order.iter().copied().collect();
                 for tid in pending_ids {
@@ -1876,7 +1760,6 @@ fn worker_loop(
                 }
             });
         if spawn_res.is_err() {
-            // `slot` was already dropped inside the `Err` payload, releasing any HDD locks.
             update_task(&shared, task_id, |s| {
                 s.status = TaskStatus::Cancelled;
             });
@@ -1914,8 +1797,6 @@ fn wait_if_paused_or_cancelled(
         };
         match inner.tasks[rec_idx].control {
             TaskControl::Cancel => {
-                // Do NOT block on HDD locks or mark `Cancelled` yet — let cleanup wipe all
-                // partial destination files immediately before transitioning to `Cancelled`.
                 let rec = &mut inner.tasks[rec_idx];
                 if matches!(rec.snapshot.status, TaskStatus::Paused) {
                     rec.snapshot.status = TaskStatus::Running;
@@ -2043,8 +1924,6 @@ fn wait_on_error(
                 };
             }
             TaskControl::Cancel => {
-                // Transition out of PausedWithError immediately and run destination cleanup
-                // before marking `TaskStatus::Cancelled`.
                 if let Some(rec) = inner.tasks.iter_mut().find(|t| t.snapshot.id == task_id) {
                     rec.snapshot.status = TaskStatus::Running;
                     rec.snapshot.current_file_name =
@@ -2080,8 +1959,6 @@ fn is_sequential_media_path(path: &Path) -> bool {
     ScanScheduler::is_sequential_media(media)
 }
 
-/// Returns the byte interval between periodic `sync_data` flushes on large output files so
-/// OS dirty-page caches never accumulate multi-gigabyte backlogs that freeze progress bars.
 fn dest_sync_interval_bytes(path: &Path) -> u64 {
     let probe_path = nearest_existing_ancestor(path);
     let media = OsDeviceProbe.probe_media_type(&probe_path);
@@ -2092,7 +1969,6 @@ fn dest_sync_interval_bytes(path: &Path) -> u64 {
     }
 }
 
-/// Snapshot of system physical/virtual memory used to size RAM-first batch transfers safely.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SystemMemoryInfo {
     avail_phys_bytes: u64,
@@ -2101,7 +1977,6 @@ struct SystemMemoryInfo {
     memory_load_pct: u32,
 }
 
-/// Global byte counter tracking RAM currently leased across all concurrent RAM-batched tasks.
 static GLOBAL_RAM_BATCH_IN_USE: AtomicU64 = AtomicU64::new(0);
 
 const MIN_RAM_BATCH_BYTES: u64 = 32 * 1024 * 1024;
@@ -2186,10 +2061,6 @@ fn query_system_memory() -> Option<SystemMemoryInfo> {
     None
 }
 
-/// Computes a safe per-wave RAM buffer budget in bytes, honoring OS reserve headroom,
-/// global memory load, concurrent task usage, virtual address space, and 64-bit safety.
-///
-/// Returns `0` when memory pressure is high or headroom is insufficient (graceful streaming fallback).
 #[must_use]
 fn compute_ram_batch_budget(
     mem: SystemMemoryInfo,
@@ -2240,7 +2111,6 @@ fn current_ram_batch_budget(same_hdd: bool) -> (u64, u64) {
     (budget, global_cap)
 }
 
-/// RAII lease against `GLOBAL_RAM_BATCH_IN_USE` guaranteeing zero leaked budget on drop/cancel/panic.
 struct RamBudgetLease {
     held: AtomicU64,
 }
@@ -2312,11 +2182,6 @@ impl Drop for RamBudgetLease {
     }
 }
 
-/// Byte-level backpressure gate for overlapped producer-consumer RAM pipelines.
-///
-/// Readers acquire bytes before reading a file into RAM and writers release those exact bytes
-/// the instant the file finishes writing, preventing OOM even when a fast NVMe SSD feeds a
-/// slow HDD or network share, while guaranteeing zero budget leaks via `Drop`.
 struct RamBudgetGate {
     held: Mutex<u64>,
     cv: Condvar,
@@ -2334,9 +2199,6 @@ impl RamBudgetGate {
         }
     }
 
-    /// Reserves `bytes` against both this pipeline's limit and `GLOBAL_RAM_BATCH_IN_USE`.
-    /// Returns `Ok(true)` when reserved, `Ok(false)` if `bytes` exceeds the cap (caller should
-    /// stream directly), or `Err(())` when cancelled/aborted.
     fn acquire(
         &self,
         bytes: u64,
@@ -2353,7 +2215,6 @@ impl RamBudgetGate {
                 return Err(());
             }
             if *guard == 0 || guard.saturating_add(req) <= self.pipeline_limit {
-                // Attempt global reservation via lock-free CAS.
                 let mut cur = GLOBAL_RAM_BATCH_IN_USE.load(Ordering::Acquire);
                 let mut reserved_global = false;
                 loop {
@@ -2414,16 +2275,10 @@ impl Drop for RamBudgetGate {
     }
 }
 
-/// Optimal transfer execution strategy chosen from physical storage topology and live RAM headroom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TransferMode {
-    /// Same physical rotational HDD: strict alternating Read-then-Write waves so the single
-    /// mechanical head never bounces between source and destination tracks.
     AlternatingSameHdd,
-    /// Different physical drives, SSD/NVMe, Network, or Unknown media: overlapped parallel
-    /// producer-consumer RAM pipeline so source and destination saturate concurrently.
     OverlappedPipeline,
-    /// Low RAM / high memory pressure / 32-bit / tiny file count: minimal-footprint streaming.
     DirectStreaming,
 }
 
@@ -2443,7 +2298,6 @@ fn select_transfer_mode(
     }
 }
 
-/// Source & destination media characteristics guiding read/write concurrency and RAM transfer mode.
 #[derive(Debug, Clone, Copy)]
 struct TransferTopology {
     src_is_hdd: bool,
@@ -2550,8 +2404,6 @@ fn remove_single_entry_once(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Removes a single file or symlink/junction with read-only clearing and transient-lock retries
-/// (handling Windows Defender scans, Search Indexer, and SMB handle-close latency).
 fn force_remove_file_with_retry(path: &Path) -> Result<(), String> {
     const MAX_ATTEMPTS: usize = 12;
     let mut last_err: Option<io::Error> = None;
@@ -2587,7 +2439,6 @@ fn force_remove_file_with_retry(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Removes an empty directory with read-only clearing and retries for transient SMB/NTFS locks.
 fn force_remove_empty_dir_with_retry(dir: &Path) -> Result<(), String> {
     const MAX_ATTEMPTS: usize = 10;
     let mut last_err: Option<io::Error> = None;
@@ -2623,8 +2474,6 @@ fn force_remove_empty_dir_with_retry(dir: &Path) -> Result<(), String> {
     }
 }
 
-/// Recursively and symlink-safely removes `root` and every file/subdir inside it,
-/// clearing read-only bits and retrying on transient Windows/SMB handle locks.
 fn force_remove_dir_all_with_retry(root: &Path) -> Result<(), String> {
     let meta = match fs::symlink_metadata(root) {
         Ok(m) => m,
@@ -2714,8 +2563,6 @@ fn force_remove_dir_all_with_retry(root: &Path) -> Result<(), String> {
     }
 }
 
-/// Collects every non-existent directory from `target` upward (ordered deepest-first)
-/// before `create_dir_all` creates them, so cancellation can clean empty created ancestors too.
 fn collect_missing_ancestors(target: &Path) -> Vec<PathBuf> {
     let mut missing = Vec::new();
     let mut cur = target.to_path_buf();
@@ -2743,8 +2590,6 @@ fn cleanup_checkpoint_files(cp_path: Option<&Path>) {
     }
 }
 
-/// Opens a source file for sequential streaming (`FILE_FLAG_SEQUENTIAL_SCAN` on Windows)
-/// so multi-gigabyte reads maximize kernel read-ahead without polluting working-set cache.
 fn open_source_sequential(path: &Path) -> io::Result<File> {
     #[cfg(windows)]
     {
@@ -2761,8 +2606,6 @@ fn open_source_sequential(path: &Path) -> io::Result<File> {
     }
 }
 
-/// Buffered file writer that periodically commits dirty OS cache pages to storage every
-/// `sync_interval` bytes, preventing multi-second kernel write-throttling stalls on 2.5 GB+ files.
 struct PacedFileWriter {
     file: File,
     buf: Vec<u8>,
@@ -2845,9 +2688,6 @@ impl Seek for PacedFileWriter {
     }
 }
 
-/// Expands all staged source items into a flat manifest of files using up to 4
-/// parallel directory-walker threads for large trees, periodically reporting discovery
-/// progress and honoring Pause/Cancel without locking.
 fn expand_sources_to_manifest(
     ctx: &TaskCtx<'_>,
     sources: &[BackupSourceItem],
@@ -3025,8 +2865,6 @@ fn expand_sources_to_manifest(
     Ok(results.into_inner().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// Sliding-window throughput estimator (1.5-second horizon sampled every 80 ms)
-/// that tracks real committed I/O rate without lagging on stale cache bursts.
 struct SpeedMeter {
     started: Instant,
     last_sample: Instant,
@@ -3211,7 +3049,6 @@ fn run_backend_backup_job(
                     if let Some(parent) = dst_path.parent() {
                         let _ = dest_backend.mkdir_all(parent);
                     }
-                    // Attempt endpoint-native server-side copy when source and dest share a backend.
                     if same_endpoint {
                         if let Ok(ServerSideTransferOutcome::Completed) = dest_backend
                             .try_server_side_copy_or_move(&entry.source_path, &dst_path, false)
@@ -3718,8 +3555,6 @@ fn run_backup_job(ctx: &TaskCtx<'_>, req: BackupRequest, cp_path: Option<&Path>)
     }
 }
 
-/// Tracks every directory, partial file, and created target file written during a Copy backup
-/// so cancellation wipes 100% of traces whether targeting a new folder or an existing folder.
 struct CopyRollbackTracker {
     dest_root: PathBuf,
     created_root: bool,
@@ -3824,7 +3659,6 @@ impl CopyRollbackTracker {
             }
         }
 
-        // Remove all newly-created subdirectories deepest-first (preserving pre-existing files).
         let mut subdirs: Vec<PathBuf> = self
             .created_subdirs
             .lock()
@@ -3842,7 +3676,6 @@ impl CopyRollbackTracker {
                 let _ = force_remove_empty_dir_with_retry(dir);
             }
         }
-        // Also walk parents of removed files up to dest_root in case any intermediate dir became empty.
         for f in files.iter().rev() {
             let mut cur = f.parent();
             while let Some(dir) = cur {
@@ -3920,8 +3753,6 @@ enum RamReadOutcome {
     IoError(io::Error),
 }
 
-/// Reads a single source file completely into RAM with `try_reserve_exact` OOM safety,
-/// strict upper size bound (handling concurrently growing files), and chunked progress/cancel checks.
 fn read_file_into_ram_bounded<F>(
     src: &Path,
     expected_bytes: u64,
@@ -3967,8 +3798,6 @@ where
     }
 }
 
-/// Writes an in-memory file buffer to disk in 512 KiB slices with optional `.troy_part` staging,
-/// paced syncing for large files, and immediate cancellation support.
 fn write_ram_slice_to_file<F>(
     data: &[u8],
     dest: &Path,
@@ -4067,15 +3896,8 @@ fn run_copy_backup_inner(
     let outcomes = Mutex::new(vec![FileCheckpointState::Pending; file_count]);
     let files_ref = &checkpoint.files;
 
-    // Small files copied into a newly created destination folder skip the extra
-    // `.troy_part` + `rename` NTFS metadata roundtrip (full rollback still wipes `dest_root`).
     const DIRECT_WRITE_THRESHOLD: u64 = 1024 * 1024;
 
-    // Choose optimal transfer mode from physical storage topology and live RAM headroom:
-    // - Same physical HDD -> strict alternating Read-then-Write waves (zero head bounce!)
-    // - Different drives / SSD / Network / Unknown -> overlapped parallel producer-consumer
-    //   pipeline (readers & writers run simultaneously at full per-media concurrency!)
-    // - Low RAM / high memory load / < 8 small files -> direct streaming.
     let (init_budget, init_global_cap) = current_ram_batch_budget(topology.same_physical_hdd);
     let max_ram_file_bytes = (init_budget / 4).clamp(4 * 1024 * 1024, 32 * 1024 * 1024);
     let mut ram_candidates: Vec<usize> = Vec::new();
@@ -4098,9 +3920,6 @@ fn run_copy_backup_inner(
         stream_indices.sort_unstable();
     }
 
-    // Phase 1A: Different drives / SSD / Network -> Overlapped Producer-Consumer RAM Pipeline.
-    // Readers and writers execute simultaneously at each drive's optimal concurrency while
-    // `RamBudgetGate` enforces strict live memory backpressure.
     if batch_mode == TransferMode::OverlappedPipeline && !aborted.load(Ordering::Relaxed) {
         let pipeline_limit = init_budget.min(512 * 1024 * 1024);
         let gate = RamBudgetGate::new(pipeline_limit, init_global_cap);
@@ -4133,7 +3952,6 @@ fn run_copy_backup_inner(
             let error_gate_ref = &error_gate;
             let created_dirs_ref = &created_dirs;
 
-            // Spawn parallel reader pool (1 on HDD, 4 on SSD/Unknown, 6 on Network).
             for _ in 0..r_workers {
                 let tx_r = tx.clone();
                 scope.spawn(move || loop {
@@ -4340,7 +4158,6 @@ fn run_copy_backup_inner(
             }
             drop(tx);
 
-            // Spawn parallel writer pool simultaneously draining RAM buffers to destination.
             for _ in 0..w_workers {
                 let rx_w = rx.clone();
                 scope.spawn(move || {
@@ -4591,8 +4408,6 @@ fn run_copy_backup_inner(
         drop(gate);
     }
 
-    // Phase 1B: Same physical rotational HDD ONLY -> Strict Alternating Read-then-Write RAM waves
-    // so the single mechanical disk head reads continuously into RAM and then writes continuously.
     let mut cursor = 0usize;
     while batch_mode == TransferMode::AlternatingSameHdd
         && cursor < ram_candidates.len()
@@ -4604,7 +4419,6 @@ fn run_copy_backup_inner(
         }
         let (wave_budget, global_cap) = current_ram_batch_budget(topology.same_physical_hdd);
         if wave_budget < MIN_RAM_BATCH_BYTES {
-            // RAM pressure rose mid-transfer: seamlessly fall back to streaming for remaining files.
             stream_indices.extend_from_slice(&ram_candidates[cursor..]);
             break;
         }
@@ -4644,7 +4458,6 @@ fn run_copy_backup_inner(
         let next_read = AtomicUsize::new(0);
         let r_workers = topology.read_workers.min(wave_indices.len()).max(1);
 
-        // Sub-phase 1A: Pure Read into RAM (wide translucent bar moves ahead).
         thread::scope(|scope| {
             for _ in 0..r_workers {
                 scope.spawn(|| loop {
@@ -4660,7 +4473,6 @@ fn run_copy_backup_inner(
                     let item = &files_ref[idx];
                     let dest_file = dest_root.join(&item.relative_path);
 
-                    // Resume check: already completed and matching destination size -> skip cleanly.
                     if item.state == FileCheckpointState::Completed
                         && fs::metadata(&dest_file).is_ok_and(|m| m.len() == item.expected_bytes)
                     {
@@ -4839,14 +4651,12 @@ fn run_copy_backup_inner(
             break;
         }
 
-        // Push final read-wave progress so the wide bar shows the complete RAM batch before writes begin.
         ctx.update(|s| {
             s.ram_batch_active = true;
             s.buffered_bytes = buffered_bytes_atomic.load(Ordering::Relaxed);
             s.completed_bytes = completed_bytes_atomic.load(Ordering::Relaxed);
         });
 
-        // Sub-phase 1B: Pure Write from RAM to disk (vivid blue bar chases the wide reading bar).
         let next_write = AtomicUsize::new(0);
         let w_workers = topology.write_workers.min(wave_indices.len()).max(1);
         thread::scope(|scope| {
@@ -5096,7 +4906,6 @@ fn run_copy_backup_inner(
                                 }
                             }
                         }
-                        // Free this file's RAM and global budget immediately after writing.
                         drop(data);
                         wave_lease.release_bytes(leased_bytes);
                         if aborted.load(Ordering::Relaxed) {
@@ -5110,7 +4919,6 @@ fn run_copy_backup_inner(
         drop(wave_lease);
     }
 
-    // Phase 2: Streaming copy for large files (and any low-RAM / fallback files).
     if !stream_indices.is_empty() && !aborted.load(Ordering::Relaxed) {
         let worker_count =
             if stream_indices.len() >= 8 && !topology.src_is_hdd && !topology.dst_is_hdd {
@@ -5156,9 +4964,6 @@ fn run_copy_backup_inner(
                         let use_direct =
                             created_root && item.expected_bytes <= DIRECT_WRITE_THRESHOLD;
 
-                        // Large files (>= 8 MiB):
-                        // - Same physical HDD -> alternating 8-16 MiB Read-then-Write blocks (32x fewer seeks!)
-                        // - Different drives / SSD / Network -> overlapped 2-thread recycled-ring pipeline!
                         let (large_budget, large_cap) = if item.expected_bytes >= 8 * 1024 * 1024 {
                             current_ram_batch_budget(topology.same_physical_hdd)
                         } else {
@@ -5678,9 +5483,6 @@ fn run_copy_backup_inner(
     Ok(skipped_files_atomic.load(Ordering::Relaxed))
 }
 
-/// Copies a large file across different drives (or SSD/Network) using a 2-thread
-/// zero-allocation recycled `1 MiB` buffer ring so source reads and destination writes
-/// execute 100% concurrently (`max(T_read, T_write)` instead of `T_read + T_write`).
 #[allow(clippy::too_many_arguments)]
 fn copy_single_file_pipelined<FR, FW>(
     src: &Path,
@@ -5793,8 +5595,6 @@ where
                     Some((src.to_path_buf(), e));
                 break;
             }
-            // Returning the buffer to `free_tx` fails harmlessly once the reader hits EOF
-            // and drops `free_rx`; keep draining `data_rx` until all buffered chunks are written.
             let _ = free_tx.send(buf);
         }
         drop(data_rx);
@@ -5823,9 +5623,6 @@ where
     Ok(total_copied.load(Ordering::Acquire))
 }
 
-/// Copies a large file on the same physical HDD in large RAM blocks (8–16 MiB) so disk heads
-/// read sequentially for tens of megabytes and then write sequentially, slashing seeks by 32x
-/// while reporting progress every 512 KiB for smooth UI and millisecond cancel response.
 #[allow(clippy::too_many_arguments)]
 fn copy_single_file_buffered_blocks<FR, FW>(
     src: &Path,
@@ -6069,8 +5866,6 @@ fn run_zip_backup(
             return Err(cleanup_zip_artifacts(ctx, &part_zip, &created_ancestors));
         }
 
-        // Check whether a consecutive run of >= MIN_BATCH_FILE_COUNT small files can be
-        // prefetched into RAM in one read wave before compressing/writing to the archive.
         let mut run_len = 0usize;
         while idx + run_len < checkpoint.files.len()
             && run_len < ZIP_RAM_MAX_WAVE_FILES
@@ -6088,9 +5883,6 @@ fn run_zip_backup(
             && ram_budget >= MIN_RAM_BATCH_BYTES
             && !topology.same_physical_hdd
         {
-            // Different drives / SSD / Network: Overlapped Producer-Consumer Prefetch Pipeline.
-            // Parallel readers prefetch files into bounded RAM WHILE ZipStreamWriter compresses
-            // and writes already-read files concurrently with zero wave barrier.
             let pipe_limit = ram_budget.min(256 * 1024 * 1024);
             let gate = RamBudgetGate::new(pipe_limit, global_cap);
             let (tx, rx) = crossbeam_channel::bounded::<ZipPrefetchEntry>(128);
@@ -6329,7 +6121,6 @@ fn run_zip_backup(
                 }
                 drop(tx);
 
-                // Consumer: compress & write arriving RAM buffers concurrently with readers.
                 while let Ok(ZipPrefetchEntry {
                     idx: file_idx,
                     data,
@@ -6608,7 +6399,6 @@ fn run_zip_backup(
                 s.completed_bytes = completed_bytes;
             });
 
-            // Sub-phase A: Read small-file batch into RAM (wide translucent bar moves ahead).
             thread::scope(|scope| {
                 for _ in 0..r_workers {
                     scope.spawn(|| loop {
@@ -6781,7 +6571,6 @@ fn run_zip_backup(
                 return Err(cleanup_zip_artifacts(ctx, &part_zip, &created_ancestors));
             }
 
-            // Sub-phase B: Compress & write prefetched batch sequentially (blue bar chases wide bar).
             for slot in &slots {
                 if ctx.check_control().is_err() {
                     drop(zip_writer);
@@ -6987,7 +6776,6 @@ fn run_zip_backup(
             continue;
         }
 
-        // Standard streaming ZIP path (large files >= 4 MiB or short runs / low RAM).
         let item = checkpoint.files[idx].clone();
         let rel_str = item.relative_path.to_string_lossy().replace('\\', "/");
         if idx == 0
@@ -7100,7 +6888,6 @@ fn run_zip_backup(
                 }
                 Err(e) => {
                     if e.kind() == io::ErrorKind::Interrupted && e.to_string() == "cancelled" {
-                        // Drop immediately without flushing/truncating before removing `.troy_part`.
                         drop(zip_writer);
                         return Err(cleanup_zip_artifacts(ctx, &part_zip, &created_ancestors));
                     }
@@ -7150,7 +6937,6 @@ fn run_zip_backup(
         idx += 1;
     }
 
-    // Final cancel check BEFORE finalizing and committing `.zip.troy_part -> .zip`.
     if ctx.check_control().is_err() {
         drop(zip_writer);
         return Err(cleanup_zip_artifacts(ctx, &part_zip, &created_ancestors));
@@ -7178,7 +6964,6 @@ fn run_zip_backup(
         }
     }
 
-    // Final cancel check right before touching `dest_zip` so cancelling during finalize wipes `.troy_part`.
     if ctx.check_control().is_err() {
         return Err(cleanup_zip_artifacts(ctx, &part_zip, &created_ancestors));
     }
@@ -7201,8 +6986,6 @@ fn run_zip_backup(
     Ok(skipped_files)
 }
 
-/// Permanently removes a staged path, using a 4-thread parallel file deleter for
-/// large directories while staying strictly symlink/junction-safe, read-only-safe, and retried.
 fn remove_permanently_fast(path: &Path) -> Result<(), String> {
     force_remove_dir_all_with_retry(path)
 }
@@ -7366,8 +7149,6 @@ fn run_delete_job(
     let mut done_files = 0usize;
     let mut last_ui_push = Instant::now() - Duration::from_millis(100);
 
-    // Phase 1: Atomically move each item into a per-parent hidden staging directory
-    // on the same volume so cancellation before commit restores every item instantaneously.
     for (idx, (path, size)) in items.into_iter().enumerate() {
         if ctx.check_control().is_err() {
             rollback_staged_deletes(ctx.shared, ctx.task_id, &staged_items, &stage_dirs);
@@ -7385,7 +7166,6 @@ fn run_delete_job(
             last_ui_push = Instant::now();
         }
 
-        // Re-verify safety policy (including canonicalized non-symlink target).
         if let Err(reason) = policy.check(&path) {
             combined.failed.push((path, reason.to_string()));
             done_bytes = done_bytes.saturating_add(size);
@@ -7463,13 +7243,11 @@ fn run_delete_job(
         }
     }
 
-    // Final cancel check before irreversible commit.
     if ctx.check_control().is_err() {
         rollback_staged_deletes(ctx.shared, ctx.task_id, &staged_items, &stage_dirs);
         return;
     }
 
-    // Phase 2: Commit staged deletions and remove temporary staging folders.
     for (i, entry) in staged_items.iter().enumerate() {
         if ctx.check_control().is_err() {
             rollback_staged_deletes(ctx.shared, ctx.task_id, &staged_items[i..], &stage_dirs);

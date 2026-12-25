@@ -1,5 +1,3 @@
-//! Pure-Rust `.xlsx` (OOXML SpreadsheetML) exporter for the Collector table.
-
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
@@ -8,9 +6,6 @@ use troy_model::{format_size, format_unix_timestamp, CollectorEntry, SizeUnit};
 
 use crate::zip_writer::{ZipCompressionLevel, ZipStreamWriter};
 
-/// Exports `entries` to a standards-compliant Excel `.xlsx` workbook at `out_path`.
-///
-/// Columns: `Full Path`, `Name`, `Type`, `Created`, `Modified`, `Size (Bytes)`, `Size`.
 pub fn export_collector_to_xlsx(
     entries: &[CollectorEntry],
     size_unit: SizeUnit,
@@ -124,7 +119,6 @@ fn build_sheet_xml(entries: &[CollectorEntry], size_unit: SizeUnit) -> String {
 "#,
     );
 
-    // Header row (style 1 = bold shaded header).
     xml.push_str("<row r=\"1\">");
     for (col, title) in [
         ("A", "Full Path"),

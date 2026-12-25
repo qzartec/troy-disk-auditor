@@ -1,5 +1,3 @@
-//! Cross-platform file/folder owner lookup and parallel `ScanTree` owner indexing.
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,18 +6,11 @@ use std::sync::Mutex;
 use rayon::prelude::*;
 use troy_model::{DriveMediaType, NodeId, ScanTree, OWNER_UNKNOWN};
 
-/// Returns `true` when automatic post-scan owner indexing is safe and cheap for `media_type`.
-///
-/// For [`DriveMediaType::Network`] (SMB/NAS) and [`DriveMediaType::Cloud`], per-file ACL /
-/// `GetNamedSecurityInfoW` round-trips can take minutes over WAN/VPN, so owner indexing is
-/// deferred and opt-in only.
 #[must_use]
 pub const fn should_auto_index_owners(media_type: DriveMediaType) -> bool {
     !matches!(media_type, DriveMediaType::Network | DriveMediaType::Cloud)
 }
 
-/// Indexes owners for `tree` honoring media policy: for [`DriveMediaType::Network`] /
-/// [`DriveMediaType::Cloud`], skips indexing (returning `None`) unless `explicit_opt_in` is `true`.
 #[must_use]
 pub fn index_tree_owners_for_media(
     tree: &ScanTree,
@@ -33,21 +24,12 @@ pub fn index_tree_owners_for_media(
     index_tree_owners(tree, cancel)
 }
 
-/// Queries the OS display name for the owner of `path`.
-///
-/// On Windows this resolves `DOMAIN\Account` (or `Account` / SID string) via
-/// `GetNamedSecurityInfoW` + `LookupAccountSidW`. On Unix this returns `uid:<id>`.
 #[must_use]
 pub fn lookup_path_owner(path: &Path) -> String {
     let mut cache = HashMap::new();
     lookup_path_owner_cached(path, &mut cache)
 }
 
-/// Bulk-indexes owners for every non-removed leaf node in `tree` using parallel I/O
-/// workers with SID-to-name caching.
-///
-/// Returns `(owners, node_owners)` ready for [`ScanTree::set_owner_table`].
-/// If `cancel` is set to `true`, stops early and returns `None`.
 #[must_use]
 pub fn index_tree_owners(tree: &ScanTree, cancel: &AtomicBool) -> Option<(Vec<String>, Vec<u16>)> {
     let total_nodes = tree.len();
@@ -55,7 +37,6 @@ pub fn index_tree_owners(tree: &ScanTree, cancel: &AtomicBool) -> Option<(Vec<St
         return Some((Vec::new(), Vec::new()));
     }
 
-    // Collect (NodeId, PathBuf) for all non-removed leaf nodes iteratively (no recursion).
     let mut targets: Vec<(NodeId, PathBuf)> = Vec::new();
     let mut stack: Vec<(NodeId, PathBuf)> = vec![(NodeId::ROOT, tree.root_path.clone())];
     while let Some((id, path)) = stack.pop() {
@@ -91,8 +72,6 @@ pub fn index_tree_owners(tree: &ScanTree, cancel: &AtomicBool) -> Option<(Vec<St
         Mutex::new((Vec::new(), HashMap::new()));
     let sid_cache: Mutex<HashMap<Vec<u8>, String>> = Mutex::new(HashMap::new());
 
-    // Process in parallel chunks so each worker maintains a thread-local SID cache
-    // and only touches the shared mutex on cache misses.
     let results: Vec<(NodeId, u16)> = targets
         .par_chunks(256)
         .flat_map_iter(|chunk| {

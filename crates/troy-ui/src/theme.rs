@@ -1,5 +1,3 @@
-//! "Luminous Precision" egui theme integration and 1-pass ambient glow rendering.
-
 use std::f32::consts::TAU;
 use std::hash::{Hash, Hasher};
 
@@ -7,19 +5,16 @@ use egui::epaint::{Mesh, Vertex};
 use egui::{Color32, Context, CornerRadius, Painter, Pos2, Rect, Stroke, StrokeKind, Visuals};
 use troy_model::{GaugeLevel, Rgba8, ThemeMode, ThemePalette};
 
-/// Converts a domain [`Rgba8`] color into an [`egui::Color32`].
 #[must_use]
 pub fn to_color32(c: Rgba8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a)
 }
 
-/// Returns a copy of `c` with its alpha multiplied by `factor` (clamped to `[0, 1]`).
 #[must_use]
 pub fn scale_alpha(c: Color32, factor: f32) -> Color32 {
     c.gamma_multiply(factor.clamp(0.0, 1.0))
 }
 
-/// Resolves the active [`ThemePalette`] from user [`ThemeMode`], OS dark mode, and Admin state.
 #[must_use]
 pub const fn resolve_palette(mode: ThemeMode, is_admin: bool, system_dark: bool) -> ThemePalette {
     let dark = match mode {
@@ -36,7 +31,6 @@ pub const fn resolve_palette(mode: ThemeMode, is_admin: bool, system_dark: bool)
     }
 }
 
-/// Stable hash of a [`ThemePalette`] for use in sunburst geometry cache keys.
 #[must_use]
 pub fn theme_hash(palette: &ThemePalette) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -48,7 +42,6 @@ pub fn theme_hash(palette: &ThemePalette) -> u64 {
     hasher.finish()
 }
 
-/// Maps a disk [`GaugeLevel`] to the semantic color token in `palette`.
 #[must_use]
 pub fn gauge_color(level: GaugeLevel, palette: &ThemePalette) -> Color32 {
     match level {
@@ -65,7 +58,6 @@ pub fn gauge_color(level: GaugeLevel, palette: &ThemePalette) -> Color32 {
     }
 }
 
-/// Applies the "Luminous Precision" [`ThemePalette`] to an [`egui::Context`].
 pub fn apply_theme(ctx: &Context, palette: &ThemePalette) {
     let mut visuals = if palette.is_dark {
         Visuals::dark()
@@ -138,7 +130,6 @@ pub fn apply_theme(ctx: &Context, palette: &ThemePalette) {
     });
 }
 
-/// Paints a card background with a crisp 1 px specular rim (zero blur / zero FBO).
 pub fn paint_card_frame(
     painter: &Painter,
     rect: Rect,
@@ -156,9 +147,6 @@ pub fn paint_card_frame(
     );
 }
 
-/// Renders a strictly 1-pass vertex-colored radial fan [`Mesh`] for ambient glow.
-///
-/// Uses zero blur shaders, zero offscreen FBOs, and zero 3D pipelines.
 pub fn paint_ambient_glow(painter: &Painter, center: Pos2, radius: f32, tint_rgba: Color32) {
     if radius <= 1.0 || tint_rgba.a() == 0 {
         return;
@@ -197,7 +185,6 @@ pub fn paint_ambient_glow(painter: &Painter, center: Pos2, radius: f32, tint_rgb
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// Use the system UI faces where installed. Keep egui's bundled glyph fallbacks.
 pub fn install_fonts(ctx: &Context) {
     use egui::{FontData, FontDefinitions, FontFamily, FontId, TextStyle};
     let mut fonts = FontDefinitions::default();
@@ -245,7 +232,6 @@ pub fn install_fonts(ctx: &Context) {
     }
 }
 
-/// The native window uses the same artwork as the Windows executable.
 pub fn window_icon() -> egui::IconData {
     static ICON: std::sync::OnceLock<egui::IconData> = std::sync::OnceLock::new();
     ICON.get_or_init(|| {
@@ -286,7 +272,6 @@ pub(crate) fn paint_logo(painter: &Painter, rect: Rect) {
     );
 }
 
-/// Orange is reserved for files and folders queued for deletion on the map.
 pub(crate) fn staged_color(palette: &ThemePalette) -> Color32 {
     if palette.is_dark {
         Color32::from_rgb(255, 148, 51)
@@ -295,7 +280,6 @@ pub(crate) fn staged_color(palette: &ThemePalette) -> Color32 {
     }
 }
 
-/// Pale muted orange for files and folders already locked inside a running/queued task.
 pub(crate) fn in_flight_color(palette: &ThemePalette) -> Color32 {
     if palette.is_dark {
         Color32::from_rgb(166, 120, 86)

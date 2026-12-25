@@ -1,4 +1,3 @@
-//! Shared vector symbols, motion and accessible controls.
 use crate::theme::{scale_alpha, to_color32};
 use egui::{
     vec2, Align2, Color32, FontId, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind,
@@ -11,7 +10,6 @@ pub fn title(ui: &Ui, size: f32) -> FontId {
     FontId::new(size, egui::TextStyle::Heading.resolve(ui.style()).family)
 }
 
-/// Elide by measured glyph width, including paths with non-ASCII characters.
 pub fn line(p: &Painter, at: Pos2, width: f32, text: &str, font: FontId, color: Color32) -> Rect {
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.0));
@@ -21,7 +19,6 @@ pub fn line(p: &Painter, at: Pos2, width: f32, text: &str, font: FontId, color: 
     rect
 }
 
-/// Center-aligned single-line text truncated cleanly to `width`.
 pub fn centered_line(
     p: &Painter,
     center: Pos2,
@@ -220,7 +217,6 @@ pub fn measure_button_width(
     (text_w + gap + 24.0).ceil().max(min_width)
 }
 
-/// Renders an icon-only button while preserving `accessible_label` for accessibility and tests.
 pub fn icon_button(
     ui: &mut Ui,
     pal: &ThemePalette,
@@ -343,7 +339,6 @@ fn button_impl(
     resp
 }
 
-/// A rounded arc with an interpolated color along the sweep.
 pub fn sweep(p: &Painter, c: Pos2, r: f32, start: f32, span: f32, w: f32, colors: [Color32; 2]) {
     if span <= 0.001 || r <= 0. {
         return;

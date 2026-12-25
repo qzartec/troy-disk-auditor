@@ -1,6 +1,3 @@
-//! Platform-independent keyboard shortcut mapping (Windows / Linux).
-
-/// Platform-independent logical key codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KeyCode {
     Enter,
@@ -20,7 +17,6 @@ pub enum KeyCode {
     Char(char),
 }
 
-/// Active keyboard modifier flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub struct Modifiers {
     pub ctrl: bool,
@@ -56,7 +52,6 @@ impl Modifiers {
     };
 }
 
-/// Semantic UI actions mapped from keyboard shortcuts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShortcutAction {
     DrillDown,
@@ -81,7 +76,6 @@ pub enum ShortcutAction {
     ToggleAltPurgeable,
 }
 
-/// Maps `(modifiers, key)` to a semantic [`ShortcutAction`], if bound.
 #[must_use]
 pub fn map_shortcut(modifiers: Modifiers, key: KeyCode) -> Option<ShortcutAction> {
     let ch = match key {

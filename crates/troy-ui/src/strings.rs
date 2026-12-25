@@ -1,18 +1,9 @@
-//! Pluggable UI localization contract (`TroyStrings`) with a zero-allocation
-//! default English implementation for standalone `troy-app`.
-//!
-//! External host applications can supply a localized implementation
-//! covering all 6 languages (`ru`, `en`, `de`, `es`, `fr`, `zh`) without forking `troy-ui`.
-
 use std::borrow::Cow;
 
 use troy_model::{FileCategory, MotionPreset, SizeUnit, ThemeMode};
 use troy_platform::ZipCompressionLevel;
 
-/// Complete localization provider covering every user-facing string, tooltip,
-/// dialog title, button, status, and table header in `troy-ui`.
 pub trait TroyStrings: Send + Sync {
-    // ── Toolbar & Chrome ───────────────────────────────────────────────────
     fn app_brand(&self) -> Cow<'static, str> {
         Cow::Borrowed("QZARTEC")
     }
@@ -103,7 +94,6 @@ pub trait TroyStrings: Send + Sync {
         Cow::Borrowed("[hidden]")
     }
 
-    // ── Quick Preview ──────────────────────────────────────────────────────
     fn quick_preview_title(&self, title: &str) -> String {
         format!("Quick Preview — {title}")
     }
@@ -120,7 +110,6 @@ pub trait TroyStrings: Send + Sync {
         Cow::Borrowed("Close (Esc)")
     }
 
-    // ── Scanning Screen ────────────────────────────────────────────────────
     fn scanning_status_queued_hdd(&self) -> Cow<'static, str> {
         Cow::Borrowed("Queued (HDD)")
     }
@@ -149,7 +138,6 @@ pub trait TroyStrings: Send + Sync {
         Cow::Borrowed("Scan speed")
     }
 
-    // ── Sidebar & Map Key ──────────────────────────────────────────────────
     fn folder_fallback(&self) -> Cow<'static, str> {
         Cow::Borrowed("Folder")
     }
@@ -247,7 +235,6 @@ pub trait TroyStrings: Send + Sync {
         Cow::Borrowed("Reset Zoom")
     }
 
-    // ── Collector & Delete Confirmation ────────────────────────────────────
     fn collector_title(&self) -> Cow<'static, str> {
         Cow::Borrowed("Collector")
     }
@@ -339,7 +326,6 @@ pub trait TroyStrings: Send + Sync {
         Cow::Borrowed("Confirm Delete")
     }
 
-    // ── Owner Filter ───────────────────────────────────────────────────────
     fn owners_header(&self) -> Cow<'static, str> {
         Cow::Borrowed("Owners")
     }
@@ -362,7 +348,6 @@ pub trait TroyStrings: Send + Sync {
         Cow::Borrowed("Index Owners")
     }
 
-    // ── Backup Dialog & Destination Picker ─────────────────────────────────
     fn backup_dialog_title(&self) -> Cow<'static, str> {
         Cow::Borrowed("Backup Selected Items")
     }
@@ -483,7 +468,6 @@ pub trait TroyStrings: Send + Sync {
         Cow::Borrowed("Original files WILL BE DELETED after backup completes!")
     }
 
-    // ── Task Queue & Cancel All Dialog ─────────────────────────────────────
     fn cancel_all_tasks_title(&self) -> Cow<'static, str> {
         Cow::Borrowed("Cancel All Tasks")
     }
@@ -505,6 +489,9 @@ pub trait TroyStrings: Send + Sync {
     fn clear_done_button(&self) -> Cow<'static, str> {
         Cow::Borrowed("Clear done")
     }
+    fn done_close_button(&self) -> Cow<'static, str> {
+        Cow::Borrowed("DONE. Close")
+    }
     fn task_done_badge(&self) -> Cow<'static, str> {
         Cow::Borrowed("DONE")
     }
@@ -518,7 +505,6 @@ pub trait TroyStrings: Send + Sync {
         format!("Tasks — {total} completed")
     }
 
-    // ── Sunburst Hover Readout Bar ─────────────────────────────────────────
     fn readout_badge_folder(&self) -> Cow<'static, str> {
         Cow::Borrowed("FOLDER")
     }
@@ -577,7 +563,6 @@ pub trait TroyStrings: Send + Sync {
         Cow::Borrowed("Unaccounted volume space")
     }
 
-    // ── Toasts ─────────────────────────────────────────────────────────────
     fn toast_backup_queued(&self) -> Cow<'static, str> {
         Cow::Borrowed("Backup queued in background")
     }
@@ -592,7 +577,6 @@ pub trait TroyStrings: Send + Sync {
     }
 }
 
-/// Default built-in English localization used by standalone `troy-app`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DefaultEnglishStrings;
 

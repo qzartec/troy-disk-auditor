@@ -1,6 +1,3 @@
-//! Pure geometry, hit-testing, geometry cache, and analytical spring motion
-//! engine ("Luminous Precision / Zero-Waste Motion") for the sunburst diagram.
-
 pub mod cache;
 pub mod layout;
 pub mod motion;
@@ -15,7 +12,6 @@ pub use motion::{
 };
 pub use spring::{SpringParams, SpringState};
 
-/// Returns the crate identifier for workspace bootstrap checks.
 #[must_use]
 pub const fn crate_name() -> &'static str {
     "troy-sunburst"

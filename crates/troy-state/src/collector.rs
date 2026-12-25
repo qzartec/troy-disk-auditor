@@ -1,6 +1,3 @@
-//! Collector staging state, ancestor/descendant deduplication, path safety checks,
-//! and the 5-second Orbital Fuse deletion countdown timer.
-
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -8,10 +5,8 @@ use std::time::UNIX_EPOCH;
 use troy_model::{CollectorEntry, CollectorRejectReason, CollectorSummary, NodeId, ScanTree};
 use troy_platform::SystemPathsPolicy;
 
-/// Duration of the cancellable Orbital Fuse countdown before deletion executes.
 pub const DELETE_COUNTDOWN_SECS: f32 = 10.0;
 
-/// Sortable column in the expanded Collector table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CollectorSortColumn {
     FullPath,
@@ -23,7 +18,6 @@ pub enum CollectorSortColumn {
 
 type InFlightTaskItems = (u64, Vec<(Option<NodeId>, PathBuf)>);
 
-/// State of the Collector staging dock and its deletion countdown.
 #[derive(Debug, Clone, Default)]
 pub struct CollectorState {
     entries: Vec<CollectorEntry>,
@@ -41,14 +35,11 @@ pub struct CollectorState {
 }
 
 impl CollectorState {
-    /// Creates an empty, collapsed Collector.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Toggles sort on `column` (reversing direction if already active, otherwise
-    /// defaulting to descending for size/dates and ascending for full path).
     pub fn toggle_sort(&mut self, column: CollectorSortColumn) {
         if self.sort_column == column {
             self.sort_ascending = !self.sort_ascending;
@@ -58,7 +49,6 @@ impl CollectorState {
         }
     }
 
-    /// Returns entries filtered by `search_query` and sorted by `(sort_column, sort_ascending)`.
     #[must_use]
     pub fn filtered_sorted_entries(&self) -> Vec<&CollectorEntry> {
         let query = self.search_query.trim().to_lowercase();
@@ -96,47 +86,39 @@ impl CollectorState {
         list
     }
 
-    /// Returns the currently staged entries.
     #[must_use]
     pub fn entries(&self) -> &[CollectorEntry] {
         &self.entries
     }
 
-    /// Returns `true` if no entries are staged.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    /// Returns `true` if the Collector drawer is expanded.
     #[must_use]
     pub const fn is_expanded(&self) -> bool {
         self.expanded
     }
 
-    /// Toggles the expanded/collapsed state of the Collector drawer.
     pub fn toggle_expanded(&mut self) {
         self.expanded = !self.expanded;
     }
 
-    /// Explicitly sets the expanded state of the Collector drawer.
     pub fn set_expanded(&mut self, expanded: bool) {
         self.expanded = expanded;
     }
 
-    /// Returns the remaining countdown seconds when Orbital Fuse is active.
     #[must_use]
     pub const fn countdown_remaining_sec(&self) -> Option<f32> {
         self.countdown_remaining_sec
     }
 
-    /// Returns `true` while the 5-second deletion countdown is running.
     #[must_use]
     pub const fn is_countdown_active(&self) -> bool {
         self.countdown_remaining_sec.is_some()
     }
 
-    /// Returns the countdown progress in `[0.0, 1.0]` (`0.0` at start, `1.0` when expired).
     #[must_use]
     pub fn countdown_progress(&self) -> f32 {
         match self.countdown_remaining_sec {
@@ -145,47 +127,39 @@ impl CollectorState {
         }
     }
 
-    /// Returns the most recent rejection reason, if any.
     #[must_use]
     pub const fn last_rejected_reason(&self) -> Option<CollectorRejectReason> {
         self.last_rejected_reason
     }
 
-    /// Clears the last rejection indicator.
     pub fn clear_rejected_reason(&mut self) {
         self.last_rejected_reason = None;
     }
 
-    /// Returns `true` immediately after a countdown was cancelled by the user.
     #[must_use]
     pub const fn delete_cancelled_flash(&self) -> bool {
         self.delete_cancelled_flash
     }
 
-    /// Clears the `DeleteCancelled` UI flash flag.
     pub fn clear_delete_cancelled_flash(&mut self) {
         self.delete_cancelled_flash = false;
     }
 
-    /// Computes aggregate item count, directory/file counts, and byte totals.
     #[must_use]
     pub fn summary(&self) -> CollectorSummary {
         CollectorSummary::from_entries(&self.entries)
     }
 
-    /// Monotonic revision bumped whenever staged or in-flight items change (O(1) change detection).
     #[must_use]
     pub const fn revision(&self) -> u64 {
         self.revision
     }
 
-    /// Checks whether a node ID is currently staged (O(1)).
     #[must_use]
     pub fn contains_node(&self, node_id: NodeId) -> bool {
         self.staged_ids.contains(&node_id)
     }
 
-    /// Return the staged item responsible for this node, including a queued parent.
     #[must_use]
     pub fn covering_node(&self, tree: &ScanTree, mut id: NodeId) -> Option<NodeId> {
         if self.staged_ids.is_empty() {
@@ -221,8 +195,6 @@ impl CollectorState {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    /// Moves all currently staged entries out of the active Collector and locks them
-    /// as in-flight under `task_id` (rendered in pale orange and non-clickable until finished).
     pub fn lock_entries_for_task(&mut self, task_id: u64) {
         if self.entries.is_empty() {
             return;
@@ -246,7 +218,6 @@ impl CollectorState {
         self.delete_cancelled_flash = false;
     }
 
-    /// Retains in-flight locks only for tasks whose IDs are still active (non-terminal).
     pub fn retain_in_flight_tasks(&mut self, active_task_ids: &[u64]) {
         let before = self.in_flight.len();
         self.in_flight
@@ -256,13 +227,11 @@ impl CollectorState {
         }
     }
 
-    /// Checks whether `node_id` is directly locked in an active background task (O(1)).
     #[must_use]
     pub fn is_node_in_flight(&self, node_id: NodeId) -> bool {
         self.in_flight_ids.contains(&node_id)
     }
 
-    /// Returns the in-flight item covering `id` (itself or an ancestor), if any.
     #[must_use]
     pub fn covering_in_flight_node(&self, tree: &ScanTree, mut id: NodeId) -> Option<NodeId> {
         if self.in_flight_ids.is_empty() {
@@ -276,7 +245,6 @@ impl CollectorState {
         }
     }
 
-    /// Returns all `NodeId`s currently locked in active background tasks.
     #[must_use]
     pub fn in_flight_node_ids(&self) -> Vec<NodeId> {
         self.in_flight
@@ -285,7 +253,6 @@ impl CollectorState {
             .collect()
     }
 
-    /// Returns `(path, node_id)` pairs for all items currently locked in active background tasks.
     #[must_use]
     pub fn in_flight_entries(&self) -> Vec<(PathBuf, Option<NodeId>)> {
         self.in_flight
@@ -294,7 +261,6 @@ impl CollectorState {
             .collect()
     }
 
-    /// IDs are local to a scan. Retain only matching paths and refresh their sizes.
     pub(crate) fn rebind(&mut self, tree: &ScanTree) {
         self.cancel_delete();
         self.last_rejected_reason = None;
@@ -333,20 +299,11 @@ impl CollectorState {
         self.rebuild_staged_ids();
     }
 
-    /// Checks whether a filesystem path is currently staged.
     #[must_use]
     pub fn contains_path(&self, path: &Path) -> bool {
         self.entries.iter().any(|e| e.path == path)
     }
 
-    /// Stages a node from `tree` into the Collector after validating safety rules.
-    ///
-    /// - Rejects missing/removed nodes (`NotFound`).
-    /// - Rejects `HIDDEN_SPACE` virtual nodes (`HiddenSpaceVirtual`).
-    /// - Rejects `HARDLINK_SECONDARY` nodes (`SecondaryHardLink`).
-    /// - Rejects protected paths reported by `policy` or `NodeFlags::PROTECTED` (`ProtectedSystemPath`).
-    /// - Rejects duplicates and descendants of an already staged ancestor (`AlreadyCoveredByAncestor`).
-    /// - Automatically absorbs (deduplicates) already staged descendants when staging their ancestor.
     pub fn stage(
         &mut self,
         tree: &ScanTree,
@@ -384,13 +341,11 @@ impl CollectorState {
             return Err(reason);
         }
 
-        // Fast O(depth) rejection for duplicate or descendant of any already staged ancestor.
         if self.covering_node(tree, node_id).is_some() {
             self.last_rejected_reason = Some(CollectorRejectReason::AlreadyCoveredByAncestor);
             return Err(CollectorRejectReason::AlreadyCoveredByAncestor);
         }
 
-        // Absorb already staged descendants when adding an ancestor folder.
         let mut absorbed = false;
         if node.flags.is_dir() && !self.entries.is_empty() {
             let before = self.entries.len();
@@ -424,14 +379,11 @@ impl CollectorState {
         Ok(self.entries.last().expect("just pushed"))
     }
 
-    /// Explicitly records rejection when the user attempts to drag the whole
-    /// `…smaller objects…` virtual group into the Collector.
     pub fn reject_smaller_objects_group(&mut self) -> CollectorRejectReason {
         self.last_rejected_reason = Some(CollectorRejectReason::SmallerObjectsGroup);
         CollectorRejectReason::SmallerObjectsGroup
     }
 
-    /// Removes the entry matching `node_id`. Returns `true` if an item was removed.
     pub fn unstage(&mut self, node_id: NodeId) -> bool {
         if !self.staged_ids.remove(&node_id) {
             return false;
@@ -446,7 +398,6 @@ impl CollectorState {
         true
     }
 
-    /// Removes the entry matching `path`. Returns `true` if an item was removed.
     pub fn unstage_path(&mut self, path: &Path) -> bool {
         let before = self.entries.len();
         self.entries.retain(|e| e.path != path);
@@ -461,7 +412,6 @@ impl CollectorState {
         changed
     }
 
-    /// Clears all staged items and cancels any active countdown.
     pub fn clear(&mut self) {
         if !self.entries.is_empty() {
             self.entries.clear();
@@ -474,10 +424,6 @@ impl CollectorState {
         self.delete_cancelled_flash = false;
     }
 
-    /// Starts the 5-second Orbital Fuse countdown.
-    ///
-    /// Guards against double-triggering: returns `false` if the Collector is empty
-    /// or if a countdown is already running.
     pub fn start_delete_countdown(&mut self) -> bool {
         if self.entries.is_empty() || self.countdown_remaining_sec.is_some() {
             return false;
@@ -488,9 +434,6 @@ impl CollectorState {
         true
     }
 
-    /// Cancels an active Orbital Fuse countdown without touching staged entries.
-    ///
-    /// Returns `true` if a countdown was active and cancelled.
     pub fn cancel_delete(&mut self) -> bool {
         if self.countdown_remaining_sec.take().is_some() {
             self.delete_cancelled_flash = true;
@@ -500,10 +443,6 @@ impl CollectorState {
         }
     }
 
-    /// Advances the countdown timer by `dt_sec`.
-    ///
-    /// Returns `true` exactly once when the timer reaches `0.0` and real deletion
-    /// should begin.
     pub fn tick_countdown(&mut self, dt_sec: f32) -> bool {
         let Some(rem) = self.countdown_remaining_sec.as_mut() else {
             return false;
@@ -519,7 +458,6 @@ impl CollectorState {
         false
     }
 
-    /// Extracts all `(path, allocated_bytes)` pairs staged for deletion.
     #[must_use]
     pub fn staged_paths_with_sizes(&self) -> Vec<(PathBuf, u64)> {
         self.entries
@@ -543,7 +481,6 @@ fn query_timestamps(path: &Path) -> (Option<i64>, Option<i64>) {
     (to_secs(meta.created()), to_secs(meta.modified()))
 }
 
-/// Returns `true` if `candidate` is strictly beneath `ancestor`.
 fn is_strict_descendant(candidate: &Path, ancestor: &Path) -> bool {
     let mut anc_comps = ancestor.components();
     let mut cand_comps = candidate.components();

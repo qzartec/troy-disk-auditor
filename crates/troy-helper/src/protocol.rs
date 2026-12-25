@@ -1,16 +1,10 @@
-//! 4-byte little-endian length-prefixed `postcard` frame codec for helper IPC.
-//!
-//! Wire format matches `troy-platform::ipc` exactly.
-
 use std::io::{ErrorKind, Read, Write};
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
-/// Maximum permitted serialized frame payload size (16 MiB).
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-/// Serializes `value` with `postcard` and writes a 4-byte LE length-prefixed frame.
 pub fn write_frame<T: Serialize, W: Write>(writer: &mut W, value: &T) -> Result<(), String> {
     let payload = postcard::to_allocvec(value)
         .map_err(|err| format!("failed to serialize IPC frame: {err}"))?;
@@ -35,10 +29,6 @@ pub fn write_frame<T: Serialize, W: Write>(writer: &mut W, value: &T) -> Result<
     Ok(())
 }
 
-/// Reads a single 4-byte LE length-prefixed `postcard` frame from `reader`.
-///
-/// Returns `Ok(None)` on a clean EOF before the frame header starts.
-/// Returns `Err(_)` on a truncated header/payload, oversized frame, or invalid payload.
 pub fn read_frame<T: DeserializeOwned, R: Read>(reader: &mut R) -> Result<Option<T>, String> {
     let mut len_buf = [0u8; 4];
     let mut read = 0usize;

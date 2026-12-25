@@ -1,6 +1,3 @@
-//! Bottom Collector dock: collapsed pill with spring bounce, expandable sortable/searchable
-//! table with XLSX export, Backup trigger, and 5-second Orbital Fuse radial countdown timer.
-
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use egui::{
@@ -17,7 +14,6 @@ use crate::strings::{DefaultEnglishStrings, TroyStrings};
 use crate::theme::{paint_ambient_glow, scale_alpha, to_color32};
 use crate::widgets::{button, icon, measure_button_width, title, Icon, Kind};
 
-/// User action emitted by [`show_collector`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CollectorAction {
     ToggleExpanded,
@@ -32,7 +28,6 @@ pub enum CollectorAction {
     OpenBackupDialog,
 }
 
-/// Outcome of rendering the delete confirmation modal dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeleteConfirmOutcome {
     KeepOpen,
@@ -40,7 +35,6 @@ pub enum DeleteConfirmOutcome {
     Confirmed,
 }
 
-/// Renders the modal confirmation dialog shown before deleting staged Collector items.
 pub fn show_delete_confirm_dialog(
     ctx: &Context,
     state: &AppState,
@@ -50,7 +44,6 @@ pub fn show_delete_confirm_dialog(
     show_delete_confirm_dialog_with_strings(ctx, state, delete_mode, palette, &DefaultEnglishStrings)
 }
 
-/// Renders the delete confirmation modal dialog using localized [`TroyStrings`].
 pub fn show_delete_confirm_dialog_with_strings(
     ctx: &Context,
     state: &AppState,
@@ -196,7 +189,6 @@ pub fn show_delete_confirm_dialog_with_strings(
     outcome
 }
 
-/// Renders the bottom Collector dock.
 pub fn show_collector(
     ui: &mut Ui,
     state: &AppState,
@@ -205,7 +197,6 @@ pub fn show_collector(
     show_collector_with_strings(ui, state, palette, &DefaultEnglishStrings)
 }
 
-/// Renders the bottom Collector dock using localized [`TroyStrings`].
 pub fn show_collector_with_strings(
     ui: &mut Ui,
     state: &AppState,
@@ -243,15 +234,11 @@ pub fn show_collector_with_strings(
             return;
         }
 
-        // Expanded sortable & searchable table drawer
         if state.collector.is_expanded() && !state.collector.is_empty() {
             render_expanded_table(ui, state, palette, strings, &mut actions);
             ui.separator();
         }
 
-        // Compact pill row (with spring bounce indicator):
-        // Lay out right-aligned action buttons first so long localized hints on the left
-        // truncate cleanly and never clip or squash Backup / Delete / Expand buttons.
         let scale = state.clock.motion.pill_scale();
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width().max(1.0), 36.0),
@@ -263,7 +250,6 @@ pub fn show_collector_with_strings(
             let empty = state.collector.is_empty();
             let has_items = !empty;
 
-            // Rightmost: Delete
             if ui
                 .add_enabled(
                     has_items,
@@ -289,7 +275,6 @@ pub fn show_collector_with_strings(
                 actions.push(CollectorAction::StartDelete);
             }
 
-            // Immediately before Delete: Backup
             if ui
                 .add_enabled(
                     has_items,
@@ -454,8 +439,6 @@ fn render_expanded_table(
     let primary = to_color32(palette.text_primary);
     let accent = to_color32(palette.accent_primary);
 
-    // Top controls row: title, search box, Export XLSX, Clear, Collapse.
-    // Wraps search onto a second row on narrow / high-DPI viewports so buttons never collide.
     let header_title = format!(
         "{} — {}",
         strings.collector_title(),
@@ -628,7 +611,6 @@ fn render_expanded_table(
     let path_w = (avail_content_w - fixed_w).max(80.0);
     let content_w = path_w + fixed_w;
 
-    // Sortable table header (exact same column geometry as every row below).
     let sort_col = state.collector.sort_column;
     let sort_asc = state.collector.sort_ascending;
 
@@ -873,7 +855,6 @@ fn render_orbital_fuse_bar(
     let pulse = if state.clock.preset() == MotionPreset::Reduced {
         0.0
     } else {
-        // Smooth dock-style magnification wave (1.0x <-> 2.0x).
         0.5 - 0.5 * (elapsed * TAU * 0.65).cos()
     };
     let scale = 1.0 + pulse;
@@ -908,8 +889,6 @@ fn render_orbital_fuse_bar(
             let base_size = Vec2::new((label_w + 34.0).ceil().max(136.0), 34.0);
             let (slot, _) = ui.allocate_exact_size(base_size, Sense::hover());
             let scaled_size = base_size * scale;
-            // Expand upward & leftward from the bottom-right corner like a dock icon
-            // so the button never clips below the bottom panel or off the right edge.
             let btn_rect = egui::Rect::from_min_size(
                 Pos2::new(slot.right() - scaled_size.x, slot.bottom() - scaled_size.y),
                 scaled_size,

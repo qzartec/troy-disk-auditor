@@ -1,23 +1,17 @@
-//! Volume discovery and capacity monitoring across Windows and Linux (Fedora).
-
 use std::path::PathBuf;
 
 use troy_model::{DiskInfo, DriveMediaType, SourceKind};
 
-/// Trait providing the list of currently mounted volumes for the Overview screen.
 pub trait VolumeMonitor: Send + Sync {
-    /// Enumerates mounted volumes and their space statistics.
     fn list_volumes(&self) -> Vec<DiskInfo>;
 }
 
-/// Deterministic in-memory [`VolumeMonitor`] for tests.
 #[derive(Debug, Clone, Default)]
 pub struct MockVolumeMonitor {
     volumes: Vec<DiskInfo>,
 }
 
 impl MockVolumeMonitor {
-    /// Creates a mock monitor returning the provided `volumes`.
     #[must_use]
     pub fn new(volumes: Vec<DiskInfo>) -> Self {
         Self { volumes }
@@ -30,7 +24,6 @@ impl VolumeMonitor for MockVolumeMonitor {
     }
 }
 
-/// Parsed entry from Linux `/proc/self/mountinfo`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountEntry {
     pub mount_point: PathBuf,
@@ -38,7 +31,6 @@ pub struct MountEntry {
     pub source: String,
 }
 
-/// Parses a Windows `GetLogicalDriveStringsW` double-NUL-terminated UTF-16 buffer.
 #[must_use]
 pub fn parse_drive_strings_utf16(buf: &[u16]) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -56,8 +48,6 @@ pub fn parse_drive_strings_utf16(buf: &[u16]) -> Vec<PathBuf> {
     out
 }
 
-/// Unescapes octal sequences (`\040`, `\011`, `\012`, `\134`) in Linux mountinfo fields
-/// safely without panicking when `\` precedes multi-byte UTF-8 characters.
 #[must_use]
 pub fn unescape_mountinfo_field(field: &str) -> String {
     let bytes = field.as_bytes();
@@ -79,8 +69,6 @@ pub fn unescape_mountinfo_field(field: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Returns `true` when `fs_type` represents a real user-facing filesystem rather
-/// than a kernel pseudo-filesystem.
 #[must_use]
 pub fn is_real_filesystem(fs_type: &str) -> bool {
     !matches!(
@@ -108,8 +96,6 @@ pub fn is_real_filesystem(fs_type: &str) -> bool {
     )
 }
 
-/// Parses Linux `/proc/self/mountinfo` contents into [`MountEntry`] values,
-/// skipping kernel pseudo-filesystems.
 #[must_use]
 pub fn parse_mountinfo(contents: &str) -> Vec<MountEntry> {
     let mut entries = Vec::new();
@@ -137,7 +123,6 @@ pub fn parse_mountinfo(contents: &str) -> Vec<MountEntry> {
     entries
 }
 
-/// Constructs a normalized [`DiskInfo`] record from raw volume parameters.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn build_disk_info(
@@ -174,7 +159,6 @@ pub fn build_disk_info(
     }
 }
 
-/// Operating-system backed [`VolumeMonitor`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsVolumeMonitor;
 
@@ -184,12 +168,8 @@ impl VolumeMonitor for OsVolumeMonitor {
     }
 }
 
-/// Returns `true` for Windows drive types that should be skipped during local
-/// volume enumeration to avoid blocking on empty optical drives (`DRIVE_CDROM`)
-/// or disconnected network shares (`DRIVE_REMOTE`).
 #[must_use]
 pub const fn should_skip_drive_type(drive_type: u32) -> bool {
-    // 0 = DRIVE_UNKNOWN, 1 = DRIVE_NO_ROOT_DIR, 4 = DRIVE_REMOTE, 5 = DRIVE_CDROM
     matches!(drive_type, 0 | 1 | 4 | 5)
 }
 
@@ -205,7 +185,6 @@ fn os_list_volumes() -> Vec<DiskInfo> {
     const DRIVE_REMOVABLE: u32 = 2;
 
     let mut buf = vec![0u16; 256];
-    // SAFETY: `buf` is valid for writes of `buf.len()` UTF-16 code units.
     let mut len = unsafe { GetLogicalDriveStringsW(buf.len() as u32, buf.as_mut_ptr()) };
     if len as usize >= buf.len() {
         buf.resize(len as usize + 1, 0);
@@ -225,10 +204,6 @@ fn os_list_volumes() -> Vec<DiskInfo> {
         let mut wide: Vec<u16> = OsStr::new(&root).encode_wide().collect();
         wide.push(0);
 
-        // SAFETY: `wide` is NUL-terminated.
-        // Filter out unknown, unmounted, optical, and remote drives before
-        // calling `GetDiskFreeSpaceExW` / `GetVolumeInformationW` /
-        // `DeviceIoControl`, which otherwise block for ~15s on offline shares.
         let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
         if should_skip_drive_type(drive_type) {
             continue;
@@ -237,7 +212,6 @@ fn os_list_volumes() -> Vec<DiskInfo> {
         let mut free_avail = 0u64;
         let mut total = 0u64;
         let mut total_free = 0u64;
-        // SAFETY: `wide` is NUL-terminated and output pointers are valid.
         let space_ok = unsafe {
             GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_avail, &mut total, &mut total_free)
         };
@@ -247,7 +221,6 @@ fn os_list_volumes() -> Vec<DiskInfo> {
 
         let mut vol_name = [0u16; 261];
         let mut fs_name = [0u16; 64];
-        // SAFETY: buffers are valid and NUL-terminated on success.
         let info_ok = unsafe {
             GetVolumeInformationW(
                 wide.as_ptr(),

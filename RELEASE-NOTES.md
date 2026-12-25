@@ -1,5 +1,25 @@
 # Troy Disk Auditor — Release Notes
 
+## 0.8.0.1
+
+Maintenance and distribution release standardizing a clean, comment-free Rust source tree with automated repository hygiene checks and synchronized cross-platform packages.
+
+### Maintenance & Packaging
+- **Clean comment-free source tree**: Standardized all workspace Rust crates to a comment-free source layout backed by automated verification checks during builds and publishing.
+- **Synchronized cross-platform packages**: Updated standalone Windows x64, Fedora RPM, Debian/Ubuntu .deb, universal Linux AppImage, COPR, Homebrew, Nix, and AUR release metadata for 0.8.0.
+
+- Synchronized with Fedora `0.8.0-1.fc45` from the same source tree.
+
+## 0.8.0-1.fc45
+
+Maintenance and distribution release standardizing a clean, comment-free Rust source tree with automated repository hygiene checks and synchronized cross-platform packages.
+
+### Maintenance & Packaging
+- **Clean comment-free source tree**: Standardized all workspace Rust crates to a comment-free source layout backed by automated verification checks during builds and publishing.
+- **Synchronized cross-platform packages**: Updated standalone Windows x64, Fedora RPM, Debian/Ubuntu .deb, universal Linux AppImage, COPR, Homebrew, Nix, and AUR release metadata for 0.8.0.
+
+- Synchronized with Windows `0.8.0.1` from the same source tree.
+
 ## 0.7.0.1
 
 Interface refinement displaying the application version directly in the program header and native window title bar, accompanied by refreshed screenshots and cross-platform distribution packages.

@@ -1,14 +1,24 @@
 # Troy Disk Auditor — Release Notes
 
-## 0.7.0-1.fc45
+## 0.8.0-1.fc45
 
-Interface refinement displaying the application version directly in the program header and native window title bar, accompanied by refreshed screenshots and cross-platform distribution packages.
+Maintenance and distribution release standardizing a clean, comment-free Rust source tree with automated repository hygiene checks and synchronized cross-platform packages.
 
-### Interface & Packaging
-- **Application version in header and window title**: Added a compact version pill (`v0.7.0`) alongside the brand title in the top Overview header with responsive toolbar layout sizing, and included the version in the native window title bar (`Troy Disk Auditor v0.7.0`) so it remains visible across all views.
-- **Updated product screenshots**: Refreshed the Storage Overview screenshot and AppStream metadata for `0.7.0`.
+### Maintenance & Packaging
+- **Clean comment-free source tree**: Standardized all workspace Rust crates to a comment-free source layout backed by automated verification checks during builds and publishing.
+- **Synchronized cross-platform packages**: Updated standalone Windows x64, Fedora RPM, Debian/Ubuntu .deb, universal Linux AppImage, COPR, Homebrew, Nix, and AUR release metadata for 0.8.0.
 
-- Synchronized with Windows `0.7.0.1` from the same source tree.
+- Synchronized with Windows `0.8.0.1` from the same source tree.
+
+## 0.8.0.1
+
+Maintenance and distribution release standardizing a clean, comment-free Rust source tree with automated repository hygiene checks and synchronized cross-platform packages.
+
+### Maintenance & Packaging
+- **Clean comment-free source tree**: Standardized all workspace Rust crates to a comment-free source layout backed by automated verification checks during builds and publishing.
+- **Synchronized cross-platform packages**: Updated standalone Windows x64, Fedora RPM, Debian/Ubuntu .deb, universal Linux AppImage, COPR, Homebrew, Nix, and AUR release metadata for 0.8.0.
+
+- Synchronized with Fedora `0.8.0-1.fc45` from the same source tree.
 
 ## 0.7.0.1
 
@@ -19,6 +29,16 @@ Interface refinement displaying the application version directly in the program 
 - **Updated product screenshots**: Refreshed the Storage Overview screenshot to reflect the version badge in the application header.
 
 - Synchronized with Fedora `0.7.0-1.fc45` from the same source tree.
+
+## 0.7.0-1.fc45
+
+Interface refinement displaying the application version directly in the program header and native window title bar, accompanied by refreshed screenshots and cross-platform distribution packages.
+
+### Interface & Packaging
+- **Application version in header and window title**: Added a compact version pill (`v0.7.0`) alongside the brand title in the top Overview header with responsive toolbar layout sizing, and included the version in the native window title bar (`Troy Disk Auditor v0.7.0`) so it remains visible across all views.
+- **Updated product screenshots**: Refreshed the Storage Overview screenshot and AppStream metadata for `0.7.0`.
+
+- Synchronized with Windows `0.7.0.1` from the same source tree.
 
 ## 0.6.0.1
 

@@ -62,7 +62,7 @@ Download the latest release from [GitHub Releases](https://github.com/qzartec/tr
 
 - **Windows x64:**
   - Single-file executable: download `troy-disk-auditor.exe` and run directly (zero external DLLs required).
-  - Full portable archive: download `TroyDiskAuditor-0.7.0.1-win64.zip` (includes `troy-disk-auditor.exe`, SHA-256 `manifest.json`, CycloneDX SBOM, and licenses).
+  - Full portable archive: download `TroyDiskAuditor-0.8.0.1-win64.zip` (includes `troy-disk-auditor.exe`, SHA-256 `manifest.json`, CycloneDX SBOM, and licenses).
   - **Scoop:**
     ```powershell
     scoop bucket add qzartec https://github.com/qzartec/scoop-bucket
@@ -82,20 +82,20 @@ Download the latest release from [GitHub Releases](https://github.com/qzartec/tr
   sudo dnf install troy-disk-auditor
   ```
 - **Fedora Linux x86_64 (direct RPM):**
-  Download `troy-disk-auditor-0.7.0-1.fc45.x86_64.rpm` from [GitHub Releases](https://github.com/qzartec/troy-disk-auditor/releases) and install:
+  Download `troy-disk-auditor-0.8.0-1.fc45.x86_64.rpm` from [GitHub Releases](https://github.com/qzartec/troy-disk-auditor/releases) and install:
   ```bash
-  sudo dnf install ./troy-disk-auditor-0.7.0-1.fc45.x86_64.rpm
+  sudo dnf install ./troy-disk-auditor-0.8.0-1.fc45.x86_64.rpm
   ```
 - **Debian / Ubuntu (amd64 `.deb`):**
-  Download `troy-disk-auditor_0.7.0_amd64.deb` from [GitHub Releases](https://github.com/qzartec/troy-disk-auditor/releases) and install:
+  Download `troy-disk-auditor_0.8.0_amd64.deb` from [GitHub Releases](https://github.com/qzartec/troy-disk-auditor/releases) and install:
   ```bash
-  sudo apt install ./troy-disk-auditor_0.7.0_amd64.deb
+  sudo apt install ./troy-disk-auditor_0.8.0_amd64.deb
   ```
 - **Universal Linux (`AppImage` x86_64):**
-  Download `Troy-Disk-Auditor-0.7.0-x86_64.AppImage` from [GitHub Releases](https://github.com/qzartec/troy-disk-auditor/releases):
+  Download `Troy-Disk-Auditor-0.8.0-x86_64.AppImage` from [GitHub Releases](https://github.com/qzartec/troy-disk-auditor/releases):
   ```bash
-  chmod +x Troy-Disk-Auditor-0.7.0-x86_64.AppImage
-  ./Troy-Disk-Auditor-0.7.0-x86_64.AppImage
+  chmod +x Troy-Disk-Auditor-0.8.0-x86_64.AppImage
+  ./Troy-Disk-Auditor-0.8.0-x86_64.AppImage
   ```
 - **Linux Homebrew Tap:**
   ```bash

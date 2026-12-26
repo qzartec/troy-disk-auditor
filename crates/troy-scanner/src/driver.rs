@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
+use troy_model::path_norm::split_relative_path_segments;
 use troy_model::{
     HiddenSpaceBreakdown, NodeFlags, NodeId, ScanProgress, ScanStreamEvent, ScanTree, SourceKind,
 };
@@ -147,6 +148,8 @@ pub struct TreeStreamSink<'a> {
     on_live_snapshot: Option<LiveSnapshotCallback<'a>>,
     volume_stats: VolumeStats,
     protocol_mode: Option<String>,
+    started_emitted: bool,
+    receiver_closed: bool,
     access_denied_count: u32,
     scanned_files: u64,
     scanned_dirs: u64,
@@ -170,17 +173,20 @@ impl<'a> TreeStreamSink<'a> {
         let tree = ScanTree::new(&config.root_path, config.source_kind);
         let mut dir_index = FxHashMap::default();
         dir_index.insert(String::new(), NodeId::ROOT);
+        let hardlinks = HardlinkTracker::with_cap(None, config.soft_node_cap);
         Self {
             config,
             tree,
             dir_index,
             tail_nodes: FxHashMap::default(),
-            hardlinks: HardlinkTracker::new(None),
+            hardlinks,
             cancel,
             events,
             on_live_snapshot,
             volume_stats: VolumeStats::default(),
             protocol_mode: None,
+            started_emitted: false,
+            receiver_closed: false,
             access_denied_count: 0,
             scanned_files: 0,
             scanned_dirs: 0,
@@ -193,17 +199,37 @@ impl<'a> TreeStreamSink<'a> {
         }
     }
 
-    fn emit(&self, ev: ScanStreamEvent) {
-        if let Some(tx) = self.events {
-            let _ = tx.send(ev);
+    fn emit(&mut self, ev: ScanStreamEvent) {
+        if self.receiver_closed {
+            return;
         }
+        if let Some(tx) = self.events {
+            if tx.send(ev).is_err() {
+                self.receiver_closed = true;
+                self.cancel.cancel();
+            }
+        }
+    }
+
+    fn ensure_started_emitted(&mut self) {
+        if self.started_emitted {
+            return;
+        }
+        self.started_emitted = true;
+        self.emit(ScanStreamEvent::Started {
+            request_id: self.config.request_id,
+            root_path: self.config.root_path.clone(),
+            is_admin: self.tree.is_admin,
+        });
     }
 
     fn maybe_emit_progress(&mut self, force: bool) {
         let now = Instant::now();
         if self.events.is_some()
+            && !self.receiver_closed
             && (force || now.duration_since(self.last_progress) >= self.config.progress_interval)
         {
+            self.ensure_started_emitted();
             self.last_progress = now;
             let secs = self.started_at.elapsed().as_secs_f64().max(1e-6);
             self.emit(ScanStreamEvent::Progress {
@@ -230,13 +256,11 @@ impl<'a> TreeStreamSink<'a> {
         }
     }
 
-    fn split_relative_segments(raw: &str) -> Vec<&str> {
-        raw.split(['/', '\\'])
-            .filter(|s| !s.is_empty() && *s != ".")
-            .collect()
+    fn split_relative_segments(&self, raw: &str) -> Vec<String> {
+        split_relative_path_segments(raw, self.tree.uses_posix_separators())
     }
 
-    fn resolve_or_create_dir(&mut self, segments: &[&str], allow_create: bool) -> NodeId {
+    fn resolve_or_create_dir(&mut self, segments: &[String], allow_create: bool) -> NodeId {
         if segments.is_empty() {
             return NodeId::ROOT;
         }
@@ -267,7 +291,13 @@ impl<'a> TreeStreamSink<'a> {
         parent
     }
 
-    fn fold_file_into_parent_tail(&mut self, parent: NodeId, alloc: u64, logical: u64) {
+    fn fold_file_into_parent_tail(
+        &mut self,
+        parent: NodeId,
+        alloc: u64,
+        logical: u64,
+        owner: Option<&str>,
+    ) {
         self.tree.node_cap_reached = true;
         let tail_id = if let Some(&existing) = self.tail_nodes.get(&parent) {
             existing
@@ -287,10 +317,16 @@ impl<'a> TreeStreamSink<'a> {
                 Err(_) => return,
             }
         };
-        let _ = self.tree.fold_into_tail_node(tail_id, alloc, logical, 1);
+        let _ = self
+            .tree
+            .fold_into_tail_node_with_owner(tail_id, alloc, logical, 1, owner);
     }
 
-    fn classify_stream_entry(&mut self, entry: &StreamScanEntry) -> (NodeFlags, u64, u64) {
+    fn classify_stream_entry(
+        &mut self,
+        entry: &StreamScanEntry,
+        materialize_node: bool,
+    ) -> (NodeFlags, u64, u64, Option<(u64, Option<NodeId>)>) {
         let mut flags = if entry.is_dir {
             NodeFlags::DIR
         } else {
@@ -304,39 +340,70 @@ impl<'a> TreeStreamSink<'a> {
         }
         if entry.is_cloud_only {
             flags.insert(NodeFlags::CLOUD_ONLY);
-            return (flags, 0, entry.logical_bytes);
+            return (flags, 0, entry.logical_bytes, None);
         }
         if !entry.is_dir && entry.nlink != 1 {
             if let Some(fid) = entry.file_id.filter(|f| f.is_valid_for_hardlink_dedup()) {
-                let first = if entry.nlink == 0 && self.tree.len() < self.config.soft_node_cap {
-                    NodeId(self.tree.len() as u32)
+                let next_node_id = if materialize_node {
+                    u32::try_from(self.tree.len())
+                        .ok()
+                        .filter(|&n| n < PRIMARY_ALREADY_MARKED.0)
+                        .map(NodeId)
+                } else {
+                    None
+                };
+                let first = if entry.nlink == 0 {
+                    next_node_id.unwrap_or(PRIMARY_ALREADY_MARKED)
                 } else {
                     PRIMARY_ALREADY_MARKED
                 };
+                let group_id = HardlinkTracker::group_id_for(fid);
                 if let Some(prev) = self.hardlinks.record(fid, first) {
                     if prev != PRIMARY_ALREADY_MARKED {
                         if let Some(node) = self.tree.node_mut(prev) {
                             node.flags.insert(NodeFlags::HARDLINK_PRIMARY);
                         }
+                        self.tree.register_hardlink(group_id, prev);
                     }
                     flags.insert(NodeFlags::HARDLINK_SECONDARY);
-                    return (flags, 0, entry.logical_bytes);
+                    return (flags, 0, entry.logical_bytes, Some((group_id, None)));
                 }
                 if entry.nlink > 1 {
                     flags.insert(NodeFlags::HARDLINK_PRIMARY);
+                    return (
+                        flags,
+                        entry.allocated_bytes,
+                        entry.logical_bytes,
+                        Some((group_id, next_node_id)),
+                    );
                 }
             }
         }
-        (flags, entry.allocated_bytes, entry.logical_bytes)
+        (flags, entry.allocated_bytes, entry.logical_bytes, None)
     }
 
     #[must_use]
     pub fn finish(mut self, partial: bool) -> ScanResult {
+        self.ensure_started_emitted();
         self.tree.is_partial = partial;
         self.tree.protocol_badge = self.protocol_mode.clone();
         self.tree.volume_used_bytes = self.volume_stats.used_bytes;
         self.tree.volume_total_bytes = self.volume_stats.total_bytes;
         self.tree.recompute_aggregates();
+
+        let hidden = if !partial && self.volume_stats.used_bytes > 0 {
+            let computed = HiddenSpaceBreakdown::compute(
+                self.volume_stats.used_bytes,
+                self.tree.scanned_unique_bytes,
+                self.volume_stats.purgeable_bytes,
+                self.volume_stats.other_volumes_bytes,
+            );
+            self.tree.hidden_space = computed;
+            computed
+        } else {
+            HiddenSpaceBreakdown::default()
+        };
+
         self.maybe_emit_progress(true);
 
         let total_allocated = self
@@ -350,7 +417,7 @@ impl<'a> TreeStreamSink<'a> {
             total_allocated_bytes: total_allocated,
             volume_used_bytes: self.volume_stats.used_bytes,
             volume_total_bytes: self.volume_stats.total_bytes,
-            hidden_space: HiddenSpaceBreakdown::default(),
+            hidden_space: hidden,
         });
 
         ScanResult {
@@ -359,6 +426,7 @@ impl<'a> TreeStreamSink<'a> {
             scanned_files: self.scanned_files,
             scanned_dirs: self.scanned_dirs,
             is_partial: partial,
+            diagnostics: Vec::new(),
         }
     }
 }
@@ -373,14 +441,16 @@ impl ScanSink for TreeStreamSink<'_> {
             self.volume_stats = stats;
         }
         self.tree.is_admin = meta.is_admin;
+        self.ensure_started_emitted();
     }
 
     fn push_entry(&mut self, entry: StreamScanEntry) -> Result<(), ScanError> {
-        if self.cancel.is_stopping() {
+        if self.cancel.is_stopping() || self.receiver_closed {
             return Err(ScanError::Cancelled);
         }
+        self.ensure_started_emitted();
 
-        let segments = Self::split_relative_segments(&entry.relative_path);
+        let segments = self.split_relative_segments(&entry.relative_path);
         if segments.is_empty() {
             if entry.is_restricted {
                 if let Some(root) = self.tree.node_mut(NodeId::ROOT) {
@@ -406,18 +476,28 @@ impl ScanSink for TreeStreamSink<'_> {
             return Ok(());
         }
 
-        let (parent_segs, file_name) = (&segments[..segments.len() - 1], segments[segments.len() - 1]);
-        let (flags, alloc, logical) = self.classify_stream_entry(&entry);
+        let (parent_segs, file_name) = (&segments[..segments.len() - 1], &segments[segments.len() - 1]);
         let under_cap = self.tree.len() < self.config.soft_node_cap;
         let parent_id = self.resolve_or_create_dir(parent_segs, under_cap);
+        let will_fold = self.tree.len() >= self.config.soft_node_cap;
+        let (flags, alloc, logical, hardlink_info) =
+            self.classify_stream_entry(&entry, !will_fold);
 
-        if self.tree.len() >= self.config.soft_node_cap {
-            self.fold_file_into_parent_tail(parent_id, alloc, logical);
+        if will_fold {
+            self.fold_file_into_parent_tail(
+                parent_id,
+                alloc,
+                logical,
+                entry.owner.as_deref().filter(|s| !s.is_empty()),
+            );
         } else {
             let child_id = self
                 .tree
                 .add_child(parent_id, file_name, flags, alloc, logical)
-                .map_err(|_| ScanError::InvalidNode(parent_id.0))?;
+                .map_err(|_| ScanError::CapacityExceeded)?;
+            if let Some((group_id, _)) = hardlink_info {
+                self.tree.register_hardlink(group_id, child_id);
+            }
             if let Some(ref owner) = entry.owner {
                 if !owner.is_empty() {
                     self.tree.set_node_owner(child_id, owner);
@@ -436,6 +516,7 @@ impl ScanSink for TreeStreamSink<'_> {
     }
 
     fn report_access_denied(&mut self, path: PathBuf) {
+        self.ensure_started_emitted();
         self.access_denied_count = self.access_denied_count.saturating_add(1);
         self.emit(ScanStreamEvent::AccessDenied {
             request_id: self.config.request_id,
@@ -450,7 +531,7 @@ impl ScanSink for TreeStreamSink<'_> {
     }
 
     fn is_cancelled(&self) -> bool {
-        self.cancel.is_cancelled()
+        self.cancel.is_cancelled() || self.receiver_closed
     }
 
     fn is_partial_stop(&self) -> bool {
@@ -486,11 +567,6 @@ pub fn run_scan_driver<'a>(
     let req_id = config.request_id;
     let mut sink = TreeStreamSink::new(config, cancel, events, on_live_snapshot);
     sink.protocol_mode = Some(driver.driver_name().to_string());
-    sink.emit(ScanStreamEvent::Started {
-        request_id: req_id,
-        root_path: root.clone(),
-        is_admin: false,
-    });
 
     match driver.scan_stream(&root, cancel, &mut sink) {
         Ok(()) => Ok(sink.finish(cancel.is_partial_stop())),
@@ -508,6 +584,10 @@ pub fn run_scan_driver<'a>(
                     ScanError::AccessDenied { .. } => troy_model::ScanErrorKind::AccessDenied,
                     ScanError::NotFound { .. } => troy_model::ScanErrorKind::NotFound,
                     ScanError::InvalidPath { .. } => troy_model::ScanErrorKind::InvalidPath,
+                    ScanError::DeviceDisconnected { .. } => {
+                        troy_model::ScanErrorKind::DeviceDisconnected
+                    }
+                    ScanError::CapacityExceeded => troy_model::ScanErrorKind::CapacityCapReached,
                     _ => troy_model::ScanErrorKind::Io,
                 },
                 message: err.to_string(),

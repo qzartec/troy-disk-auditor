@@ -1,10 +1,12 @@
-use crate::theme::{scale_alpha, to_color32};
-use egui::{
-    vec2, Align2, Color32, FontId, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind,
-    Ui, Vec2,
-};
 use std::f32::consts::TAU;
+
+use egui::{
+    vec2, Align2, AsIdSalt, Color32, FontId, Painter, Pos2, Rect, Response, Sense, Shape, Stroke,
+    StrokeKind, Ui, Vec2,
+};
 use troy_model::ThemePalette;
+
+use crate::theme::{scale_alpha, to_color32};
 
 pub fn title(ui: &Ui, size: f32) -> FontId {
     FontId::new(size, egui::TextStyle::Heading.resolve(ui.style()).family)
@@ -186,6 +188,17 @@ pub enum Kind {
     Quiet,
 }
 
+fn display_label(label: &str, icon_only: bool) -> &str {
+    if icon_only {
+        ""
+    } else {
+        match label {
+            "v" | "<" | ">" => "",
+            _ => label,
+        }
+    }
+}
+
 pub fn measure_button_width(
     ui: &Ui,
     label: &str,
@@ -193,11 +206,7 @@ pub fn measure_button_width(
     height: f32,
     min_width: f32,
 ) -> f32 {
-    let display = match label {
-        "v" | "<" | ">" => "",
-        "+ Scan Folder…" => "Scan folder",
-        _ => label,
-    };
+    let display = display_label(label, false);
     let size = if height >= 38. { 15. } else { 14. };
     let text_w = if display.is_empty() {
         0.0
@@ -225,7 +234,29 @@ pub fn icon_button(
     symbol: Icon,
     kind: Kind,
 ) -> Response {
-    button_impl(ui, pal, rect, accessible_label, Some(symbol), kind, true)
+    icon_button_with_id(ui, pal, rect, accessible_label, accessible_label, symbol, kind)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn icon_button_with_id(
+    ui: &mut Ui,
+    pal: &ThemePalette,
+    rect: Rect,
+    id_salt: impl AsIdSalt,
+    accessible_label: &str,
+    symbol: Icon,
+    kind: Kind,
+) -> Response {
+    button_impl(
+        ui,
+        pal,
+        rect,
+        ui.make_persistent_id(id_salt),
+        accessible_label,
+        Some(symbol),
+        kind,
+        true,
+    )
 }
 
 pub fn button(
@@ -236,24 +267,56 @@ pub fn button(
     symbol: Option<Icon>,
     kind: Kind,
 ) -> Response {
-    button_impl(ui, pal, rect, label, symbol, kind, false)
+    button_with_id(ui, pal, rect, label, label, symbol, kind)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn button_with_id(
+    ui: &mut Ui,
+    pal: &ThemePalette,
+    rect: Rect,
+    id_salt: impl AsIdSalt,
+    label: &str,
+    symbol: Option<Icon>,
+    kind: Kind,
+) -> Response {
+    button_impl(
+        ui,
+        pal,
+        rect,
+        ui.make_persistent_id(id_salt),
+        label,
+        symbol,
+        kind,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn button_impl(
     ui: &mut Ui,
     pal: &ThemePalette,
     rect: Rect,
+    id: egui::Id,
     label: &str,
     symbol: Option<Icon>,
     kind: Kind,
     icon_only: bool,
 ) -> Response {
-    let resp = ui
-        .interact(rect, ui.make_persistent_id(label), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
-    let k = hover(ui, resp.id, resp.hovered() || resp.has_focus());
-    let rect = rect.shrink(if resp.is_pointer_button_down_on() {
+    let enabled = ui.is_enabled();
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let resp = ui.interact(rect, id, sense).on_hover_cursor(if enabled {
+        egui::CursorIcon::PointingHand
+    } else {
+        egui::CursorIcon::Default
+    });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    let k = if enabled {
+        hover(ui, resp.id, resp.hovered() || resp.has_focus())
+    } else {
+        0.0
+    };
+    let rect = rect.shrink(if enabled && resp.is_pointer_button_down_on() {
         1.0
     } else {
         0.0
@@ -265,7 +328,7 @@ fn button_impl(
     } else {
         accent.lerp_to_gamma(to_color32(pal.text_primary), 0.23)
     };
-    let (bg, fg, edge) = match kind {
+    let (mut bg, mut fg, mut edge) = match kind {
         Kind::Primary => (
             ink.lerp_to_gamma(
                 Color32::WHITE,
@@ -289,13 +352,18 @@ fn button_impl(
             Color32::TRANSPARENT,
         ),
     };
+    if !enabled {
+        bg = scale_alpha(bg, 0.45);
+        fg = scale_alpha(fg, 0.45);
+        edge = scale_alpha(edge, 0.45);
+    }
     p.rect(
         rect,
         9,
         bg,
         Stroke::new(
             1.,
-            if resp.has_focus() {
+            if enabled && resp.has_focus() {
                 to_color32(pal.text_primary)
             } else {
                 edge
@@ -303,15 +371,7 @@ fn button_impl(
         ),
         StrokeKind::Inside,
     );
-    let display = if icon_only {
-        ""
-    } else {
-        match label {
-            "v" | "<" | ">" => "",
-            "+ Scan Folder…" => "Scan folder",
-            _ => label,
-        }
-    };
+    let display = display_label(label, icon_only);
     let size = if rect.height() >= 38. { 15. } else { 14. };
     let gap = if symbol.is_some() && !display.is_empty() {
         25.
@@ -340,7 +400,16 @@ fn button_impl(
 }
 
 pub fn sweep(p: &Painter, c: Pos2, r: f32, start: f32, span: f32, w: f32, colors: [Color32; 2]) {
-    if span <= 0.001 || r <= 0. {
+    if !c.x.is_finite()
+        || !c.y.is_finite()
+        || !r.is_finite()
+        || !start.is_finite()
+        || !span.is_finite()
+        || !w.is_finite()
+        || span <= 0.001
+        || r <= 0.0
+        || w <= 0.0
+    {
         return;
     }
     let count = (span * r / 2.5).ceil().clamp(4., 360.) as usize;
@@ -372,3 +441,5 @@ pub fn sweep(p: &Painter, c: Pos2, r: f32, start: f32, span: f32, w: f32, colors
         p.circle_filled(c + Vec2::angled(angle) * r, w * 0.5, color);
     }
 }
+
+

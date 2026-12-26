@@ -1,6 +1,8 @@
 use troy_model::MotionPreset;
 use troy_sunburst::{MotionController, ECO_SCAN_THROTTLE_HZ, SCAN_THROTTLE_HZ};
 
+const MAX_TOAST_SLEEP_MS: f32 = 60_000.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepaintSchedule {
     None,
@@ -70,7 +72,8 @@ impl AnimationClock {
         match remaining_sec {
             Some(sec) if sec > 0.0 && sec.is_finite() => {
                 self.toast_active = true;
-                self.toast_remaining_ms = Some((sec * 1000.0).ceil().clamp(16.0, 500.0) as u64);
+                self.toast_remaining_ms =
+                    Some((sec * 1000.0).ceil().clamp(16.0, MAX_TOAST_SLEEP_MS) as u64);
             }
             _ => {
                 self.toast_active = false;

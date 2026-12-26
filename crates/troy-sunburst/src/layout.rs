@@ -1,4 +1,6 @@
-use std::f32::consts::{FRAC_PI_2, TAU};
+use std::collections::{HashMap, HashSet};
+use std::f32::consts::TAU;
+use std::f64::consts::{FRAC_PI_2 as FRAC_PI_2_F64, TAU as TAU_F64};
 
 use troy_model::{
     child_hue, folder_color, top_level_hue, FileCategory, NodeFlags, NodeId, OklchColor, Rgba8,
@@ -6,6 +8,24 @@ use troy_model::{
 };
 
 const RESTRICTED_HUE: f32 = 290.0;
+
+fn sanitize_f32(val: f32, fallback: f32) -> f32 {
+    if val.is_finite() {
+        val
+    } else {
+        fallback
+    }
+}
+
+fn canonical_f32_bits(val: f32) -> u32 {
+    if val.is_nan() {
+        0x7FC0_0000
+    } else if val == 0.0 {
+        0
+    } else {
+        val.to_bits()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Point2 {
@@ -45,6 +65,26 @@ impl Default for SunburstConfig {
             min_arc_px: 2.0,
             sector_gap_px: 0.9,
         }
+    }
+}
+
+impl SunburstConfig {
+    #[must_use]
+    pub fn config_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |acc: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *acc ^= u64::from(b);
+                *acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(&mut h, &[self.max_rings]);
+        mix(&mut h, &canonical_f32_bits(self.inner_radius_ratio).to_le_bytes());
+        mix(&mut h, &canonical_f32_bits(self.ring_width_decay).to_le_bytes());
+        mix(&mut h, &canonical_f32_bits(self.min_arc_angle_rad).to_le_bytes());
+        mix(&mut h, &canonical_f32_bits(self.min_arc_px).to_le_bytes());
+        mix(&mut h, &canonical_f32_bits(self.sector_gap_px).to_le_bytes());
+        h
     }
 }
 
@@ -119,8 +159,8 @@ pub struct SunburstLayout {
 struct LayoutFrame {
     parent_id: NodeId,
     ring: u8,
-    start_angle: f32,
-    end_angle: f32,
+    start_angle: f64,
+    end_angle: f64,
     parent_hue: f32,
 }
 
@@ -159,12 +199,22 @@ impl SunburstLayout {
                 tree.node(id).map_or(0, |n| n.allocated_bytes)
             }
         };
-        let max_radius = max_radius.max(0.0);
-        let inner_radius = max_radius * config.inner_radius_ratio.clamp(0.05, 0.8);
+        let center = Point2::new(
+            sanitize_f32(center.x, 0.0),
+            sanitize_f32(center.y, 0.0),
+        );
+        let default_cfg = SunburstConfig::default();
+        let max_radius = sanitize_f32(max_radius, 0.0).max(0.0);
+        let inner_ratio =
+            sanitize_f32(config.inner_radius_ratio, default_cfg.inner_radius_ratio)
+                .clamp(0.05, 0.8);
+        let inner_radius = max_radius * inner_ratio;
         let total_bytes = node_bytes(root_id);
 
         if config.max_rings == 0
             || max_radius <= inner_radius
+            || !inner_radius.is_finite()
+            || !max_radius.is_finite()
             || total_bytes == 0
             || tree.node(root_id).is_none()
         {
@@ -187,12 +237,14 @@ impl SunburstLayout {
 
         let root_hue = top_level_hue(0);
         let admin_mode = is_admin || palette.is_admin;
+        let min_arc_angle_rad = f64::from(sanitize_f32(config.min_arc_angle_rad, 0.0).max(0.0));
+        let min_arc_px = f64::from(sanitize_f32(config.min_arc_px, 0.0).max(0.0));
         let mut sectors = Vec::new();
         let mut stack = vec![LayoutFrame {
             parent_id: root_id,
             ring: 0,
-            start_angle: -FRAC_PI_2,
-            end_angle: -FRAC_PI_2 + TAU,
+            start_angle: -FRAC_PI_2_F64,
+            end_angle: -FRAC_PI_2_F64 + TAU_F64,
             parent_hue: root_hue,
         }];
 
@@ -202,9 +254,12 @@ impl SunburstLayout {
                 continue;
             }
             let (r_inner, r_outer) = ring_radii[ring_idx];
-            let mid_r = (0.5 * (r_inner + r_outer)).max(1.0);
+            if !r_inner.is_finite() || !r_outer.is_finite() || r_outer <= r_inner {
+                continue;
+            }
+            let mid_r = f64::from((0.5 * (r_inner + r_outer)).max(1.0));
             let parent_span = frame.end_angle - frame.start_angle;
-            if parent_span <= 1e-5 {
+            if !parent_span.is_finite() || parent_span <= 1e-5 {
                 continue;
             }
 
@@ -229,20 +284,24 @@ impl SunburstLayout {
                 continue;
             }
 
-            let folder_count = children.iter().filter(|&&id| tree.node(id).is_some_and(|n|
-                n.flags.is_dir() && !n.flags.is_hidden_space() && !n.flags.is_restricted()
-            )).count();
+            let folder_count = children
+                .iter()
+                .filter(|&&id| {
+                    tree.node(id).is_some_and(|n| {
+                        n.flags.is_dir() && !n.flags.is_hidden_space() && !n.flags.is_restricted()
+                    })
+                })
+                .count();
             let mut folder_rank = 0;
 
-            let angle_threshold = config
-                .min_arc_angle_rad
-                .max(0.0)
-                .max(config.min_arc_px.max(0.0) / mid_r);
+            let angle_threshold = min_arc_angle_rad.max(min_arc_px / mid_r);
 
-            let mut cursor_angle = frame.start_angle;
+            let frame_start_f32 = frame.start_angle as f32;
+            let frame_end_f32 = frame.end_angle as f32;
+            let mut cum_bytes = 0u64;
             let mut small_bytes = 0u64;
             let mut small_count = 0u32;
-            let mut small_start_angle = cursor_angle;
+            let mut small_start_angle = frame.start_angle;
             let mut child_frames_to_push = Vec::new();
 
             for (index, cid) in children.into_iter().enumerate() {
@@ -250,17 +309,24 @@ impl SunburstLayout {
                     continue;
                 };
                 let cid_bytes = node_bytes(cid);
-                let frac = cid_bytes as f64 / parent_total as f64;
-                let span = (parent_span as f64 * frac) as f32;
-                let end_angle = cursor_angle + span;
+                let start_f64 = (frame.start_angle
+                    + parent_span * (cum_bytes as f64 / parent_total as f64))
+                    .clamp(frame.start_angle, frame.end_angle);
+                cum_bytes = cum_bytes.saturating_add(cid_bytes);
+                let end_f64 = if cum_bytes >= parent_total {
+                    frame.end_angle
+                } else {
+                    (frame.start_angle + parent_span * (cum_bytes as f64 / parent_total as f64))
+                        .clamp(start_f64, frame.end_angle)
+                };
+                let span_f64 = (end_f64 - start_f64).max(0.0);
 
-                if span < angle_threshold {
+                if span_f64 < angle_threshold {
                     if small_count == 0 {
-                        small_start_angle = cursor_angle;
+                        small_start_angle = start_f64;
                     }
                     small_bytes = small_bytes.saturating_add(cid_bytes);
                     small_count = small_count.saturating_add(1);
-                    cursor_angle = end_angle;
                     continue;
                 }
 
@@ -307,13 +373,15 @@ impl SunburstLayout {
                         gradient_colors(base_oklch)
                     }
                 };
-                let share_of_root = (cid_bytes as f64 / total_bytes as f64) as f32;
+                let share_of_root = ((cid_bytes as f64 / total_bytes as f64) as f32).clamp(0.0, 1.0);
+                let start_angle = (start_f64 as f32).clamp(frame_start_f32, frame_end_f32);
+                let end_angle = (end_f64 as f32).clamp(start_angle, frame_end_f32);
 
                 sectors.push(SunburstSector {
                     node_id: Some(cid),
                     parent_id: frame.parent_id,
                     ring: frame.ring,
-                    start_angle: cursor_angle,
+                    start_angle,
                     end_angle,
                     inner_radius: r_inner,
                     outer_radius: r_outer,
@@ -331,28 +399,28 @@ impl SunburstLayout {
                     child_frames_to_push.push(LayoutFrame {
                         parent_id: cid,
                         ring: frame.ring + 1,
-                        start_angle: cursor_angle,
-                        end_angle,
+                        start_angle: start_f64,
+                        end_angle: end_f64,
                         parent_hue: hue,
                     });
                 }
-
-                cursor_angle = end_angle;
             }
 
             if small_count > 0 && small_bytes > 0 {
                 let base_small = palette.grouped_color(frame.parent_hue);
                 let (inner_color, outer_color, rim_color) = gradient_colors(base_small);
+                let start_angle = (small_start_angle as f32).clamp(frame_start_f32, frame_end_f32);
                 sectors.push(SunburstSector {
                     node_id: None,
                     parent_id: frame.parent_id,
                     ring: frame.ring,
-                    start_angle: small_start_angle,
-                    end_angle: frame.end_angle,
+                    start_angle,
+                    end_angle: frame_end_f32,
                     inner_radius: r_inner,
                     outer_radius: r_outer,
                     bytes: small_bytes,
-                    share_of_root: (small_bytes as f64 / total_bytes as f64) as f32,
+                    share_of_root: ((small_bytes as f64 / total_bytes as f64) as f32)
+                        .clamp(0.0, 1.0),
                     file_category: None,
                     kind: SectorKind::SmallerObjects {
                         count: small_count,
@@ -382,9 +450,15 @@ impl SunburstLayout {
 
     #[must_use]
     pub fn hit_test(&self, point: Point2) -> HitResult {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return HitResult::Outside;
+        }
         let dx = point.x - self.center.x;
         let dy = point.y - self.center.y;
         let r = dx.hypot(dy);
+        if !r.is_finite() {
+            return HitResult::Outside;
+        }
 
         if r < self.inner_radius {
             return HitResult::CenterHub;
@@ -414,34 +488,46 @@ impl SunburstLayout {
         };
         mask[sector_idx] = true;
 
+        let mut node_to_sector = HashMap::with_capacity(self.sectors.len());
+        let mut by_parent: HashMap<NodeId, Vec<usize>> = HashMap::new();
+        for (idx, sector) in self.sectors.iter().enumerate() {
+            if let Some(nid) = sector.node_id {
+                node_to_sector.insert(nid, idx);
+            }
+            by_parent.entry(sector.parent_id).or_default().push(idx);
+        }
+
         let mut cur_parent = selected.parent_id;
         while cur_parent != self.root_id {
-            let mut found = None;
-            for (idx, sector) in self.sectors.iter().enumerate() {
-                if sector.node_id == Some(cur_parent) {
-                    mask[idx] = true;
-                    found = Some(sector.parent_id);
-                    break;
-                }
+            let Some(&idx) = node_to_sector.get(&cur_parent) else {
+                break;
+            };
+            if mask[idx] {
+                break;
             }
-            match found {
-                Some(next_parent) if next_parent != cur_parent => cur_parent = next_parent,
-                _ => break,
+            mask[idx] = true;
+            let next_parent = self.sectors[idx].parent_id;
+            if next_parent == cur_parent {
+                break;
             }
+            cur_parent = next_parent;
         }
 
         if let Some(root_node) = selected.node_id {
-            let mut active_nodes = vec![root_node];
-            let mut changed = true;
-            while changed {
-                changed = false;
-                for (idx, sector) in self.sectors.iter().enumerate() {
-                    if !mask[idx] && active_nodes.contains(&sector.parent_id) {
-                        mask[idx] = true;
-                        if let Some(nid) = sector.node_id {
-                            active_nodes.push(nid);
+            let mut active_nodes = HashSet::new();
+            active_nodes.insert(root_node);
+            let mut stack = vec![root_node];
+            while let Some(parent) = stack.pop() {
+                if let Some(children) = by_parent.get(&parent) {
+                    for &idx in children {
+                        if !mask[idx] {
+                            mask[idx] = true;
+                            if let Some(nid) = self.sectors[idx].node_id {
+                                if active_nodes.insert(nid) {
+                                    stack.push(nid);
+                                }
+                            }
                         }
-                        changed = true;
                     }
                 }
             }
@@ -457,24 +543,32 @@ fn compute_ring_radii(
     max_rings: u8,
     decay: f32,
 ) -> Vec<(f32, f32)> {
-    let decay = decay.clamp(0.4, 1.0);
+    let default_decay = SunburstConfig::default().ring_width_decay;
+    let decay = sanitize_f32(decay, default_decay).clamp(0.4, 1.0);
+    let inner_radius = sanitize_f32(inner_radius, 0.0).max(0.0);
+    let outer_radius = sanitize_f32(outer_radius, inner_radius).max(inner_radius);
     let total_span = (outer_radius - inner_radius).max(0.0);
     let count = usize::from(max_rings);
+    if count == 0 || !total_span.is_finite() || total_span <= 0.0 {
+        return Vec::new();
+    }
     let mut weights = Vec::with_capacity(count);
-    let mut weight_sum = 0.0f32;
-    let mut w = 1.0f32;
+    let mut weight_sum = 0.0f64;
+    let mut w = 1.0f64;
+    let decay_f64 = f64::from(decay);
     for _ in 0..count {
         weights.push(w);
         weight_sum += w;
-        w *= decay;
+        w *= decay_f64;
     }
 
     let mut radii = Vec::with_capacity(count);
-    let mut cur = inner_radius;
+    let mut cur = f64::from(inner_radius);
+    let span_f64 = f64::from(total_span);
     for weight in weights {
-        let thickness = total_span * (weight / weight_sum);
-        let next = cur + thickness;
-        radii.push((cur, next));
+        let thickness = span_f64 * (weight / weight_sum);
+        let next = (cur + thickness).min(f64::from(outer_radius));
+        radii.push((cur as f32, next as f32));
         cur = next;
     }
     radii
@@ -500,6 +594,9 @@ fn gradient_colors(base: OklchColor) -> (Rgba8, Rgba8, Rgba8) {
 }
 
 fn angle_in_arc(theta: f32, start_angle: f32, end_angle: f32) -> bool {
+    if !theta.is_finite() || !start_angle.is_finite() || !end_angle.is_finite() {
+        return false;
+    }
     let span = end_angle - start_angle;
     if span <= 0.0 {
         return false;

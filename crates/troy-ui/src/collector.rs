@@ -1,15 +1,19 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::{FRAC_PI_2, TAU};
+use std::path::{Path, PathBuf};
 
 use egui::{
     Align, Align2, Color32, Context, CornerRadius, Key, Layout, Pos2, RichText, ScrollArea, Sense,
     Shape, Stroke, Ui, Vec2, Window,
 };
 use troy_model::{
-    format_size, format_unix_timestamp, MotionPreset, NodeId, ThemePalette,
+    format_size, format_unix_timestamp, redact_secrets, CollectorEntry, MotionPreset, NodeId,
+    ThemePalette,
 };
 use troy_platform::DeleteMode;
-use troy_state::{AppState, CollectorSortColumn, DELETE_COUNTDOWN_SECS};
+use troy_state::{AppState, CollectorSortColumn, FailedEntryReason, DELETE_COUNTDOWN_SECS};
 
+use crate::host::mask_path_for_streamer;
 use crate::strings::{DefaultEnglishStrings, TroyStrings};
 use crate::theme::{paint_ambient_glow, scale_alpha, to_color32};
 use crate::widgets::{button, icon, measure_button_width, title, Icon, Kind};
@@ -18,6 +22,8 @@ use crate::widgets::{button, icon, measure_button_width, title, Icon, Kind};
 pub enum CollectorAction {
     ToggleExpanded,
     Unstage(NodeId),
+    UnstagePath(PathBuf),
+    RetryFailedItems,
     QuickPreview(NodeId),
     Clear,
     StartDelete,
@@ -29,10 +35,202 @@ pub enum CollectorAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CollectorOptions {
+    pub streamer_mode: bool,
+    pub delete_mode: DeleteMode,
+}
+
+impl Default for CollectorOptions {
+    fn default() -> Self {
+        Self {
+            streamer_mode: false,
+            delete_mode: DeleteMode::Permanent,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeleteConfirmOutcome {
     KeepOpen,
     Cancelled,
     Confirmed,
+}
+
+fn display_path_for_collector(
+    path: &Path,
+    streamer_mode: bool,
+    strings: &dyn TroyStrings,
+) -> String {
+    let raw = path.to_string_lossy();
+    if streamer_mode {
+        mask_path_for_streamer(&raw, strings.streamer_hidden_label().as_ref())
+    } else {
+        raw.into_owned()
+    }
+}
+
+fn sanitize_failure_message(
+    entry_path: &Path,
+    message: &str,
+    streamer_mode: bool,
+    strings: &dyn TroyStrings,
+) -> String {
+    let redacted = redact_secrets(message);
+    if !streamer_mode {
+        return redacted;
+    }
+    let raw_path = entry_path.to_string_lossy();
+    let masked = mask_path_for_streamer(&raw_path, strings.streamer_hidden_label().as_ref());
+    if !raw_path.is_empty() && redacted.contains(raw_path.as_ref()) {
+        redacted.replace(raw_path.as_ref(), &masked)
+    } else {
+        redacted
+    }
+}
+
+fn format_failure_hover_details(
+    entry_path: &Path,
+    reason: &FailedEntryReason,
+    streamer_mode: bool,
+    strings: &dyn TroyStrings,
+) -> String {
+    let message = sanitize_failure_message(entry_path, &reason.message, streamer_mode, strings);
+    let mut detail_lines = Vec::new();
+    if let Some(rich) = &reason.rich_error {
+        let safe = rich.redacted(streamer_mode);
+        if !safe.technical_detail.trim().is_empty() {
+            detail_lines.push(sanitize_failure_message(
+                entry_path,
+                &safe.technical_detail,
+                streamer_mode,
+                strings,
+            ));
+        }
+        if let Some(last_cause) = safe.cause_chain.last() {
+            if !last_cause.summary.trim().is_empty() {
+                detail_lines.push(sanitize_failure_message(
+                    entry_path,
+                    &last_cause.summary,
+                    streamer_mode,
+                    strings,
+                ));
+            }
+        }
+        detail_lines.push(strings.cl_failure_badge_copy_hint().into_owned());
+    }
+    strings.cl_failure_badge_tooltip(&message, &detail_lines.join("\n"))
+}
+
+fn format_entry_failure_report(
+    entry_path: &Path,
+    reason: &FailedEntryReason,
+    streamer_mode: bool,
+    strings: &dyn TroyStrings,
+) -> String {
+    if let Some(rich) = &reason.rich_error {
+        let report = if streamer_mode {
+            let hidden = strings.streamer_hidden_label();
+            let mut masked = rich.clone();
+            if let Some(path) = masked.affected_path_or_uri.take() {
+                masked.affected_path_or_uri = Some(PathBuf::from(mask_path_for_streamer(
+                    &path.to_string_lossy(),
+                    hidden.as_ref(),
+                )));
+            }
+            if let Some(path) = masked.secondary_path_or_uri.take() {
+                masked.secondary_path_or_uri = Some(PathBuf::from(mask_path_for_streamer(
+                    &path.to_string_lossy(),
+                    hidden.as_ref(),
+                )));
+            }
+            masked.format_text_report(true)
+        } else {
+            rich.format_text_report(false)
+        };
+        return sanitize_failure_message(entry_path, &report, streamer_mode, strings);
+    }
+    let shown_path = display_path_for_collector(entry_path, streamer_mode, strings);
+    let msg = sanitize_failure_message(entry_path, &reason.message, streamer_mode, strings);
+    format!("{shown_path}: {msg}")
+}
+
+fn format_all_failures_report(
+    state: &AppState,
+    streamer_mode: bool,
+    strings: &dyn TroyStrings,
+) -> Option<String> {
+    let mut sections = Vec::new();
+    for entry in state.collector.entries() {
+        if let Some(reason) = state.collector.entry_failure_reason(&entry.path) {
+            sections.push(format_entry_failure_report(
+                &entry.path,
+                reason,
+                streamer_mode,
+                strings,
+            ));
+        }
+    }
+    if sections.is_empty() {
+        None
+    } else {
+        Some(sections.join("\n\n---\n\n"))
+    }
+}
+
+fn duplicate_basename_collisions(entries: &[CollectorEntry]) -> (usize, Vec<String>) {
+    let mut groups: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
+    for entry in entries {
+        let name = entry
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(entry.name.as_str());
+        if name.is_empty() {
+            continue;
+        }
+        let key = if cfg!(windows) {
+            name.to_lowercase()
+        } else {
+            name.to_string()
+        };
+        let parent_key = entry
+            .path
+            .parent()
+            .map(|p| {
+                let raw = p.to_string_lossy();
+                if cfg!(windows) {
+                    raw.to_lowercase()
+                } else {
+                    raw.into_owned()
+                }
+            })
+            .unwrap_or_default();
+        let slot = groups
+            .entry(key)
+            .or_insert_with(|| (name.to_string(), BTreeSet::new()));
+        slot.1.insert(parent_key);
+    }
+    let mut colliding = Vec::new();
+    for (_, (display_name, parents)) in groups {
+        if parents.len() > 1 {
+            colliding.push(display_name);
+        }
+    }
+    let count = colliding.len();
+    colliding.truncate(3);
+    (count, colliding)
+}
+
+fn countdown_hint_text(
+    delete_mode: DeleteMode,
+    formatted_size: &str,
+    strings: &dyn TroyStrings,
+) -> String {
+    match delete_mode {
+        DeleteMode::Permanent => strings.deleting_permanent_hint(formatted_size),
+        DeleteMode::SystemTrash => strings.cl_deleting_trash_hint(formatted_size),
+    }
 }
 
 pub fn show_delete_confirm_dialog(
@@ -51,6 +249,20 @@ pub fn show_delete_confirm_dialog_with_strings(
     palette: &ThemePalette,
     strings: &dyn TroyStrings,
 ) -> DeleteConfirmOutcome {
+    let opts = CollectorOptions {
+        streamer_mode: false,
+        delete_mode,
+    };
+    show_delete_confirm_dialog_with_options(ctx, state, palette, strings, &opts)
+}
+
+pub fn show_delete_confirm_dialog_with_options(
+    ctx: &Context,
+    state: &AppState,
+    palette: &ThemePalette,
+    strings: &dyn TroyStrings,
+    opts: &CollectorOptions,
+) -> DeleteConfirmOutcome {
     if state.collector.is_empty() {
         return DeleteConfirmOutcome::Cancelled;
     }
@@ -58,6 +270,7 @@ pub fn show_delete_confirm_dialog_with_strings(
         return DeleteConfirmOutcome::Cancelled;
     }
 
+    let delete_mode = opts.delete_mode;
     let mut outcome = DeleteConfirmOutcome::KeepOpen;
     let summary = state.collector.summary();
     let total_size = format_size(summary.total_allocated_bytes, state.size_unit);
@@ -72,6 +285,7 @@ pub fn show_delete_confirm_dialog_with_strings(
     Window::new(strings.confirm_deletion_title().as_ref())
         .collapsible(false)
         .resizable(false)
+        .constrain(true)
         .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .default_size([max_w, 290.0_f32.min(max_h)])
@@ -90,72 +304,87 @@ pub fn show_delete_confirm_dialog_with_strings(
                 .max_height((max_h - 104.0).max(80.0))
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-            let prompt = match delete_mode {
-                DeleteMode::Permanent => strings.confirm_delete_permanent_prompt(),
-                DeleteMode::SystemTrash => strings.confirm_delete_trash_prompt(),
-            };
-            ui.label(RichText::new(prompt.as_ref()).strong().color(primary));
-            ui.add_space(8.0);
+                    let prompt = match delete_mode {
+                        DeleteMode::Permanent => strings.confirm_delete_permanent_prompt(),
+                        DeleteMode::SystemTrash => strings.confirm_delete_trash_prompt(),
+                    };
+                    ui.label(RichText::new(prompt.as_ref()).strong().color(primary));
+                    ui.add_space(8.0);
 
-            egui::Frame::NONE
-                .fill(scale_alpha(critical, 0.08))
-                .stroke(Stroke::new(1.0, scale_alpha(critical, 0.3)))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(strings.item_count_summary(summary.item_count, &total_size))
-                            .strong()
-                            .color(primary),
-                    );
-                    ui.add_space(4.0);
-                    let entries = state.collector.entries();
-                    ScrollArea::vertical()
-                        .id_salt("delete_confirm_paths")
-                        .max_height(110.0)
-                        .show_rows(ui, 20.0, entries.len(), |ui, row_range| {
-                            for entry in &entries[row_range] {
-                                let path_str = entry.path.to_string_lossy();
-                                ui.horizontal(|ui| {
-                                    let path_w = (ui.available_width() - 84.0).max(120.0);
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(path_w, 18.0),
-                                        Layout::left_to_right(Align::Center),
-                                        |ui| {
-                                            ui.set_max_width(path_w);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(path_str.as_ref())
-                                                        .small()
-                                                        .color(muted),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(path_str.as_ref());
-                                        },
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new(format_size(
-                                                entry.allocated_bytes,
-                                                state.size_unit,
-                                            ))
-                                            .small()
-                                            .monospace()
-                                            .color(primary),
+                    egui::Frame::NONE
+                        .fill(scale_alpha(critical, 0.08))
+                        .stroke(Stroke::new(1.0, scale_alpha(critical, 0.3)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(
+                                    strings.item_count_summary(summary.item_count, &total_size),
+                                )
+                                .strong()
+                                .color(primary),
+                            );
+                            ui.add_space(4.0);
+                            let entries = state.collector.entries();
+                            ScrollArea::vertical()
+                                .id_salt("delete_confirm_paths")
+                                .max_height(110.0)
+                                .show_rows(ui, 20.0, entries.len(), |ui, row_range| {
+                                    for idx in row_range {
+                                        let Some(entry) = entries.get(idx) else {
+                                            continue;
+                                        };
+                                        let shown_path = display_path_for_collector(
+                                            &entry.path,
+                                            opts.streamer_mode,
+                                            strings,
                                         );
-                                    });
+                                        ui.horizontal(|ui| {
+                                            let path_w =
+                                                (ui.available_width() - 84.0).max(120.0);
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(path_w, 18.0),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.set_max_width(path_w);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&shown_path)
+                                                                .small()
+                                                                .color(muted),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(&shown_path);
+                                                },
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(format_size(
+                                                            entry.allocated_bytes,
+                                                            state.size_unit,
+                                                        ))
+                                                        .small()
+                                                        .monospace()
+                                                        .color(primary),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                    }
                                 });
-                            }
                         });
-                });
 
-            ui.add_space(8.0);
-            let note = match delete_mode {
-                DeleteMode::Permanent => (strings.confirm_delete_permanent_note(), critical),
-                DeleteMode::SystemTrash => (strings.confirm_delete_trash_note(), muted),
-            };
-            ui.label(RichText::new(note.0.as_ref()).small().color(note.1));
+                    ui.add_space(8.0);
+                    let note = match delete_mode {
+                        DeleteMode::Permanent => {
+                            (strings.confirm_delete_permanent_note(), critical)
+                        }
+                        DeleteMode::SystemTrash => (strings.confirm_delete_trash_note(), muted),
+                    };
+                    ui.label(RichText::new(note.0.as_ref()).small().color(note.1));
                 });
 
             ui.add_space(10.0);
@@ -203,11 +432,22 @@ pub fn show_collector_with_strings(
     palette: &ThemePalette,
     strings: &dyn TroyStrings,
 ) -> Vec<CollectorAction> {
+    show_collector_with_options(ui, state, palette, strings, &CollectorOptions::default())
+}
+
+pub fn show_collector_with_options(
+    ui: &mut Ui,
+    state: &AppState,
+    palette: &ThemePalette,
+    strings: &dyn TroyStrings,
+    opts: &CollectorOptions,
+) -> Vec<CollectorAction> {
     let mut actions = Vec::new();
     let summary = state.collector.summary();
+    let failed_count = state.collector.failed_entry_count();
     let rejected = state.collector.last_rejected_reason().is_some();
 
-    let border_color = if rejected {
+    let border_color = if rejected || failed_count > 0 {
         to_color32(palette.critical)
     } else if state.collector.is_countdown_active() {
         to_color32(palette.warning)
@@ -218,7 +458,7 @@ pub fn show_collector_with_strings(
     let frame = egui::Frame::NONE
         .fill(to_color32(palette.surface))
         .stroke(Stroke::new(
-            if rejected || state.collector.is_countdown_active() {
+            if rejected || failed_count > 0 || state.collector.is_countdown_active() {
                 1.5
             } else {
                 0.0
@@ -230,12 +470,12 @@ pub fn show_collector_with_strings(
 
     frame.show(ui, |ui| {
         if state.collector.is_countdown_active() {
-            render_orbital_fuse_bar(ui, state, palette, strings, &mut actions);
+            render_orbital_fuse_bar(ui, state, palette, strings, opts, &mut actions);
             return;
         }
 
         if state.collector.is_expanded() && !state.collector.is_empty() {
-            render_expanded_table(ui, state, palette, strings, &mut actions);
+            render_expanded_table(ui, state, palette, strings, opts, &mut actions);
             ui.separator();
         }
 
@@ -244,118 +484,145 @@ pub fn show_collector_with_strings(
             Vec2::new(ui.available_width().max(1.0), 36.0),
             Layout::right_to_left(Align::Center),
             |ui| {
-            let accent = crate::theme::staged_color(palette);
-            let primary_accent = to_color32(palette.accent_primary);
-            let muted = to_color32(palette.text_secondary);
-            let empty = state.collector.is_empty();
-            let has_items = !empty;
+                let accent = crate::theme::staged_color(palette);
+                let primary_accent = to_color32(palette.accent_primary);
+                let critical = to_color32(palette.critical);
+                let muted = to_color32(palette.text_secondary);
+                let empty = state.collector.is_empty();
+                let has_items = !empty;
 
-            if ui
-                .add_enabled(
-                    has_items,
-                    egui::Button::new(
-                        RichText::new(strings.delete_button().as_ref()).color(if has_items {
-                            to_color32(palette.critical)
-                        } else {
-                            muted
-                        }),
+                if ui
+                    .add_enabled(
+                        has_items,
+                        egui::Button::new(
+                            RichText::new(strings.delete_button().as_ref()).color(if has_items {
+                                critical
+                            } else {
+                                muted
+                            }),
+                        )
+                        .min_size(Vec2::new(84., 34.))
+                        .fill(scale_alpha(
+                            if has_items { critical } else { muted },
+                            0.12,
+                        )),
                     )
-                    .min_size(Vec2::new(84., 34.))
-                    .fill(scale_alpha(
-                        to_color32(if has_items {
-                            palette.critical
-                        } else {
-                            palette.text_secondary
-                        }),
-                        0.12,
-                    )),
-                )
-                .clicked()
-            {
-                actions.push(CollectorAction::StartDelete);
-            }
-
-            if ui
-                .add_enabled(
-                    has_items,
-                    egui::Button::new(
-                        RichText::new(strings.backup_button().as_ref()).color(if has_items {
-                            primary_accent
-                        } else {
-                            muted
-                        }),
-                    )
-                    .min_size(Vec2::new(84., 34.))
-                    .fill(scale_alpha(
-                        if has_items { primary_accent } else { muted },
-                        0.14,
-                    )),
-                )
-                .on_hover_text(strings.backup_tooltip().as_ref())
-                .clicked()
-            {
-                actions.push(CollectorAction::OpenBackupDialog);
-            }
-
-            if has_items {
-                let expanded = state.collector.is_expanded();
-                let (label, arrow) = if expanded {
-                    (strings.hide_button(), Icon::Down)
-                } else {
-                    (strings.expand_button(), Icon::Up)
-                };
-                let expand_w = measure_button_width(ui, &label, true, 34.0, 88.0);
-                let (btn_rect, _) = ui.allocate_exact_size(Vec2::new(expand_w, 34.), Sense::hover());
-                if button(ui, palette, btn_rect, &label, Some(arrow), Kind::Quiet).clicked() {
-                    actions.push(CollectorAction::ToggleExpanded);
+                    .clicked()
+                {
+                    actions.push(CollectorAction::StartDelete);
                 }
-            }
 
-            let left_w = ui.available_width().max(40.0);
-            ui.allocate_ui_with_layout(
-                Vec2::new(left_w, 36.0),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.set_max_width(left_w);
-                    let (tray, _) = ui.allocate_exact_size(Vec2::splat(36.), Sense::hover());
-                    ui.painter()
-                        .circle_filled(tray.center(), 17. * scale, scale_alpha(accent, 0.12));
-                    icon(
-                        ui.painter(),
-                        tray.center(),
-                        Icon::Tray,
-                        if empty { muted } else { accent },
-                    );
-                    ui.label(
-                        RichText::new(strings.collector_title().as_ref()).font(title(ui, 16.)),
-                    );
-                    if let Some(reason) = state.collector.last_rejected_reason() {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(reason.description())
-                                    .small()
-                                    .color(to_color32(palette.critical)),
-                            )
-                            .truncate(),
+                if ui
+                    .add_enabled(
+                        has_items,
+                        egui::Button::new(
+                            RichText::new(strings.backup_button().as_ref()).color(if has_items {
+                                primary_accent
+                            } else {
+                                muted
+                            }),
                         )
-                        .on_hover_text(reason.description());
-                    } else if empty {
-                        let hint = strings.collector_empty_hint();
-                        ui.add(
-                            egui::Label::new(RichText::new(hint.as_ref()).color(muted)).truncate(),
-                        )
-                        .on_hover_text(hint.as_ref());
-                    } else {
-                        let total = format_size(summary.total_allocated_bytes, state.size_unit);
-                        let summary_text = strings.item_count_summary(summary.item_count, &total);
-                        ui.add(
-                            egui::Label::new(RichText::new(&summary_text).color(accent)).truncate(),
-                        )
-                        .on_hover_text(&summary_text);
+                        .min_size(Vec2::new(84., 34.))
+                        .fill(scale_alpha(
+                            if has_items { primary_accent } else { muted },
+                            0.14,
+                        )),
+                    )
+                    .on_hover_text(strings.backup_tooltip().as_ref())
+                    .clicked()
+                {
+                    actions.push(CollectorAction::OpenBackupDialog);
+                }
+
+                if failed_count > 0 {
+                    let retry_btn = egui::Button::new(
+                        RichText::new(strings.cl_retry_failed_button().as_ref())
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(critical)
+                    .min_size(Vec2::new(126., 34.));
+                    if ui
+                        .add(retry_btn)
+                        .on_hover_text(strings.cl_retry_failed_tooltip().as_ref())
+                        .clicked()
+                    {
+                        actions.push(CollectorAction::RetryFailedItems);
                     }
-                },
-            );
-        });
+                }
+
+                if has_items {
+                    let expanded = state.collector.is_expanded();
+                    let (label, arrow) = if expanded {
+                        (strings.hide_button(), Icon::Down)
+                    } else {
+                        (strings.expand_button(), Icon::Up)
+                    };
+                    let expand_w = measure_button_width(ui, &label, true, 34.0, 88.0);
+                    let (btn_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(expand_w, 34.), Sense::hover());
+                    if button(ui, palette, btn_rect, &label, Some(arrow), Kind::Quiet).clicked() {
+                        actions.push(CollectorAction::ToggleExpanded);
+                    }
+                }
+
+                let left_w = ui.available_width().max(40.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, 36.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_max_width(left_w);
+                        let (tray, _) = ui.allocate_exact_size(Vec2::splat(36.), Sense::hover());
+                        ui.painter()
+                            .circle_filled(tray.center(), 17. * scale, scale_alpha(accent, 0.12));
+                        icon(
+                            ui.painter(),
+                            tray.center(),
+                            Icon::Tray,
+                            if empty { muted } else { accent },
+                        );
+                        ui.label(
+                            RichText::new(strings.collector_title().as_ref()).font(title(ui, 16.)),
+                        );
+                        if let Some(reason) = state.collector.last_rejected_reason() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(reason.description()).small().color(critical),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(reason.description());
+                        } else if failed_count > 0 {
+                            let failed_text = strings.cl_failed_items_summary(failed_count);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&failed_text).small().strong().color(critical),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&failed_text);
+                        } else if empty {
+                            let hint = strings.collector_empty_hint();
+                            ui.add(
+                                egui::Label::new(RichText::new(hint.as_ref()).color(muted))
+                                    .truncate(),
+                            )
+                            .on_hover_text(hint.as_ref());
+                        } else {
+                            let total =
+                                format_size(summary.total_allocated_bytes, state.size_unit);
+                            let summary_text =
+                                strings.item_count_summary(summary.item_count, &total);
+                            ui.add(
+                                egui::Label::new(RichText::new(&summary_text).color(accent))
+                                    .truncate(),
+                            )
+                            .on_hover_text(&summary_text);
+                        }
+                    },
+                );
+            },
+        );
     });
 
     actions
@@ -368,12 +635,8 @@ fn table_cell(
     layout: Layout,
     add_contents: impl FnOnce(&mut Ui),
 ) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(rect)
-            .layout(layout),
-    );
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width.max(1.0), height.max(1.0)), Sense::hover());
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
     child.set_clip_rect(rect.intersect(ui.clip_rect()));
     add_contents(&mut child);
 }
@@ -432,12 +695,16 @@ fn render_expanded_table(
     state: &AppState,
     palette: &ThemePalette,
     strings: &dyn TroyStrings,
+    opts: &CollectorOptions,
     actions: &mut Vec<CollectorAction>,
 ) {
     let summary = state.collector.summary();
+    let failed_count = state.collector.failed_entry_count();
     let muted = to_color32(palette.text_secondary);
     let primary = to_color32(palette.text_primary);
     let accent = to_color32(palette.accent_primary);
+    let critical = to_color32(palette.critical);
+    let warning = to_color32(palette.warning);
 
     let header_title = format!(
         "{} — {}",
@@ -454,13 +721,21 @@ fn render_expanded_table(
     let small_font = egui::TextStyle::Small.resolve(ui.style());
     let clear_w = ui
         .painter()
-        .layout_no_wrap(strings.clear_button().into_owned(), btn_font.clone(), primary)
+        .layout_no_wrap(
+            strings.clear_button().into_owned(),
+            btn_font.clone(),
+            primary,
+        )
         .size()
         .x
         + 24.0;
     let export_w = ui
         .painter()
-        .layout_no_wrap(strings.export_xlsx_button().into_owned(), small_font, accent)
+        .layout_no_wrap(
+            strings.export_xlsx_button().into_owned(),
+            small_font,
+            accent,
+        )
         .size()
         .x
         + 28.0;
@@ -485,7 +760,12 @@ fn render_expanded_table(
         if search_resp.changed() {
             actions.push(CollectorAction::SetSearchQuery(query));
         }
-        if !state.collector.search_query.is_empty() && ui.small_button("×").clicked() {
+        if !state.collector.search_query.is_empty()
+            && ui
+                .small_button("×")
+                .on_hover_text(strings.cl_clear_search_tooltip().as_ref())
+                .clicked()
+        {
             actions.push(CollectorAction::SetSearchQuery(String::new()));
         }
     };
@@ -577,6 +857,76 @@ fn render_expanded_table(
         });
     }
 
+    if failed_count > 0 {
+        ui.add_space(4.0);
+        egui::Frame::NONE
+            .fill(scale_alpha(critical, 0.10))
+            .stroke(Stroke::new(1.0, scale_alpha(critical, 0.35)))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(strings.cl_failed_items_summary(failed_count))
+                            .small()
+                            .strong()
+                            .color(critical),
+                    );
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(strings.cl_retry_failed_button().as_ref())
+                                    .small()
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(critical),
+                        )
+                        .on_hover_text(strings.cl_retry_failed_tooltip().as_ref())
+                        .clicked()
+                    {
+                        actions.push(CollectorAction::RetryFailedItems);
+                    }
+                    if let Some(report) =
+                        format_all_failures_report(state, opts.streamer_mode, strings)
+                    {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(strings.cl_copy_report_button().as_ref())
+                                        .small()
+                                        .color(primary),
+                                )
+                                .fill(scale_alpha(primary, 0.08)),
+                            )
+                            .on_hover_text(strings.cl_copy_report_tooltip().as_ref())
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(report);
+                        }
+                    }
+                });
+            });
+    }
+
+    let (collision_count, collision_examples) = duplicate_basename_collisions(state.collector.entries());
+    if collision_count > 0 {
+        ui.add_space(4.0);
+        let examples = collision_examples.join(", ");
+        let warning_text = strings.cl_duplicate_names_warning(collision_count, &examples);
+        egui::Frame::NONE
+            .fill(scale_alpha(warning, 0.12))
+            .stroke(Stroke::new(1.0, scale_alpha(warning, 0.4)))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(&warning_text).small().color(warning))
+                        .wrap(),
+                );
+            });
+    }
+
     ui.add_space(6.0);
     let rows = state.collector.filtered_sorted_entries();
     let row_pad_x = 8.0;
@@ -587,11 +937,7 @@ fn render_expanded_table(
     let size_w = 88.0;
     let preview_w = ui
         .painter()
-        .layout_no_wrap(
-            strings.preview_button().into_owned(),
-            btn_font,
-            primary,
-        )
+        .layout_no_wrap(strings.preview_button().into_owned(), btn_font, primary)
         .size()
         .x;
     let act_w = (preview_w + 52.0).ceil().max(104.0);
@@ -622,19 +968,27 @@ fn render_expanded_table(
             ui.set_width((ui.available_width()).max(content_w));
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = col_gap;
-                table_cell(ui, path_w, 22.0, Layout::left_to_right(Align::Center), |ui| {
-                    if sort_header_button(
-                        ui,
-                        strings.col_full_path().as_ref(),
-                        sort_col == CollectorSortColumn::FullPath,
-                        sort_asc,
-                        false,
-                        primary,
-                        accent,
-                    ) {
-                        actions.push(CollectorAction::ToggleSort(CollectorSortColumn::FullPath));
-                    }
-                });
+                table_cell(
+                    ui,
+                    path_w,
+                    22.0,
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        if sort_header_button(
+                            ui,
+                            strings.col_full_path().as_ref(),
+                            sort_col == CollectorSortColumn::FullPath,
+                            sort_asc,
+                            false,
+                            primary,
+                            accent,
+                        ) {
+                            actions.push(CollectorAction::ToggleSort(
+                                CollectorSortColumn::FullPath,
+                            ));
+                        }
+                    },
+                );
                 if show_created {
                     table_cell(
                         ui,
@@ -651,8 +1005,9 @@ fn render_expanded_table(
                                 primary,
                                 accent,
                             ) {
-                                actions
-                                    .push(CollectorAction::ToggleSort(CollectorSortColumn::Created));
+                                actions.push(CollectorAction::ToggleSort(
+                                    CollectorSortColumn::Created,
+                                ));
                             }
                         },
                     );
@@ -732,8 +1087,13 @@ fn render_expanded_table(
         .auto_shrink([false, true])
         .show_rows(ui, 28.0, rows.len(), |ui, row_range| {
             for idx in row_range {
-                let entry = rows[idx];
-                let row_bg = if idx % 2 == 1 {
+                let Some(entry) = rows.get(idx).copied() else {
+                    continue;
+                };
+                let failure = state.collector.entry_failure_reason(&entry.path);
+                let row_bg = if failure.is_some() {
+                    scale_alpha(critical, 0.08)
+                } else if idx % 2 == 1 {
                     scale_alpha(primary, 0.025)
                 } else {
                     egui::Color32::TRANSPARENT
@@ -744,20 +1104,69 @@ fn render_expanded_table(
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = col_gap;
-                            let full_path = entry.path.to_string_lossy();
+                            let shown_path = display_path_for_collector(
+                                &entry.path,
+                                opts.streamer_mode,
+                                strings,
+                            );
                             table_cell(
                                 ui,
                                 path_w,
                                 24.0,
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(full_path.as_ref()).small(),
+                                    if let Some(reason) = failure {
+                                        let hover_details = format_failure_hover_details(
+                                            &entry.path,
+                                            reason,
+                                            opts.streamer_mode,
+                                            strings,
+                                        );
+                                        let badge = ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(
+                                                        strings.cl_failure_badge_label().as_ref(),
+                                                    )
+                                                    .small()
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                                )
+                                                .fill(critical)
+                                                .corner_radius(CornerRadius::same(4)),
+                                            )
+                                            .on_hover_text(&hover_details);
+                                        if badge.clicked() {
+                                            ui.ctx().copy_text(format_entry_failure_report(
+                                                &entry.path,
+                                                reason,
+                                                opts.streamer_mode,
+                                                strings,
+                                            ));
+                                        }
+                                        let short_msg = sanitize_failure_message(
+                                            &entry.path,
+                                            &reason.message,
+                                            opts.streamer_mode,
+                                            strings,
+                                        );
+                                        let path_and_err = format!("{shown_path} — {short_msg}");
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&path_and_err)
+                                                    .small()
+                                                    .color(critical),
+                                            )
+                                            .truncate(),
                                         )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(full_path.as_ref());
+                                        .on_hover_text(format!("{shown_path}\n{hover_details}"));
+                                    } else {
+                                        ui.add(
+                                            egui::Label::new(RichText::new(&shown_path).small())
+                                                .truncate(),
+                                        )
+                                        .on_hover_text(&shown_path);
+                                    }
                                 },
                             );
                             if show_created {
@@ -825,11 +1234,24 @@ fn render_expanded_table(
                                 24.0,
                                 Layout::right_to_left(Align::Center),
                                 |ui| {
-                                    if let Some(node_id) = entry.node_id {
-                                        if ui.small_button("×").clicked() {
+                                    if ui
+                                        .small_button("×")
+                                        .on_hover_text(strings.cl_remove_item_tooltip().as_ref())
+                                        .clicked()
+                                    {
+                                        if let Some(node_id) = entry.node_id {
                                             actions.push(CollectorAction::Unstage(node_id));
+                                        } else {
+                                            actions.push(CollectorAction::UnstagePath(
+                                                entry.path.clone(),
+                                            ));
                                         }
-                                        if ui.small_button(strings.preview_button().as_ref()).clicked() {
+                                    }
+                                    if let Some(node_id) = entry.node_id {
+                                        if ui
+                                            .small_button(strings.preview_button().as_ref())
+                                            .clicked()
+                                        {
                                             actions.push(CollectorAction::QuickPreview(node_id));
                                         }
                                     }
@@ -846,6 +1268,7 @@ fn render_orbital_fuse_bar(
     state: &AppState,
     palette: &ThemePalette,
     strings: &dyn TroyStrings,
+    opts: &CollectorOptions,
     actions: &mut Vec<CollectorAction>,
 ) {
     let rem = state.collector.countdown_remaining_sec().unwrap_or(0.0);
@@ -870,12 +1293,15 @@ fn render_orbital_fuse_bar(
                     .strong()
                     .color(to_color32(palette.warning)),
             );
+            let hint = countdown_hint_text(
+                opts.delete_mode,
+                &format_size(total, state.size_unit),
+                strings,
+            );
             ui.label(
-                RichText::new(
-                    strings.deleting_permanent_hint(&format_size(total, state.size_unit)),
-                )
-                .small()
-                .color(to_color32(palette.text_secondary)),
+                RichText::new(hint)
+                    .small()
+                    .color(to_color32(palette.text_secondary)),
             );
         });
 
@@ -883,7 +1309,11 @@ fn render_orbital_fuse_bar(
             let label = strings.cancel_countdown_label(rem);
             let label_w = ui
                 .painter()
-                .layout_no_wrap(label.clone(), egui::FontId::proportional(14.0), Color32::WHITE)
+                .layout_no_wrap(
+                    label.clone(),
+                    egui::FontId::proportional(14.0),
+                    Color32::WHITE,
+                )
                 .size()
                 .x;
             let base_size = Vec2::new((label_w + 34.0).ceil().max(136.0), 34.0);
@@ -895,7 +1325,8 @@ fn render_orbital_fuse_bar(
             );
             let critical = to_color32(palette.critical);
             egui::Area::new(ui.scope_id().with("cancel_delete_pulse_btn"))
-                .order(egui::Order::Foreground)
+                .order(egui::Order::Middle)
+                .constrain(true)
                 .fixed_pos(btn_rect.min)
                 .show(ui.ctx(), |ui| {
                     let (r, resp) = ui.allocate_exact_size(btn_rect.size(), Sense::click());
@@ -921,10 +1352,7 @@ fn render_orbital_fuse_bar(
                         r,
                         CornerRadius::same((10.0 * scale).round().min(20.0) as u8),
                         fill,
-                        Stroke::new(
-                            1.5,
-                            scale_alpha(Color32::WHITE, 0.28 + 0.42 * pulse),
-                        ),
+                        Stroke::new(1.5, scale_alpha(Color32::WHITE, 0.28 + 0.42 * pulse)),
                         egui::StrokeKind::Inside,
                     );
                     p.text(
@@ -971,3 +1399,5 @@ fn paint_orbital_fuse(
         ));
     }
 }
+
+

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use egui::{Align, Context, CornerRadius, Layout, RichText, ScrollArea, Stroke, Ui, Window};
 use troy_model::{format_size, MotionPreset, NodeId, SizeUnit, ThemeMode, ThemePalette};
-use troy_platform::PreviewKind;
+use troy_platform::{JanitorRecoveryReport, PreviewKind};
 use troy_state::AppState;
 
 use crate::host::{mask_path_for_streamer, TroyUiHostConfig};
@@ -10,6 +10,8 @@ use crate::strings::{DefaultEnglishStrings, TroyStrings};
 use crate::theme::{scale_alpha, to_color32};
 use crate::widgets::{button, centered_line, icon_button, line, measure_button_width, title, Icon, Kind};
 use egui::{pos2, vec2, Rect, Sense};
+
+const FAILURE_ITEMS_SHOWN: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChromeAction {
@@ -27,6 +29,41 @@ pub enum ChromeAction {
     CloseQuickPreview,
     RevealPath(PathBuf),
     DismissError,
+    DismissErrorToast,
+    RetryFailedItems,
+    OpenLogsDir,
+    DismissFailureHistory,
+    DismissRecoveryBanner,
+    DismissStartupNotice,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownChoice {
+    DrainAndClose,
+    CancelAndRollback,
+    Stay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShutdownMode {
+    #[default]
+    Running,
+    DrainAndClose,
+    CancelAndRollback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ShutdownConfirmState {
+    pub active_tasks: usize,
+    pub countdown_active: bool,
+}
+
+#[must_use]
+pub fn release_version() -> &'static str {
+    match option_env!("TROY_RELEASE_VERSION") {
+        Some(v) if !v.trim().is_empty() => v,
+        _ => env!("CARGO_PKG_VERSION"),
+    }
 }
 
 pub fn show_toolbar(ui: &mut Ui, state: &AppState, palette: &ThemePalette) -> Vec<ChromeAction> {
@@ -131,7 +168,7 @@ pub fn show_toolbar_with_config(
     let root_label = s.root_button();
     let back_label = s.back_button();
 
-    let version_label = concat!("v", env!("CARGO_PKG_VERSION"));
+    let version_label = format!("v{}", release_version());
     let (left_nav_w, mut source_badge_w) = if show_nav_row {
         if host.embedded_mode {
             let up_w = measure_toolbar_button_width(ui, &up_label, true, 64.0);
@@ -156,7 +193,7 @@ pub fn show_toolbar_with_config(
             .x;
         let ver_w = ui
             .painter()
-            .layout_no_wrap(version_label.to_owned(), title(ui, 11.0), egui::Color32::WHITE)
+            .layout_no_wrap(version_label.clone(), title(ui, 11.0), egui::Color32::WHITE)
             .size()
             .x
             + 12.0;
@@ -494,7 +531,7 @@ pub fn show_toolbar_with_config(
             title(ui, 17.),
             primary,
         );
-        let ver_galley = p.layout_no_wrap(version_label.to_owned(), title(ui, 11.), muted);
+        let ver_galley = p.layout_no_wrap(version_label.clone(), title(ui, 11.), muted);
         let pill_w = ver_galley.size().x + 12.0;
         let pill_rect = Rect::from_center_size(
             pos2(title_rect.right() + 8.0 + pill_w * 0.5, title_pos.y),
@@ -539,15 +576,18 @@ pub fn show_toast_and_error_with_strings(
             .inner_margin(egui::Margin::symmetric(12, 8));
         frame.show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(strings.error_banner(err))
-                        .strong()
-                        .color(to_color32(palette.critical)),
-                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.small_button(strings.dismiss_button().as_ref()).clicked() {
                         actions.push(ChromeAction::DismissError);
                     }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(strings.error_banner(err))
+                                .strong()
+                                .color(to_color32(palette.critical)),
+                        )
+                        .wrap(),
+                    );
                 });
             });
         });
@@ -555,18 +595,31 @@ pub fn show_toast_and_error_with_strings(
     }
 
     if let Some(toast) = state
-        .toast
-        .as_ref()
+        .active_error_toast()
         .filter(|t| Some(&t.text) != state.last_error.as_ref())
     {
-        let tint = if toast.is_error {
-            palette.critical
-        } else {
-            palette.accent_primary
-        };
         let frame = egui::Frame::NONE
-            .fill(scale_alpha(to_color32(tint), 0.16))
-            .stroke(Stroke::new(1.0, to_color32(tint)))
+            .fill(scale_alpha(to_color32(palette.critical), 0.16))
+            .stroke(Stroke::new(1.0, to_color32(palette.critical)))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(egui::Margin::symmetric(12, 6));
+        frame.show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button(strings.dismiss_button().as_ref()).clicked() {
+                        actions.push(ChromeAction::DismissErrorToast);
+                    }
+                    ui.add(egui::Label::new(RichText::new(&toast.text).small()).wrap());
+                });
+            });
+        });
+        ui.add_space(4.0);
+    }
+
+    if let Some(toast) = state.active_info_toast() {
+        let frame = egui::Frame::NONE
+            .fill(scale_alpha(to_color32(palette.accent_primary), 0.16))
+            .stroke(Stroke::new(1.0, to_color32(palette.accent_primary)))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(egui::Margin::symmetric(12, 6));
         frame.show(ui, |ui| {
@@ -576,6 +629,251 @@ pub fn show_toast_and_error_with_strings(
     }
 
     actions
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn show_failure_history_with_strings(
+    ui: &mut Ui,
+    state: &AppState,
+    palette: &ThemePalette,
+    strings: &dyn TroyStrings,
+    streamer_mode: bool,
+    can_retry: bool,
+    can_open_logs: bool,
+) -> Vec<ChromeAction> {
+    let mut actions = Vec::new();
+    let Some(report) = state.latest_failure_report().filter(|r| !r.is_empty()) else {
+        return actions;
+    };
+    let critical = to_color32(palette.critical);
+    let muted = to_color32(palette.text_secondary);
+    let hidden = strings.streamer_hidden_label();
+    egui::Frame::NONE
+        .fill(scale_alpha(critical, 0.12))
+        .stroke(Stroke::new(1.0, critical))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(strings.failure_report_title(&report.operation, report.failed_count()))
+                    .strong()
+                    .color(critical),
+            );
+            if report.succeeded_count > 0 {
+                ui.label(
+                    RichText::new(strings.failure_report_succeeded(report.succeeded_count))
+                        .small()
+                        .color(muted),
+                );
+            }
+            for item in report.failed_items.iter().take(FAILURE_ITEMS_SHOWN) {
+                let raw = item.path.to_string_lossy();
+                let shown = if streamer_mode {
+                    mask_path_for_streamer(&raw, hidden.as_ref())
+                } else {
+                    raw.into_owned()
+                };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{shown} — {}", item.reason))
+                            .small()
+                            .monospace(),
+                    )
+                    .truncate(),
+                );
+            }
+            if report.failed_items.len() > FAILURE_ITEMS_SHOWN {
+                ui.label(
+                    RichText::new(
+                        strings.failure_more_items(report.failed_items.len() - FAILURE_ITEMS_SHOWN),
+                    )
+                    .small()
+                    .color(muted),
+                );
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if can_retry
+                    && !report.failed_items.is_empty()
+                    && ui
+                        .button(strings.retry_failed_items_button().as_ref())
+                        .clicked()
+                {
+                    actions.push(ChromeAction::RetryFailedItems);
+                }
+                if can_open_logs && ui.button(strings.open_logs_dir_button().as_ref()).clicked() {
+                    actions.push(ChromeAction::OpenLogsDir);
+                }
+                if ui.button(strings.dismiss_button().as_ref()).clicked() {
+                    actions.push(ChromeAction::DismissFailureHistory);
+                }
+            });
+        });
+    ui.add_space(6.0);
+    actions
+}
+
+pub fn show_recovery_banner_with_strings(
+    ui: &mut Ui,
+    palette: &ThemePalette,
+    strings: &dyn TroyStrings,
+    report: &JanitorRecoveryReport,
+    can_open_logs: bool,
+) -> Vec<ChromeAction> {
+    let mut actions = Vec::new();
+    let warning = to_color32(palette.warning);
+    let restored = report.restored_from_staging.len() + report.restored_prev_bak.len();
+    egui::Frame::NONE
+        .fill(scale_alpha(warning, 0.14))
+        .stroke(Stroke::new(1.0, warning))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(strings.recovery_banner_title().as_ref())
+                    .strong()
+                    .color(warning),
+            );
+            ui.label(
+                RichText::new(strings.recovery_banner_summary(
+                    restored,
+                    report.removed_temp_files.len(),
+                    report.resumable_wal_backups.len(),
+                    report.failed_cleanups.len(),
+                ))
+                .small(),
+            );
+            ui.horizontal(|ui| {
+                if can_open_logs && ui.button(strings.open_logs_dir_button().as_ref()).clicked() {
+                    actions.push(ChromeAction::OpenLogsDir);
+                }
+                if ui.button(strings.dismiss_button().as_ref()).clicked() {
+                    actions.push(ChromeAction::DismissRecoveryBanner);
+                }
+            });
+        });
+    ui.add_space(6.0);
+    actions
+}
+
+pub fn show_notice_banner_with_strings(
+    ui: &mut Ui,
+    palette: &ThemePalette,
+    strings: &dyn TroyStrings,
+    text: &str,
+) -> Vec<ChromeAction> {
+    let mut actions = Vec::new();
+    let warning = to_color32(palette.warning);
+    egui::Frame::NONE
+        .fill(scale_alpha(warning, 0.14))
+        .stroke(Stroke::new(1.0, warning))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button(strings.dismiss_button().as_ref()).clicked() {
+                        actions.push(ChromeAction::DismissStartupNotice);
+                    }
+                    ui.add(egui::Label::new(RichText::new(text).small()).wrap());
+                });
+            });
+        });
+    ui.add_space(6.0);
+    actions
+}
+
+#[must_use]
+pub fn show_shutdown_confirm_dialog_with_strings(
+    ctx: &Context,
+    state: &ShutdownConfirmState,
+    palette: &ThemePalette,
+    strings: &dyn TroyStrings,
+) -> Option<ShutdownChoice> {
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        return Some(ShutdownChoice::Stay);
+    }
+    let mut choice = None;
+    let critical = to_color32(palette.critical);
+    let muted = to_color32(palette.text_secondary);
+    let vp = ctx.input(|i| i.viewport_rect());
+    let max_w = 480.0_f32.min((vp.width() - 24.0).max(280.0));
+    Window::new(strings.shutdown_title().as_ref())
+        .collapsible(false)
+        .resizable(false)
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .max_width(max_w)
+        .frame(
+            egui::Frame::NONE
+                .fill(to_color32(palette.surface))
+                .stroke(Stroke::new(1.0, critical))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::same(16)),
+        )
+        .show(ctx, |ui| {
+            ui.label(RichText::new(strings.shutdown_body(state.active_tasks)).strong());
+            if state.countdown_active {
+                ui.label(
+                    RichText::new(strings.shutdown_countdown_note().as_ref())
+                        .small()
+                        .color(muted),
+                );
+            }
+            ui.add_space(10.0);
+            if ui.button(strings.shutdown_drain_button().as_ref()).clicked() {
+                choice = Some(ShutdownChoice::DrainAndClose);
+            }
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(strings.shutdown_rollback_button().as_ref())
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(critical),
+                )
+                .clicked()
+            {
+                choice = Some(ShutdownChoice::CancelAndRollback);
+            }
+            if ui.button(strings.shutdown_stay_button().as_ref()).clicked() {
+                choice = Some(ShutdownChoice::Stay);
+            }
+        });
+    choice
+}
+
+pub fn show_shutdown_progress_dialog_with_strings(
+    ctx: &Context,
+    mode: ShutdownMode,
+    remaining_tasks: usize,
+    palette: &ThemePalette,
+    strings: &dyn TroyStrings,
+) {
+    let text = match mode {
+        ShutdownMode::Running => return,
+        ShutdownMode::DrainAndClose => strings.shutdown_waiting(remaining_tasks),
+        ShutdownMode::CancelAndRollback => strings.shutdown_rolling_back(remaining_tasks),
+    };
+    Window::new(strings.shutdown_title().as_ref())
+        .collapsible(false)
+        .resizable(false)
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .frame(
+            egui::Frame::NONE
+                .fill(to_color32(palette.surface))
+                .stroke(Stroke::new(1.0, to_color32(palette.specular_rim)))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::same(16)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(text);
+            });
+        });
 }
 
 pub fn show_quick_preview(
@@ -592,9 +890,28 @@ pub fn show_quick_preview_with_strings(
     palette: &ThemePalette,
     strings: &dyn TroyStrings,
 ) -> Vec<ChromeAction> {
+    show_quick_preview_with_host(ctx, state, palette, strings, false)
+}
+
+pub fn show_quick_preview_with_host(
+    ctx: &Context,
+    state: &AppState,
+    palette: &ThemePalette,
+    strings: &dyn TroyStrings,
+    streamer_mode: bool,
+) -> Vec<ChromeAction> {
     let mut actions = Vec::new();
     let Some(preview) = &state.preview else {
         return actions;
+    };
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        actions.push(ChromeAction::CloseQuickPreview);
+    }
+    let raw_path = preview.path.to_string_lossy().into_owned();
+    let shown_path = if streamer_mode {
+        mask_path_for_streamer(&raw_path, strings.streamer_hidden_label().as_ref())
+    } else {
+        raw_path
     };
 
     let vp = ctx.input(|i| i.viewport_rect());
@@ -604,6 +921,7 @@ pub fn show_quick_preview_with_strings(
     Window::new(strings.quick_preview_title(&preview.title))
         .collapsible(false)
         .resizable(false)
+        .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .default_size([max_w, 300.0_f32.min(max_h)])
         .max_width(max_w)
@@ -618,7 +936,7 @@ pub fn show_quick_preview_with_strings(
         .show(ctx, |ui| {
             ui.add(
                 egui::Label::new(
-                    RichText::new(preview.path.to_string_lossy().into_owned())
+                    RichText::new(shown_path.as_str())
                         .small()
                         .color(to_color32(palette.text_secondary)),
                 )
@@ -675,3 +993,5 @@ pub fn show_quick_preview_with_strings(
 
     actions
 }
+
+

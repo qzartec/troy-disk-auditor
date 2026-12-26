@@ -10,12 +10,15 @@ pub use driver::{
     run_scan_driver, LiveSnapshotCallback, ScanDriver, ScanSink, StreamScanConfig,
     StreamScanEntry, StreamScanMetadata, TreeStreamSink, DEFAULT_SOFT_NODE_CAP,
 };
-pub use engine::{rescan_node, scan, CancellationToken, ScanOptions, ScanResult};
+pub use engine::{
+    adaptive_soft_node_cap, rescan_node, rescan_node_with_options, scan, CancellationToken,
+    ScanOptions, ScanResult, DEFAULT_ENGINE_SOFT_NODE_CAP,
+};
 pub use mock::{MockDeviceProbe, MockFs};
 pub use scheduler::{
-    NetworkPermit, NetworkThrottleController, ScanScheduler, ScanTask, ScheduledPlan,
-    NETWORK_DEFAULT_CONCURRENCY, NETWORK_MAX_CONCURRENCY, NETWORK_MIN_CONCURRENCY,
-    NETWORK_STALL_THRESHOLD,
+    network_host_key, network_throttle_for_path, NetworkPermit, NetworkThrottleController,
+    ScanScheduler, ScanTask, ScheduledPlan, NETWORK_DEFAULT_CONCURRENCY, NETWORK_MAX_CONCURRENCY,
+    NETWORK_MIN_CONCURRENCY, NETWORK_STALL_THRESHOLD,
 };
 pub use traits::{
     CompactDirEntry, DeviceProbe, DirEntryMeta, DirListingBatch, FileIdentity, FsBackend,

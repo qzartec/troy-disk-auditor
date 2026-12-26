@@ -51,6 +51,35 @@ impl Rgba8 {
     }
 }
 
+const MAX_FINITE_CHROMA: f32 = 1.0;
+
+#[inline]
+fn sanitize_unit(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn sanitize_chroma(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, MAX_FINITE_CHROMA)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn sanitize_hue(v: f32) -> f32 {
+    if v.is_finite() {
+        v.rem_euclid(360.0)
+    } else {
+        0.0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct OklchColor {
     pub l: f32,
@@ -63,17 +92,17 @@ impl OklchColor {
     #[must_use]
     pub fn new(l: f32, c: f32, h: f32, a: f32) -> Self {
         Self {
-            l: l.clamp(0.0, 1.0),
-            c: c.max(0.0),
-            h: h.rem_euclid(360.0),
-            a: a.clamp(0.0, 1.0),
+            l: sanitize_unit(l),
+            c: sanitize_chroma(c),
+            h: sanitize_hue(h),
+            a: sanitize_unit(a),
         }
     }
 
     #[must_use]
     pub fn with_lightness(self, l: f32) -> Self {
         Self {
-            l: l.clamp(0.0, 1.0),
+            l: sanitize_unit(l),
             ..self
         }
     }
@@ -81,15 +110,17 @@ impl OklchColor {
     #[must_use]
     pub fn with_chroma(self, c: f32) -> Self {
         Self {
-            c: c.max(0.0),
+            c: sanitize_chroma(c),
             ..self
         }
     }
 
     #[must_use]
     pub fn with_hue_shift(self, delta_deg: f32) -> Self {
+        let base = sanitize_hue(self.h);
+        let delta = if delta_deg.is_finite() { delta_deg } else { 0.0 };
         Self {
-            h: (self.h + delta_deg).rem_euclid(360.0),
+            h: sanitize_hue(base + delta),
             ..self
         }
     }
@@ -97,21 +128,23 @@ impl OklchColor {
     #[must_use]
     pub fn with_alpha(self, a: f32) -> Self {
         Self {
-            a: a.clamp(0.0, 1.0),
+            a: sanitize_unit(a),
             ..self
         }
     }
 
     #[must_use]
     pub fn to_srgba8(self) -> Rgba8 {
-        let l = self.l.clamp(0.0, 1.0);
-        let h_rad = self.h.rem_euclid(360.0).to_radians();
+        let l = sanitize_unit(self.l);
+        let c = sanitize_chroma(self.c);
+        let h_rad = sanitize_hue(self.h).to_radians();
+        let alpha = sanitize_unit(self.a);
         let (sin_h, cos_h) = h_rad.sin_cos();
 
-        let mut rgb = oklch_to_linear_rgb(l, self.c.max(0.0), cos_h, sin_h);
+        let mut rgb = oklch_to_linear_rgb(l, c, cos_h, sin_h);
         if !in_srgb_gamut(rgb) {
             let mut lo = 0.0f32;
-            let mut hi = self.c.max(0.0);
+            let mut hi = c;
             for _ in 0..12 {
                 let mid = 0.5 * (lo + hi);
                 let candidate = oklch_to_linear_rgb(l, mid, cos_h, sin_h);
@@ -124,10 +157,10 @@ impl OklchColor {
             rgb = oklch_to_linear_rgb(l, lo, cos_h, sin_h);
         }
 
-        let r = (linear_to_srgb(rgb[0].clamp(0.0, 1.0)) * 255.0).round() as u8;
-        let g = (linear_to_srgb(rgb[1].clamp(0.0, 1.0)) * 255.0).round() as u8;
-        let b = (linear_to_srgb(rgb[2].clamp(0.0, 1.0)) * 255.0).round() as u8;
-        let a = (self.a.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let r = (linear_to_srgb(sanitize_unit(rgb[0])) * 255.0).round() as u8;
+        let g = (linear_to_srgb(sanitize_unit(rgb[1])) * 255.0).round() as u8;
+        let b = (linear_to_srgb(sanitize_unit(rgb[2])) * 255.0).round() as u8;
+        let a = (alpha * 255.0).round() as u8;
         Rgba8 { r, g, b, a }
     }
 }
@@ -151,7 +184,7 @@ fn oklch_to_linear_rgb(l: f32, c: f32, cos_h: f32, sin_h: f32) -> [f32; 3] {
 }
 
 fn in_srgb_gamut(rgb: [f32; 3]) -> bool {
-    rgb.iter().all(|&v| (0.0..=1.0).contains(&v))
+    rgb.iter().all(|&v| v.is_finite() && (0.0..=1.0).contains(&v))
 }
 
 fn srgb_to_linear(v: f32) -> f32 {
@@ -181,10 +214,12 @@ pub fn top_level_hue(index: usize) -> f32 {
 
 #[must_use]
 pub fn child_hue(parent_hue: f32, child_index: usize, child_count: usize) -> f32 {
+    let base_hue = sanitize_hue(parent_hue);
     let shift = if child_count <= 1 {
         6.0
     } else {
-        let t = (child_index as f32 / (child_count - 1) as f32) * 2.0 - 1.0;
+        let clamped_index = child_index.min(child_count - 1);
+        let t = (clamped_index as f32 / (child_count - 1) as f32) * 2.0 - 1.0;
         let magnitude = 6.0 + 6.0 * t.abs();
         if t < 0.0 {
             -magnitude
@@ -192,7 +227,7 @@ pub fn child_hue(parent_hue: f32, child_index: usize, child_count: usize) -> f32
             magnitude
         }
     };
-    (parent_hue + shift).rem_euclid(360.0)
+    sanitize_hue(base_hue + shift)
 }
 
 #[must_use]
@@ -217,21 +252,32 @@ pub enum FileCategory {
 impl FileCategory {
     #[must_use]
     pub fn from_name(name: &str) -> Self {
-        let Some((stem, ext)) = name.rsplit_once('.') else { return Self::Other };
-        if stem.is_empty() || ext.len() > 8 {
+        let Some((stem, ext)) = name.rsplit_once('.') else {
+            return Self::Other;
+        };
+        if stem.is_empty() || ext.is_empty() || ext.len() > 8 {
             return Self::Other;
         }
-        match ext.to_ascii_lowercase().as_str() {
-            "png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "svg" | "avif" | "bmp" | "ico"
-            | "raw" | "tif" | "tiff" | "psd" => Self::Image,
-            "mp4" | "mov" | "mkv" | "avi" | "webm" | "wmv" | "m4v" | "flv" | "mpeg" => Self::Video,
-            "mp3" | "wav" | "flac" | "m4a" | "ogg" | "aac" | "opus" | "wma" => Self::Audio,
-            "pdf" | "doc" | "docx" | "txt" | "xls" | "xlsx" | "ppt" | "pptx" | "rtf" | "csv"
-            | "md" | "epub" | "odt" => Self::Document,
-            "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "bz2" | "zst" | "iso" | "vhd" | "vhdx" => Self::Archive,
-            "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "cs" | "go" | "cpp" | "h" | "c" | "java"
-            | "css" | "html" | "json" | "toml" | "yaml" | "yml" | "xml" | "sql" | "ps1" | "sh" => Self::Code,
-            "exe" | "dll" | "msi" | "msix" | "sys" | "appx" | "apk" | "jar" | "so" | "dylib" => Self::Application,
+        let mut lower = [0u8; 8];
+        for (dst, &src) in lower.iter_mut().zip(ext.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        match &lower[..ext.len()] {
+            b"png" | b"jpg" | b"jpeg" | b"gif" | b"webp" | b"heic" | b"svg" | b"avif" | b"bmp"
+            | b"ico" | b"raw" | b"tif" | b"tiff" | b"psd" => Self::Image,
+            b"mp4" | b"mov" | b"mkv" | b"avi" | b"webm" | b"wmv" | b"m4v" | b"flv" | b"mpeg" => {
+                Self::Video
+            }
+            b"mp3" | b"wav" | b"flac" | b"m4a" | b"ogg" | b"aac" | b"opus" | b"wma" => Self::Audio,
+            b"pdf" | b"doc" | b"docx" | b"txt" | b"xls" | b"xlsx" | b"ppt" | b"pptx" | b"rtf"
+            | b"csv" | b"md" | b"epub" | b"odt" => Self::Document,
+            b"zip" | b"7z" | b"rar" | b"tar" | b"gz" | b"xz" | b"bz2" | b"zst" | b"iso" | b"vhd"
+            | b"vhdx" => Self::Archive,
+            b"rs" | b"py" | b"js" | b"ts" | b"tsx" | b"jsx" | b"cs" | b"go" | b"cpp" | b"h"
+            | b"c" | b"java" | b"css" | b"html" | b"json" | b"toml" | b"yaml" | b"yml" | b"xml"
+            | b"sql" | b"ps1" | b"sh" => Self::Code,
+            b"exe" | b"dll" | b"msi" | b"msix" | b"sys" | b"appx" | b"apk" | b"jar" | b"so"
+            | b"dylib" => Self::Application,
             _ => Self::Other,
         }
     }

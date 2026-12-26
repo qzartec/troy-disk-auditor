@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use troy_model::{
-    format_size, CollectorRejectReason, DiskInfo, MotionPreset, NodeFlags, NodeId, Rgba8,
-    ScanStreamEvent, ScanTree, SizeUnit, ThemeMode,
+    format_size, CollectorRejectReason, DiskInfo, MotionPreset, NewNodeSpec, NodeFlags, NodeId,
+    Rgba8, RichError, ScanStreamEvent, ScanTree, SizeUnit, ThemeMode,
 };
 use troy_platform::{
     DeleteBatchReport, DeleteMode, DeletionService, MotionPreferencesProvider, PreviewContent,
@@ -12,13 +12,26 @@ use troy_platform::{
 use troy_sunburst::Point2;
 
 use crate::clock::{AnimationClock, RepaintSchedule};
-use crate::collector::CollectorState;
-use crate::screen::{ActiveScanSession, BreadcrumbSegment, ToastMessage, UiStateKind};
+use crate::collector::{
+    canonical_lock_path, paths_equal_with_style, resolve_node_in_tree, CollectorState,
+};
+use crate::screen::{
+    ActiveScanSession, BreadcrumbSegment, OperationFailureItem, OperationFailureReport,
+    ToastMessage, UiStateKind,
+};
 use crate::shortcuts::ShortcutAction;
 
 pub const SIDEBAR_SMALLER_RATIO: f64 = 0.005;
 
 pub const SIDEBAR_SMALLER_MIN_COUNT: usize = 3;
+
+const POST_DELETE_DT_CLAMP_SECS: f32 = 0.1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TickOutcome {
+    pub schedule: RepaintSchedule,
+    pub delete_countdown_fired: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SidebarMarker {
@@ -99,7 +112,11 @@ pub struct AppState {
     pub alt_purgeable_held: bool,
     pub clock: AnimationClock,
     pub toast: Option<ToastMessage>,
+    pub error_toast: Option<ToastMessage>,
     pub last_error: Option<String>,
+    pub last_rich_error: Option<RichError>,
+    pub failure_history: Vec<OperationFailureReport>,
+    pub pending_subtree_rescans: Vec<PathBuf>,
     pub selected_owners: BTreeSet<u16>,
     pub filtered_bytes: Option<Vec<u64>>,
     pub owner_totals: Vec<(u16, String, u64)>,
@@ -109,6 +126,7 @@ pub struct AppState {
     deleting_in_progress: bool,
     post_delete_refresh_remaining_sec: f32,
     next_scan_id: u64,
+    next_failure_report_id: u64,
 }
 
 impl Default for AppState {
@@ -139,7 +157,11 @@ impl AppState {
             alt_purgeable_held: false,
             clock: AnimationClock::new(preset),
             toast: None,
+            error_toast: None,
             last_error: None,
+            last_rich_error: None,
+            failure_history: Vec::new(),
+            pending_subtree_rescans: Vec::new(),
             selected_owners: BTreeSet::new(),
             filtered_bytes: None,
             owner_totals: Vec::new(),
@@ -148,6 +170,7 @@ impl AppState {
             deleting_in_progress: false,
             post_delete_refresh_remaining_sec: 0.0,
             next_scan_id: 1,
+            next_failure_report_id: 1,
         }
     }
 
@@ -184,6 +207,9 @@ impl AppState {
         if !self.collector.is_empty() {
             return UiStateKind::CollectorStaged;
         }
+        if !self.active_scans.is_empty() {
+            return UiStateKind::Scanning;
+        }
         if let Some(tree) = &self.tree {
             if self.blossom_active_flag {
                 return UiStateKind::BlossomTransition;
@@ -209,9 +235,6 @@ impl AppState {
                 return UiStateKind::DiskMapAdmin;
             }
             return UiStateKind::DiskMapNormal;
-        }
-        if !self.active_scans.is_empty() {
-            return UiStateKind::Scanning;
         }
         UiStateKind::OverviewIdle
     }
@@ -240,18 +263,27 @@ impl AppState {
         started_at_sec: f64,
         is_hdd_queued: bool,
     ) -> u64 {
+        let path = target_path.into();
+        let posix = is_posix_like_path(&path);
+        if let Some(existing) = self
+            .active_scans
+            .iter()
+            .find(|s| paths_equal_with_style(&s.target_path, &path, posix))
+        {
+            return existing.id;
+        }
+
         let id = self.next_scan_id;
         self.next_scan_id += 1;
         let session = ActiveScanSession::new(
             id,
-            target_path,
+            path,
             label,
             is_admin,
             started_at_sec,
             is_hdd_queued,
         );
         self.active_scans.push(session);
-        self.last_error = None;
         self.clock.motion.start_scan();
         id
     }
@@ -321,8 +353,7 @@ impl AppState {
                 }
                 self.set_toast(ToastMessage::info("Scan cancelled"));
             }
-            ScanStreamEvent::BatchNodes { .. } => {
-            }
+            ScanStreamEvent::BatchNodes { .. } => {}
         }
     }
 
@@ -347,10 +378,142 @@ impl AppState {
         self.smaller_objects_parent = None;
         self.preview = None;
         self.last_error = None;
-        if self.toast.as_ref().is_some_and(|t| t.is_error) {
-            self.toast = None;
-        }
+        self.last_rich_error = None;
+        self.dismiss_error_toast();
         self.trigger_blossom_transition();
+    }
+
+    pub fn apply_subtree_rescan(
+        &mut self,
+        expected_generation_id: u64,
+        target_node_id: NodeId,
+        new_children: Vec<NewNodeSpec>,
+    ) -> bool {
+        let Some(tree) = &mut self.tree else {
+            return false;
+        };
+        if tree.generation_id() != expected_generation_id {
+            return false;
+        }
+        let Some(target) = tree.node(target_node_id) else {
+            return false;
+        };
+        if target.flags.is_removed() || (!target.flags.is_dir() && target_node_id != NodeId::ROOT) {
+            return false;
+        }
+        if tree.replace_children(target_node_id, new_children).is_err() {
+            return false;
+        }
+        self.finalize_subtree_rescan(target_node_id);
+        true
+    }
+
+    pub fn apply_subtree_rescan_from_tree(
+        &mut self,
+        expected_generation_id: u64,
+        target_node_id: NodeId,
+        new_subtree: &ScanTree,
+    ) -> bool {
+        let Some(tree) = &mut self.tree else {
+            return false;
+        };
+        if tree.generation_id() != expected_generation_id {
+            return false;
+        }
+        let Some(target) = tree.node(target_node_id) else {
+            return false;
+        };
+        if target.flags.is_removed() || (!target.flags.is_dir() && target_node_id != NodeId::ROOT) {
+            return false;
+        }
+
+        let top_children: Vec<NodeId> = new_subtree.children(NodeId::ROOT).collect();
+        let top_specs: Vec<NewNodeSpec> = top_children
+            .iter()
+            .filter_map(|&cid| {
+                let n = new_subtree.node(cid)?;
+                Some(NewNodeSpec {
+                    name: new_subtree.name(cid).to_string(),
+                    flags: n.flags,
+                    allocated_bytes: n.allocated_bytes,
+                    logical_bytes: n.logical_bytes,
+                })
+            })
+            .collect();
+
+        let Ok(inserted_top) = tree.replace_children(target_node_id, top_specs) else {
+            return false;
+        };
+
+        let mut stack: Vec<(NodeId, NodeId)> = top_children
+            .into_iter()
+            .zip(inserted_top)
+            .collect();
+        while let Some((src_id, dst_id)) = stack.pop() {
+            for src_child in new_subtree.children(src_id) {
+                let Some(cn) = new_subtree.node(src_child) else {
+                    continue;
+                };
+                if let Ok(dst_child) = tree.add_child(
+                    dst_id,
+                    new_subtree.name(src_child),
+                    cn.flags,
+                    cn.allocated_bytes,
+                    cn.logical_bytes,
+                ) {
+                    stack.push((src_child, dst_child));
+                }
+            }
+        }
+
+        self.finalize_subtree_rescan(target_node_id);
+        true
+    }
+
+    fn finalize_subtree_rescan(&mut self, target_node_id: NodeId) {
+        if let Some(tree) = &mut self.tree {
+            tree.recompute_aggregates();
+        }
+        if let Some(tree) = &self.tree {
+            self.collector.rebind_subtree(tree, target_node_id);
+            self.owner_totals = tree.owner_byte_totals();
+            let valid_owners: BTreeSet<u16> =
+                self.owner_totals.iter().map(|(idx, _, _)| *idx).collect();
+            self.selected_owners.retain(|idx| valid_owners.contains(idx));
+        }
+        self.recompute_owner_filter();
+        if let Some(tree) = &self.tree {
+            let present = |id: &NodeId| tree.node(*id).is_some_and(|n| !n.flags.is_removed());
+            self.history_back.retain(present);
+            self.history_forward.retain(present);
+            self.selected_node = self.selected_node.filter(present);
+            while !present(&self.current_root) {
+                self.current_root = tree
+                    .node(self.current_root)
+                    .and_then(|n| n.parent)
+                    .unwrap_or(NodeId::ROOT);
+            }
+        }
+        self.hover_node(None);
+    }
+
+    pub fn queue_subtree_rescan(&mut self, path: PathBuf) {
+        let posix = self
+            .tree
+            .as_ref()
+            .map_or_else(|| is_posix_like_path(&path), ScanTree::uses_posix_separators);
+        let normalized = canonical_lock_path(&path, posix);
+        if !self
+            .pending_subtree_rescans
+            .iter()
+            .any(|p| paths_equal_with_style(p, &normalized, posix))
+        {
+            self.pending_subtree_rescans.push(normalized);
+        }
+    }
+
+    pub fn take_pending_subtree_rescans(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.pending_subtree_rescans)
     }
 
     pub fn cancel_scan(&mut self, session_id: u64) -> bool {
@@ -360,6 +523,15 @@ impl AppState {
             self.clock.motion.stop_scan();
         }
         self.active_scans.len() != before
+    }
+
+    pub fn cancel_all_scans(&mut self) -> bool {
+        if self.active_scans.is_empty() {
+            return false;
+        }
+        self.active_scans.clear();
+        self.clock.motion.stop_scan();
+        true
     }
 
     pub fn drill_down(&mut self, node_id: NodeId, from_arc: Option<(f32, f32, f32, f32)>) -> bool {
@@ -412,37 +584,63 @@ impl AppState {
         true
     }
 
-    pub fn go_back(&mut self) -> bool {
-        let Some(prev) = self.history_back.pop() else {
+    fn is_valid_history_target(&self, id: NodeId) -> bool {
+        if id == self.current_root {
+            return false;
+        }
+        let Some(tree) = &self.tree else {
             return false;
         };
-        self.history_forward.push(self.current_root);
-        self.current_root = prev;
-        self.hover_node(None);
-        self.selected_node = None;
-        self.smaller_objects_parent = None;
-        self.clock.motion.trigger_blossom();
+        let Some(node) = tree.node(id) else {
+            return false;
+        };
+        if node.flags.is_removed() {
+            return false;
+        }
+        if self.filtered_bytes.is_some() && self.effective_node_bytes(id) == 0 {
+            return false;
+        }
         true
     }
 
+    pub fn go_back(&mut self) -> bool {
+        while let Some(prev) = self.history_back.pop() {
+            if self.is_valid_history_target(prev) {
+                self.history_forward.push(self.current_root);
+                self.current_root = prev;
+                self.hover_node(None);
+                self.selected_node = None;
+                self.smaller_objects_parent = None;
+                self.clock.motion.trigger_blossom();
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn go_forward(&mut self) -> bool {
-        let Some(next) = self.history_forward.pop() else {
-            return false;
-        };
-        self.history_back.push(self.current_root);
-        self.current_root = next;
-        self.hover_node(None);
-        self.selected_node = None;
-        self.smaller_objects_parent = None;
-        self.clock.motion.trigger_blossom();
-        true
+        while let Some(next) = self.history_forward.pop() {
+            if self.is_valid_history_target(next) {
+                self.history_back.push(self.current_root);
+                self.current_root = next;
+                self.hover_node(None);
+                self.selected_node = None;
+                self.smaller_objects_parent = None;
+                self.clock.motion.trigger_blossom();
+                return true;
+            }
+        }
+        false
     }
 
     pub fn jump_to_breadcrumb(&mut self, node_id: NodeId) -> bool {
         let Some(tree) = &self.tree else {
             return false;
         };
-        if tree.node(node_id).is_none() || node_id == self.current_root {
+        let Some(node) = tree.node(node_id) else {
+            return false;
+        };
+        if node.flags.is_removed() || node_id == self.current_root {
             return false;
         }
         self.history_back.push(self.current_root);
@@ -457,6 +655,8 @@ impl AppState {
 
     pub fn return_to_overview(&mut self) {
         self.collector.cancel_delete();
+        self.collector.detach_tree_ids();
+        self.cancel_all_scans();
         self.tree = None;
         self.current_root = NodeId::ROOT;
         self.history_back.clear();
@@ -467,6 +667,7 @@ impl AppState {
         self.preview = None;
         self.blossom_active_flag = false;
         self.last_error = None;
+        self.last_rich_error = None;
         self.selected_owners.clear();
         self.filtered_bytes = None;
         self.owner_totals.clear();
@@ -653,6 +854,19 @@ impl AppState {
     }
 
     pub fn apply_delete_report(&mut self, report: &DeleteBatchReport) {
+        self.apply_delete_report_for_task(None, None, report, &[]);
+    }
+
+    pub fn apply_delete_report_for_task(
+        &mut self,
+        task_id: Option<u64>,
+        expected_generation_id: Option<u64>,
+        report: &DeleteBatchReport,
+        partially_modified_dirs: &[PathBuf],
+    ) {
+        let effective_expected_gen = expected_generation_id
+            .or_else(|| task_id.and_then(|tid| self.collector.in_flight_task_generation(tid)));
+
         let mut entry_ids: Vec<(PathBuf, Option<NodeId>)> = self
             .collector
             .entries()
@@ -662,25 +876,59 @@ impl AppState {
         entry_ids.extend(self.collector.in_flight_entries());
 
         let mut tree_mutated = false;
+        let mut dirs_to_rescan: Vec<PathBuf> = partially_modified_dirs.to_vec();
+
         if let Some(tree) = &mut self.tree {
-            for (idx, succeeded_path) in report.succeeded.iter().enumerate() {
-                if let Some((_, Some(node_id))) =
-                    entry_ids.iter().find(|(p, _)| p == succeeded_path)
-                {
-                    if *node_id != NodeId::ROOT {
-                        let _ = tree.subtract_removed_subtree(*node_id);
-                        self.clock
-                            .motion
-                            .spawn_collapse(*node_id, idx as f32 * 0.25, 0.45, 0);
-                        tree_mutated = true;
+            let gen_matches = effective_expected_gen.is_none_or(|exp| exp == tree.generation_id());
+            if gen_matches {
+                let posix = tree.uses_posix_separators();
+                for succeeded_path in &report.succeeded {
+                    let candidate_id = entry_ids
+                        .iter()
+                        .find(|(p, _)| paths_equal_with_style(p, succeeded_path, posix))
+                        .and_then(|(_, id)| *id)
+                        .or_else(|| resolve_node_in_tree(tree, succeeded_path));
+
+                    if let Some(node_id) = candidate_id {
+                        if node_id != NodeId::ROOT
+                            && paths_equal_with_style(
+                                &tree.full_path(node_id),
+                                succeeded_path,
+                                posix,
+                            )
+                        {
+                            if let Some((start_angle, span, ring)) =
+                                compute_collapse_arc(tree, self.current_root, node_id)
+                            {
+                                self.clock
+                                    .motion
+                                    .spawn_collapse(node_id, start_angle, span, ring);
+                            }
+                            if tree.subtract_removed_subtree(node_id).is_ok() {
+                                tree_mutated = true;
+                            }
+                        }
                     }
                 }
+
+                for (failed_path, _) in &report.failed {
+                    if let Some(node_id) = resolve_node_in_tree(tree, failed_path) {
+                        if tree.node(node_id).is_some_and(|n| n.flags.is_dir()) {
+                            dirs_to_rescan.push(failed_path.clone());
+                        }
+                    }
+                }
+
+                if tree_mutated && tree.volume_total_bytes > 0 && report.total_freed_bytes > 0 {
+                    tree.volume_used_bytes = tree
+                        .volume_used_bytes
+                        .saturating_sub(report.total_freed_bytes);
+                }
             }
-            if tree_mutated && tree.volume_total_bytes > 0 && report.total_freed_bytes > 0 {
-                tree.volume_used_bytes = tree
-                    .volume_used_bytes
-                    .saturating_sub(report.total_freed_bytes);
-            }
+        }
+
+        for dir_path in dirs_to_rescan {
+            self.queue_subtree_rescan(dir_path);
         }
 
         if tree_mutated {
@@ -706,8 +954,26 @@ impl AppState {
             self.hover_node(None);
         }
 
-        for ok_path in &report.succeeded {
-            self.collector.unstage_path(ok_path);
+        if let Some(tid) = task_id {
+            let failed_tuples: Vec<(PathBuf, String, Option<RichError>)> = report
+                .failed
+                .iter()
+                .map(|(p, msg)| (p.clone(), msg.clone(), None))
+                .collect();
+            let _ = self.collector.release_in_flight_task(
+                tid,
+                &report.succeeded,
+                &failed_tuples,
+                self.tree.as_ref(),
+            );
+        } else {
+            for ok_path in &report.succeeded {
+                self.collector.unstage_path(ok_path);
+            }
+            for (failed_path, msg) in &report.failed {
+                self.collector
+                    .record_entry_failure(failed_path.clone(), msg.clone(), None);
+            }
         }
 
         self.deleting_in_progress = false;
@@ -721,10 +987,67 @@ impl AppState {
             let freed = format_size(report.total_freed_bytes, self.size_unit);
             self.set_toast(ToastMessage::info(format!("Freed {freed}")));
         } else if !report.failed.is_empty() {
+            let failed_items: Vec<OperationFailureItem> = report
+                .failed
+                .iter()
+                .map(|(p, msg)| OperationFailureItem::new(p.clone(), msg.clone(), None))
+                .collect();
+            self.record_failure_report(
+                "delete",
+                report.succeeded.len(),
+                report.total_freed_bytes,
+                failed_items,
+                None,
+            );
             let freed = format_size(report.total_freed_bytes, self.size_unit);
             let msg = format!("Freed {freed} ({} item(s) failed)", report.failed.len());
             self.set_toast(ToastMessage::error(msg));
         }
+    }
+
+    pub fn record_failure_report(
+        &mut self,
+        operation: impl Into<String>,
+        succeeded_count: usize,
+        freed_bytes: u64,
+        failed_items: Vec<OperationFailureItem>,
+        summary_error: Option<RichError>,
+    ) -> u64 {
+        let id = self.next_failure_report_id;
+        self.next_failure_report_id += 1;
+        if let Some(rich) = &summary_error {
+            self.last_rich_error = Some(rich.clone());
+        } else if let Some(first_rich) = failed_items.iter().find_map(|i| i.rich_error.clone()) {
+            self.last_rich_error = Some(first_rich);
+        }
+        self.failure_history.push(OperationFailureReport {
+            id,
+            operation: operation.into(),
+            succeeded_count,
+            freed_bytes,
+            failed_items,
+            summary_error,
+        });
+        id
+    }
+
+    #[must_use]
+    pub fn latest_failure_report(&self) -> Option<&OperationFailureReport> {
+        self.failure_history.last()
+    }
+
+    pub fn clear_failure_history(&mut self) {
+        self.failure_history.clear();
+        self.last_rich_error = None;
+    }
+
+    pub fn retry_failed_items(&mut self) -> Vec<(PathBuf, u64)> {
+        if self.collector.failed_entry_count() > 0 {
+            self.collector.retain_only_failed_entries();
+            self.collector.clear_failure_reasons();
+        }
+        self.dismiss_error_toast();
+        self.collector.staged_paths_with_sizes()
     }
 
     pub fn open_quick_preview(
@@ -755,14 +1078,70 @@ impl AppState {
 
     pub fn clear_error(&mut self) {
         self.last_error = None;
+        self.last_rich_error = None;
     }
 
     pub fn set_toast(&mut self, toast: ToastMessage) {
-        self.clock.sync_toast(Some(toast.remaining_sec));
-        self.toast = Some(toast);
+        if toast.is_error {
+            self.error_toast = Some(toast.clone());
+            self.toast = Some(toast);
+        } else {
+            self.toast = Some(toast);
+        }
+        self.sync_clock_toasts();
+    }
+
+    pub fn dismiss_error_toast(&mut self) {
+        self.error_toast = None;
+        if self.toast.as_ref().is_some_and(|t| t.is_error) {
+            self.toast = None;
+        }
+        self.sync_clock_toasts();
+    }
+
+    #[must_use]
+    pub fn active_error_toast(&self) -> Option<&ToastMessage> {
+        self.error_toast.as_ref()
+    }
+
+    #[must_use]
+    pub fn active_info_toast(&self) -> Option<&ToastMessage> {
+        self.toast.as_ref().filter(|t| !t.is_error)
+    }
+
+    fn sync_clock_toasts(&mut self) {
+        let info_rem = self.toast.as_ref().map(|t| t.remaining_sec);
+        let err_rem = self.error_toast.as_ref().map(|t| t.remaining_sec);
+        let min_rem = match (info_rem, err_rem) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        self.clock.sync_toast(min_rem);
     }
 
     pub fn apply_shortcut(&mut self, action: ShortcutAction) -> ShortcutEffect {
+        let scanning = !self.active_scans.is_empty();
+        if scanning {
+            return match action {
+                ShortcutAction::CancelAction => {
+                    self.cancel_all_scans();
+                    self.set_toast(ToastMessage::info("Scan cancelled"));
+                    ShortcutEffect::Handled
+                }
+                ShortcutAction::ReturnToOverview => {
+                    self.return_to_overview();
+                    ShortcutEffect::Handled
+                }
+                ShortcutAction::ToggleAltPurgeable => {
+                    self.alt_purgeable_held = !self.alt_purgeable_held;
+                    ShortcutEffect::Handled
+                }
+                _ => ShortcutEffect::None,
+            };
+        }
+
         match action {
             ShortcutAction::DrillDown => {
                 if let Some(id) = self.selected_node {
@@ -858,38 +1237,53 @@ impl AppState {
         }
     }
 
-    pub fn tick(&mut self, dt_sec: f32) -> RepaintSchedule {
-        let _countdown_fired = self.collector.tick_countdown(dt_sec);
+    pub fn tick_with_outcome(&mut self, dt_sec: f32) -> TickOutcome {
+        let delete_countdown_fired = self.collector.tick_countdown(dt_sec);
+        let _ = self.collector.tick_delete_cancelled_flash(dt_sec);
 
         if self.post_delete_refresh_remaining_sec > 0.0 && dt_sec.is_finite() && dt_sec > 0.0 {
+            let clamped = dt_sec.min(POST_DELETE_DT_CLAMP_SECS);
             self.post_delete_refresh_remaining_sec =
-                (self.post_delete_refresh_remaining_sec - dt_sec).max(0.0);
+                (self.post_delete_refresh_remaining_sec - clamped).max(0.0);
         }
 
         if let Some(toast) = &mut self.toast {
             if toast.tick(dt_sec) {
                 self.toast = None;
-                self.clock.sync_toast(None);
-            } else {
-                self.clock.sync_toast(Some(toast.remaining_sec));
             }
-        } else {
-            self.clock.sync_toast(None);
         }
+        if let Some(err_toast) = &mut self.error_toast {
+            if err_toast.tick(dt_sec) {
+                self.error_toast = None;
+            }
+        }
+        self.sync_clock_toasts();
 
         let has_scan = !self.active_scans.is_empty();
         let has_countdown = self.collector.is_countdown_active();
-        let schedule = self.clock.tick(dt_sec, has_scan, has_countdown);
+        let mut schedule = self.clock.tick(dt_sec, has_scan, has_countdown);
 
         if self.blossom_active_flag && !self.clock.motion.is_animating() {
             self.blossom_active_flag = false;
         }
 
         if self.post_delete_refresh_remaining_sec > 0.0 {
-            schedule.merge(RepaintSchedule::AfterMs(33))
-        } else {
-            schedule
+            schedule = schedule.merge(RepaintSchedule::AfterMs(33));
         }
+        let flash_rem = self.collector.delete_cancelled_remaining_sec();
+        if flash_rem > 0.0 {
+            let ms = (flash_rem * 1000.0).ceil().clamp(16.0, 2_000.0) as u64;
+            schedule = schedule.merge(RepaintSchedule::AfterMs(ms));
+        }
+
+        TickOutcome {
+            schedule,
+            delete_countdown_fired,
+        }
+    }
+
+    pub fn tick(&mut self, dt_sec: f32) -> RepaintSchedule {
+        self.tick_with_outcome(dt_sec).schedule
     }
 
     #[must_use]
@@ -1009,16 +1403,21 @@ impl AppState {
         items
     }
 
+    #[must_use]
+    pub fn navigable_sidebar_node_ids(&self) -> Vec<NodeId> {
+        self.sidebar_items()
+            .into_iter()
+            .filter_map(|item| item.node_id)
+            .collect()
+    }
+
     fn trigger_blossom_transition(&mut self) {
         self.clock.motion.trigger_blossom();
         self.blossom_active_flag = self.clock.preset() != MotionPreset::Reduced;
     }
 
     fn move_selection(&mut self, delta: isize) -> ShortcutEffect {
-        let Some(tree) = &self.tree else {
-            return ShortcutEffect::None;
-        };
-        let children = tree.sorted_children(self.current_root);
+        let children = self.navigable_sidebar_node_ids();
         if children.is_empty() {
             return ShortcutEffect::None;
         }
@@ -1037,10 +1436,7 @@ impl AppState {
     }
 
     fn select_edge(&mut self, first: bool) -> ShortcutEffect {
-        let Some(tree) = &self.tree else {
-            return ShortcutEffect::None;
-        };
-        let children = tree.sorted_children(self.current_root);
+        let children = self.navigable_sidebar_node_ids();
         let picked = if first {
             children.first().copied()
         } else {
@@ -1053,6 +1449,73 @@ impl AppState {
             ShortcutEffect::None
         }
     }
+}
+
+fn is_posix_like_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let bytes = raw.as_bytes();
+    bytes.first() == Some(&b'/') && bytes.get(1) != Some(&b'/')
+}
+
+fn compute_collapse_arc(
+    tree: &ScanTree,
+    current_root: NodeId,
+    target: NodeId,
+) -> Option<(f32, f32, u8)> {
+    if target == current_root {
+        return None;
+    }
+    let mut chain = Vec::new();
+    let mut cursor = target;
+    let mut steps = 0usize;
+    while cursor != current_root {
+        if steps >= tree.len() {
+            return None;
+        }
+        steps += 1;
+        chain.push(cursor);
+        cursor = tree.node(cursor)?.parent?;
+    }
+    chain.reverse();
+    let ring = u8::try_from(chain.len().saturating_sub(1)).unwrap_or(u8::MAX);
+
+    let mut parent = current_root;
+    let mut arc_start = -std::f64::consts::FRAC_PI_2;
+    let mut arc_span = std::f64::consts::TAU;
+
+    for child_id in chain {
+        let siblings = tree.sorted_children(parent);
+        let total: u64 = siblings
+            .iter()
+            .filter_map(|&cid| tree.node(cid))
+            .map(|n| n.allocated_bytes)
+            .sum();
+        if total == 0 {
+            return None;
+        }
+        let mut offset = 0u64;
+        let mut found_bytes = None;
+        for sid in siblings {
+            let bytes = tree.node(sid).map_or(0, |n| n.allocated_bytes);
+            if sid == child_id {
+                found_bytes = Some(bytes);
+                break;
+            }
+            offset = offset.saturating_add(bytes);
+        }
+        let bytes = found_bytes?;
+        if bytes == 0 {
+            return None;
+        }
+        arc_start += arc_span * (offset as f64 / total as f64);
+        arc_span *= bytes as f64 / total as f64;
+        parent = child_id;
+    }
+
+    if arc_span <= 0.0 || !arc_start.is_finite() || !arc_span.is_finite() {
+        return None;
+    }
+    Some((arc_start as f32, arc_span as f32, ring))
 }
 
 

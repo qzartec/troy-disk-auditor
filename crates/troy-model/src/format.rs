@@ -45,12 +45,28 @@ pub fn format_size(bytes: u64, unit: SizeUnit) -> String {
     }
 
     if value < 10.0 {
-        format!("{value:.2} {}", suffixes[idx])
-    } else if value < 100.0 {
-        format!("{value:.1} {}", suffixes[idx])
-    } else {
-        format!("{value:.0} {}", suffixes[idx])
+        let rounded = (value * 100.0).round() / 100.0;
+        if rounded < 10.0 {
+            return format!("{rounded:.2} {}", suffixes[idx]);
+        }
+        value = rounded;
     }
+
+    if value < 100.0 {
+        let rounded = (value * 10.0).round() / 10.0;
+        if rounded < 100.0 {
+            return format!("{rounded:.1} {}", suffixes[idx]);
+        }
+        value = rounded;
+    }
+
+    let rounded = value.round();
+    if rounded >= base && idx < suffixes.len() - 1 {
+        idx += 1;
+        let promoted = rounded / base;
+        return format!("{promoted:.2} {}", suffixes[idx]);
+    }
+    format!("{rounded:.0} {}", suffixes[idx])
 }
 
 #[must_use]

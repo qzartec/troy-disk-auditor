@@ -4,8 +4,11 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use crate::atomic_tx::{AtomicCommitOptions, AtomicFileTransaction};
 use crate::backup::{query_available_space, BackupSourceItem};
-use crate::deletion::{DeleteBatchReport, DeleteMode, DeletionService, OsTrashProvider};
+use crate::deletion::{
+    is_reparse_or_symlink, DeleteBatchReport, DeleteMode, DeletionService, OsTrashProvider,
+};
 use crate::integration::{FileManagerBridge, OsFileManagerBridge};
 use crate::safety::{OsSystemPathsPolicy, SystemPathsPolicy};
 
@@ -32,6 +35,12 @@ pub struct StorageWalkEntry {
     pub is_dir: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DetailedWalkReport {
+    pub entries: Vec<StorageWalkEntry>,
+    pub skipped_symlinks: Vec<PathBuf>,
+}
+
 pub trait StorageWriteStream: Write + Send {
     fn commit(self: Box<Self>) -> io::Result<()>;
 
@@ -39,44 +48,40 @@ pub trait StorageWriteStream: Write + Send {
 }
 
 pub struct FileWriteStream {
-    file: Option<File>,
-    temp_path: PathBuf,
-    final_path: PathBuf,
+    tx: Option<AtomicFileTransaction>,
+    read_back_verify: bool,
 }
 
 impl FileWriteStream {
     pub fn create(final_path: PathBuf) -> io::Result<Self> {
-        if let Some(parent) = final_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        let temp_path = {
-            let mut os = final_path.as_os_str().to_os_string();
-            os.push(".troy.part");
-            PathBuf::from(os)
-        };
-        let file = File::create(&temp_path)?;
+        let tx = AtomicFileTransaction::create(&final_path)?;
         Ok(Self {
-            file: Some(file),
-            temp_path,
-            final_path,
+            tx: Some(tx),
+            read_back_verify: false,
+        })
+    }
+
+    pub fn create_verified(final_path: PathBuf) -> io::Result<Self> {
+        let tx = AtomicFileTransaction::create(&final_path)?;
+        Ok(Self {
+            tx: Some(tx),
+            read_back_verify: true,
         })
     }
 }
 
 impl Write for FileWriteStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let f = self
-            .file
+        let tx = self
+            .tx
             .as_mut()
             .ok_or_else(|| io::Error::other("write stream already finalized"))?;
-        f.write(buf)
+        tx.write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if let Some(f) = self.file.as_mut() {
-            f.flush()?;
+        if let Some(tx) = self.tx.as_mut() {
+            tx.flush()?;
         }
         Ok(())
     }
@@ -84,27 +89,89 @@ impl Write for FileWriteStream {
 
 impl StorageWriteStream for FileWriteStream {
     fn commit(mut self: Box<Self>) -> io::Result<()> {
-        if let Some(mut f) = self.file.take() {
-            f.flush()?;
-        }
-        if self.final_path.exists() {
-            let _ = fs::remove_file(&self.final_path);
-        }
-        fs::rename(&self.temp_path, &self.final_path)
+        let tx = self
+            .tx
+            .take()
+            .ok_or_else(|| io::Error::other("write stream already finalized"))?;
+        let _receipt = tx.commit(AtomicCommitOptions {
+            read_back_verify: self.read_back_verify,
+            ..AtomicCommitOptions::default()
+        })?;
+        Ok(())
     }
 
     fn abort(mut self: Box<Self>) -> io::Result<()> {
-        drop(self.file.take());
-        let _ = fs::remove_file(&self.temp_path);
+        if let Some(tx) = self.tx.take() {
+            tx.abort()?;
+        }
         Ok(())
     }
 }
 
-impl Drop for FileWriteStream {
-    fn drop(&mut self) {
-        if self.file.take().is_some() {
-            let _ = fs::remove_file(&self.temp_path);
+#[must_use]
+pub fn is_cloud_placeholder_metadata(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+        const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+        const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+        let attrs = meta.file_attributes();
+        (attrs
+            & (FILE_ATTRIBUTE_OFFLINE
+                | FILE_ATTRIBUTE_RECALL_ON_OPEN
+                | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS))
+            != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+fn is_cross_device_error(err: &io::Error) -> bool {
+    match err.raw_os_error() {
+        #[cfg(windows)]
+        Some(17) => true,
+        #[cfg(unix)]
+        Some(18) => true,
+        _ => false,
+    }
+}
+
+fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(dst).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("destination already exists: {}", dst.display()),
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+        let src_w: Vec<u16> = src
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = dst
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
         }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst)
     }
 }
 
@@ -155,8 +222,12 @@ pub trait StorageOpsBackend: Send + Sync {
     }
 
     fn remove_target_cleanup(&self, path: &Path) -> io::Result<()> {
-        let _ = self.delete_batch(&[(path.to_path_buf(), 0)], DeleteMode::Permanent);
-        Ok(())
+        let report = self.delete_batch(&[(path.to_path_buf(), 0)], DeleteMode::Permanent);
+        if let Some((_, msg)) = report.failed.into_iter().next() {
+            Err(io::Error::other(msg))
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -178,6 +249,59 @@ impl LocalStorageOpsBackend {
             label: "Local".to_string(),
             policy: OsSystemPathsPolicy::current(),
         }
+    }
+
+    pub fn walk_source_detailed(&self, source: &BackupSourceItem) -> io::Result<DetailedWalkReport> {
+        let mut report = DetailedWalkReport::default();
+        let root_meta = fs::symlink_metadata(&source.path)?;
+        if is_reparse_or_symlink(&root_meta) {
+            report.skipped_symlinks.push(source.path.clone());
+            return Ok(report);
+        }
+        if !source.is_dir || !root_meta.file_type().is_dir() {
+            report.entries.push(StorageWalkEntry {
+                source_path: source.path.clone(),
+                relative_path: PathBuf::from(&source.name),
+                size_bytes: root_meta.len(),
+                is_dir: false,
+            });
+            return Ok(report);
+        }
+
+        let mut stack = vec![(source.path.clone(), PathBuf::from(&source.name))];
+        while let Some((cur_src, cur_rel)) = stack.pop() {
+            let mut has_children = false;
+            for entry_res in fs::read_dir(&cur_src)? {
+                let entry = entry_res?;
+                let child_src = entry.path();
+                let child_meta = fs::symlink_metadata(&child_src)?;
+                if is_reparse_or_symlink(&child_meta) {
+                    report.skipped_symlinks.push(child_src);
+                    continue;
+                }
+                has_children = true;
+                let child_rel = cur_rel.join(entry.file_name());
+                if child_meta.file_type().is_dir() {
+                    stack.push((child_src, child_rel));
+                } else {
+                    report.entries.push(StorageWalkEntry {
+                        source_path: child_src,
+                        relative_path: child_rel,
+                        size_bytes: child_meta.len(),
+                        is_dir: false,
+                    });
+                }
+            }
+            if !has_children {
+                report.entries.push(StorageWalkEntry {
+                    source_path: cur_src,
+                    relative_path: cur_rel,
+                    size_bytes: 0,
+                    is_dir: true,
+                });
+            }
+        }
+        Ok(report)
     }
 }
 
@@ -235,23 +359,70 @@ impl StorageOpsBackend for LocalStorageOpsBackend {
         dst: &Path,
         is_move: bool,
     ) -> io::Result<ServerSideTransferOutcome> {
-        if is_move {
-            if let Some(parent) = dst.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)?;
-                }
-            }
-            if fs::rename(src, dst).is_ok() {
-                return Ok(ServerSideTransferOutcome::Completed);
+        if !is_move {
+            return Ok(ServerSideTransferOutcome::Unsupported);
+        }
+        if let Err(reason) = self.policy.check(src) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                reason.to_string(),
+            ));
+        }
+        if let Err(reason) = self.policy.check(dst) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                reason.to_string(),
+            ));
+        }
+        if let Some(parent) = dst.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
             }
         }
-        Ok(ServerSideTransferOutcome::Unsupported)
+        match rename_no_replace(src, dst) {
+            Ok(()) => Ok(ServerSideTransferOutcome::Completed),
+            Err(e) if is_cross_device_error(&e) => Ok(ServerSideTransferOutcome::Unsupported),
+            Err(e) => Err(e),
+        }
     }
 
     fn delete_batch(&self, paths: &[(PathBuf, u64)], mode: DeleteMode) -> DeleteBatchReport {
         let svc = DeletionService::new();
         let trash = OsTrashProvider;
         svc.delete_paths(paths, mode, &self.policy, &trash)
+    }
+
+    fn preview_head_16k(&self, path: &Path) -> io::Result<Vec<u8>> {
+        let sym_meta = fs::symlink_metadata(path)?;
+        if is_cloud_placeholder_metadata(&sym_meta) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "cloud placeholder file not hydrated",
+            ));
+        }
+        let target_meta = if sym_meta.file_type().is_symlink() {
+            fs::metadata(path)?
+        } else {
+            sym_meta
+        };
+        if !target_meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "preview only supports regular files",
+            ));
+        }
+        if is_cloud_placeholder_metadata(&target_meta) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "cloud placeholder file not hydrated",
+            ));
+        }
+        let mut file = File::open(path)?;
+        let mut buf = Vec::new();
+        io::Read::by_ref(&mut file)
+            .take(PREVIEW_HEAD_BYTES as u64)
+            .read_to_end(&mut buf)?;
+        Ok(buf)
     }
 
     fn reveal_in_host(&self, path: &Path) -> Result<(), String> {
@@ -265,40 +436,7 @@ impl StorageOpsBackend for LocalStorageOpsBackend {
     }
 
     fn walk_source(&self, source: &BackupSourceItem) -> io::Result<Vec<StorageWalkEntry>> {
-        if !source.is_dir {
-            let size = fs::metadata(&source.path).map_or(source.allocated_bytes, |m| m.len());
-            return Ok(vec![StorageWalkEntry {
-                source_path: source.path.clone(),
-                relative_path: PathBuf::from(&source.name),
-                size_bytes: size,
-                is_dir: false,
-            }]);
-        }
-        let mut out = Vec::new();
-        let mut stack = vec![(source.path.clone(), PathBuf::from(&source.name))];
-        while let Some((cur_src, cur_rel)) = stack.pop() {
-            for entry_res in fs::read_dir(&cur_src)? {
-                let entry = entry_res?;
-                let ft = entry.file_type()?;
-                if ft.is_symlink() {
-                    continue;
-                }
-                let child_src = entry.path();
-                let child_rel = cur_rel.join(entry.file_name());
-                if ft.is_dir() {
-                    stack.push((child_src, child_rel));
-                } else {
-                    let size = entry.metadata().map_or(0, |m| m.len());
-                    out.push(StorageWalkEntry {
-                        source_path: child_src,
-                        relative_path: child_rel,
-                        size_bytes: size,
-                        is_dir: false,
-                    });
-                }
-            }
-        }
-        Ok(out)
+        Ok(self.walk_source_detailed(source)?.entries)
     }
 }
 
@@ -327,6 +465,10 @@ pub struct MemoryStorageOpsBackend {
 }
 
 impl MemoryStorageOpsBackend {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, MemoryStorageState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[must_use]
     pub fn new(label: impl Into<String>) -> Self {
         Self {
@@ -336,73 +478,51 @@ impl MemoryStorageOpsBackend {
     }
 
     pub fn insert_file(&self, path: impl AsRef<Path>, data: impl Into<Vec<u8>>) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.lock_state();
         st.files.insert(normalize_mem_key(path.as_ref()), data.into());
     }
 
     #[must_use]
     pub fn read_file(&self, path: impl AsRef<Path>) -> Option<Vec<u8>> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.lock_state()
             .files
             .get(&normalize_mem_key(path.as_ref()))
             .cloned()
     }
 
     pub fn set_free_space(&self, bytes: Option<u64>) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .free_space = bytes;
+        self.lock_state().free_space = bytes;
     }
 
     pub fn set_server_side_enabled(&self, enabled: bool) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .enable_server_side = enabled;
+        self.lock_state().enable_server_side = enabled;
     }
 
     pub fn add_protected_path(&self, path: impl AsRef<Path>) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.lock_state()
             .protected
             .insert(normalize_mem_key(path.as_ref()));
     }
 
     pub fn set_fail_read(&self, path: impl AsRef<Path>) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.lock_state()
             .fail_read_paths
             .insert(normalize_mem_key(path.as_ref()));
     }
 
     #[must_use]
     pub fn server_side_ops_count(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .server_side_ops
+        self.lock_state().server_side_ops
     }
 
     #[must_use]
     pub fn aborted_streams_count(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .aborted_streams
+        self.lock_state().aborted_streams
     }
 
     #[must_use]
     pub fn revealed_paths(&self) -> Vec<PathBuf> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .revealed_paths
-            .clone()
+        self.lock_state().revealed_paths.clone()
     }
 }
 

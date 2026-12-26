@@ -77,6 +77,57 @@ pub fn parse_mountinfo(content: &str) -> Vec<MountEntry> {
 }
 
 #[must_use]
+pub fn is_network_fs_type(fs_type: &str) -> bool {
+    let lower = fs_type.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "nfs"
+            | "nfs4"
+            | "cifs"
+            | "smb3"
+            | "smbfs"
+            | "fuse.sshfs"
+            | "fuse.rclone"
+            | "fuse.s3fs"
+            | "davfs"
+            | "9p"
+            | "afs"
+            | "ceph"
+            | "glusterfs"
+    )
+}
+
+#[must_use]
+pub fn find_mount_for_path<'a>(entries: &'a [MountEntry], path: &Path) -> Option<&'a MountEntry> {
+    let raw = path.to_string_lossy();
+    let p = raw.as_ref();
+    entries
+        .iter()
+        .filter(|entry| {
+            let mp = entry.mount_point.as_str();
+            if mp == "/" {
+                p.starts_with('/')
+            } else {
+                p == mp
+                    || (p.starts_with(mp)
+                        && p.as_bytes().get(mp.len()).copied() == Some(b'/'))
+            }
+        })
+        .max_by_key(|entry| entry.mount_point.len())
+}
+
+#[must_use]
+pub fn block_device_from_mount_source(source: &str) -> Option<String> {
+    let stripped = source.strip_prefix("/dev/")?;
+    let name = stripped.rsplit('/').next()?;
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+#[must_use]
 pub fn is_linux_virtual_fs(path: &Path, fs_type: Option<&str>) -> bool {
     if let Some(fst) = fs_type {
         let lower = fst.to_ascii_lowercase();
@@ -184,6 +235,20 @@ pub const fn blocks_to_allocated_bytes(st_blocks: u64) -> u64 {
     st_blocks.saturating_mul(512)
 }
 
+#[must_use]
+pub const fn is_posix_special_mode(mode_type: u32) -> bool {
+    matches!(mode_type, 0o010_000 | 0o020_000 | 0o060_000 | 0o140_000)
+}
+
+#[must_use]
+pub const fn statvfs_block_unit(f_frsize: u64, f_bsize: u64) -> u64 {
+    if f_frsize > 0 {
+        f_frsize
+    } else {
+        f_bsize
+    }
+}
+
 #[cfg(unix)]
 mod imp {
     use std::cell::RefCell;
@@ -193,12 +258,14 @@ mod imp {
     use std::path::Path;
 
     use rayon::prelude::*;
-    use rustix::fs::{open, statat, statvfs, AtFlags, Mode, OFlags, RawDir};
-    use troy_model::DriveMediaType;
+    use rustix::fs::{open, statat, statvfs, AtFlags, FileType, Mode, OFlags, RawDir};
+    use troy_model::{DriveMediaType, RawOsName};
 
     use super::{
-        blocks_to_allocated_bytes, is_linux_virtual_fs, parse_sysfs_rotational, resolve_dm_slaves,
-        strip_partition_suffix,
+        block_device_from_mount_source, blocks_to_allocated_bytes, find_mount_for_path,
+        is_linux_virtual_fs, is_network_fs_type, is_posix_special_mode, parse_mountinfo,
+        parse_sysfs_rotational, resolve_dm_slaves, statvfs_block_unit, strip_partition_suffix,
+        MountEntry,
     };
     use crate::traits::{
         CompactDirEntry, DeviceProbe, DirEntryMeta, DirListingBatch, DirReadOptions, FileIdentity,
@@ -216,6 +283,36 @@ mod imp {
             RefCell::new(vec![MaybeUninit::uninit(); GETDENTS_BUF_LEN]);
     }
 
+    struct TlsBufGuard<'a> {
+        cell: &'a RefCell<Vec<MaybeUninit<u8>>>,
+        buf: Vec<MaybeUninit<u8>>,
+    }
+
+    impl<'a> TlsBufGuard<'a> {
+        fn acquire(cell: &'a RefCell<Vec<MaybeUninit<u8>>>) -> Self {
+            let mut buf = cell.take();
+            if buf.len() < GETDENTS_BUF_LEN {
+                buf.resize(GETDENTS_BUF_LEN, MaybeUninit::uninit());
+            }
+            Self { cell, buf }
+        }
+    }
+
+    impl Drop for TlsBufGuard<'_> {
+        fn drop(&mut self) {
+            let buf = std::mem::take(&mut self.buf);
+            if !buf.is_empty() {
+                self.cell.replace(buf);
+            }
+        }
+    }
+
+    fn read_mountinfo_entries() -> Vec<MountEntry> {
+        fs::read_to_string("/proc/self/mountinfo")
+            .map(|content| parse_mountinfo(&content))
+            .unwrap_or_default()
+    }
+
     fn map_io_err(path: &Path, err: rustix::io::Errno) -> ScanError {
         if err == rustix::io::Errno::ACCESS || err == rustix::io::Errno::PERM {
             ScanError::AccessDenied {
@@ -225,6 +322,11 @@ mod imp {
             ScanError::NotFound {
                 path: path.to_path_buf(),
             }
+        } else if err == rustix::io::Errno::NODEV || err == rustix::io::Errno::NXIO {
+            ScanError::DeviceDisconnected {
+                path: path.to_path_buf(),
+                message: err.to_string(),
+            }
         } else {
             ScanError::Io {
                 path: path.to_path_buf(),
@@ -233,21 +335,54 @@ mod imp {
         }
     }
 
-    fn append_stat(dir_fd: &rustix::fd::OwnedFd, raw_name: &CStr, batch: &mut DirListingBatch) {
+    fn push_unix_name(batch: &mut DirListingBatch, bytes: &[u8]) -> (u32, u16, bool) {
+        match std::str::from_utf8(bytes) {
+            Ok(valid) => {
+                let (off, len) = batch.push_name(valid);
+                (off, len, false)
+            }
+            Err(_) => {
+                let lossy = String::from_utf8_lossy(bytes);
+                let (off, len) = batch.push_name(&lossy);
+                (off, len, true)
+            }
+        }
+    }
+
+    fn append_stat(
+        dir_fd: &rustix::fd::OwnedFd,
+        raw_name: &CStr,
+        d_type: FileType,
+        batch: &mut DirListingBatch,
+    ) {
         let bytes = raw_name.to_bytes();
-        let name = String::from_utf8_lossy(bytes);
 
         let st = match statat(dir_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) => st,
             Err(err) if err == rustix::io::Errno::ACCESS || err == rustix::io::Errno::PERM => {
-                let (name_offset, name_len) = batch.push_name(&name);
+                let entry_idx = batch.entries.len() as u32;
+                let (name_offset, name_len, non_utf8) = push_unix_name(batch, bytes);
+                if non_utf8 {
+                    batch.record_raw_os_name(entry_idx, RawOsName::UnixBytes(bytes.to_vec()));
+                }
+                let is_dir = matches!(d_type, FileType::Directory);
+                let is_symlink = matches!(d_type, FileType::Symlink);
+                let is_special = matches!(
+                    d_type,
+                    FileType::Fifo
+                        | FileType::Socket
+                        | FileType::BlockDevice
+                        | FileType::CharacterDevice
+                );
                 batch.entries.push(CompactDirEntry {
                     name_offset,
                     name_len,
-                    is_dir: true,
-                    is_symlink: false,
+                    is_dir,
+                    is_symlink,
                     is_reparse_point: false,
                     is_cloud_only: false,
+                    is_special,
+                    io_error: false,
                     access_denied: true,
                     allocated_bytes: 0,
                     logical_bytes: 0,
@@ -257,21 +392,54 @@ mod imp {
                 });
                 return;
             }
-            Err(_) => return,
+            Err(err) if err == rustix::io::Errno::NOENT => return,
+            Err(_) => {
+                let entry_idx = batch.entries.len() as u32;
+                let (name_offset, name_len, non_utf8) = push_unix_name(batch, bytes);
+                if non_utf8 {
+                    batch.record_raw_os_name(entry_idx, RawOsName::UnixBytes(bytes.to_vec()));
+                }
+                batch.entries.push(CompactDirEntry {
+                    name_offset,
+                    name_len,
+                    is_dir: matches!(d_type, FileType::Directory),
+                    is_symlink: matches!(d_type, FileType::Symlink),
+                    is_reparse_point: false,
+                    is_cloud_only: false,
+                    is_special: false,
+                    io_error: true,
+                    access_denied: false,
+                    allocated_bytes: 0,
+                    logical_bytes: 0,
+                    file_id: None,
+                    dev_id: None,
+                    nlink: 1,
+                });
+                return;
+            }
         };
 
         let mode_type = (st.st_mode as u32) & S_IFMT;
         let is_dir = mode_type == S_IFDIR;
         let is_symlink = mode_type == S_IFLNK;
-        let logical = st.st_size.max(0) as u64;
-        let allocated = if is_symlink {
+        let is_special = is_posix_special_mode(mode_type);
+        let logical = if is_special {
+            0
+        } else {
+            st.st_size.max(0) as u64
+        };
+        let allocated = if is_symlink || is_special {
             0
         } else {
             blocks_to_allocated_bytes(st.st_blocks.max(0) as u64)
         };
         let dev = st.st_dev as u64;
         let ino = st.st_ino as u128;
-        let (name_offset, name_len) = batch.push_name(&name);
+        let entry_idx = batch.entries.len() as u32;
+        let (name_offset, name_len, non_utf8) = push_unix_name(batch, bytes);
+        if non_utf8 {
+            batch.record_raw_os_name(entry_idx, RawOsName::UnixBytes(bytes.to_vec()));
+        }
 
         batch.entries.push(CompactDirEntry {
             name_offset,
@@ -280,10 +448,12 @@ mod imp {
             is_symlink,
             is_reparse_point: false,
             is_cloud_only: false,
+            is_special,
+            io_error: false,
             access_denied: false,
             allocated_bytes: allocated,
             logical_bytes: logical,
-            file_id: (ino != 0).then(|| FileIdentity::new(dev, ino)),
+            file_id: (!is_special && ino != 0).then(|| FileIdentity::new(dev, ino)),
             dev_id: Some(dev),
             nlink: st.st_nlink as u32,
         });
@@ -312,10 +482,9 @@ mod imp {
             .map_err(|e| map_io_err(path, e))?;
 
             RAW_DIR_BUF.with(|buf_cell| {
-                let mut buf = buf_cell.take();
-                buf.resize(GETDENTS_BUF_LEN, MaybeUninit::uninit());
+                let mut guard = TlsBufGuard::acquire(buf_cell);
                 let mut batch = DirListingBatch::new();
-                let mut raw_dir = RawDir::new(&dir_fd, buf.as_mut_slice());
+                let mut raw_dir = RawDir::new(&dir_fd, guard.buf.as_mut_slice());
                 let mut parallel = false;
                 let mut names = Vec::new();
                 let mut pending = Vec::new();
@@ -329,15 +498,16 @@ mod imp {
                         if matches!(name.to_bytes(), b"." | b"..") {
                             continue;
                         }
+                        let d_type = entry.file_type();
                         if options.order == MetadataOrder::Inode || parallel {
                             let start = names.len();
                             names.extend_from_slice(name.to_bytes_with_nul());
-                            pending.push((entry.ino(), start..names.len()));
+                            pending.push((entry.ino(), d_type, start..names.len()));
                             if pending.len() < if parallel { CHUNK * 4 } else { CHUNK } {
                                 continue;
                             }
                         } else {
-                            append_stat(&dir_fd, name, &mut batch);
+                            append_stat(&dir_fd, name, d_type, &mut batch);
                         }
                     }
 
@@ -346,33 +516,33 @@ mod imp {
                             .par_chunks(CHUNK)
                             .map(|group| {
                                 let mut part = DirListingBatch::with_capacity(group.len(), 0);
-                                for (_, range) in group {
-                                    let name = CStr::from_bytes_with_nul(&names[range.clone()])
-                                        .expect("copied CStr");
-                                    append_stat(&dir_fd, name, &mut part);
+                                for (_, d_type, range) in group {
+                                    if let Ok(name) = CStr::from_bytes_with_nul(&names[range.clone()]) {
+                                        append_stat(&dir_fd, name, *d_type, &mut part);
+                                    }
                                 }
                                 part
                             })
                             .collect();
-                        let send = on_chunk.as_mut().expect("parallel scan has a chunk sink");
-                        for part in chunks {
-                            send(part)?;
+                        if let Some(send) = on_chunk.as_mut() {
+                            for part in chunks {
+                                send(part)?;
+                            }
                         }
                         pending.clear();
                         names.clear();
                     } else if !pending.is_empty() {
                         if options.order == MetadataOrder::Inode {
-                            pending.sort_unstable_by_key(|(ino, _)| *ino);
+                            pending.sort_unstable_by_key(|(ino, _, _)| *ino);
                         }
-                        for (_, range) in pending.drain(..) {
-                            let name =
-                                CStr::from_bytes_with_nul(&names[range]).expect("copied CStr");
-                            append_stat(&dir_fd, name, &mut batch);
+                        for (_, d_type, range) in pending.drain(..) {
+                            if let Ok(name) = CStr::from_bytes_with_nul(&names[range]) {
+                                append_stat(&dir_fd, name, d_type, &mut batch);
+                            }
                         }
                         names.clear();
                     }
                     if next.is_none() {
-                        buf_cell.replace(buf);
                         return Ok(batch);
                     }
                     if batch.entries.len() >= CHUNK {
@@ -407,6 +577,7 @@ mod imp {
             } else {
                 DirReadOptions {
                     parallel_stat: media == DriveMediaType::Ssd,
+                    is_network: media == DriveMediaType::Network,
                     ..DirReadOptions::default()
                 }
             }
@@ -422,7 +593,7 @@ mod imp {
         }
 
         fn stat_root(&self, path: &Path) -> Result<DirEntryMeta, ScanError> {
-            let st = statat(rustix::fs::CWD, path, AtFlags::SYMLINK_NOFOLLOW)
+            let st = statat(rustix::fs::CWD, path, AtFlags::empty())
                 .map_err(|e| map_io_err(path, e))?;
             let mode_type = (st.st_mode as u32) & S_IFMT;
             let name = path
@@ -449,9 +620,9 @@ mod imp {
 
         fn volume_stats(&self, path: &Path) -> Result<VolumeStats, ScanError> {
             let vfs = statvfs(path).map_err(|e| map_io_err(path, e))?;
-            let frsize = vfs.f_frsize as u64;
-            let total_bytes = (vfs.f_blocks as u64).saturating_mul(frsize);
-            let free_bytes = (vfs.f_bfree as u64).saturating_mul(frsize);
+            let unit = statvfs_block_unit(vfs.f_frsize as u64, vfs.f_bsize as u64);
+            let total_bytes = (vfs.f_blocks as u64).saturating_mul(unit);
+            let free_bytes = (vfs.f_bfree as u64).saturating_mul(unit);
             let used_bytes = total_bytes.saturating_sub(free_bytes);
             Ok(VolumeStats {
                 total_bytes,
@@ -463,11 +634,25 @@ mod imp {
         }
 
         fn is_virtual_fs_path(&self, path: &Path) -> bool {
-            is_linux_virtual_fs(path, None)
+            let entries = read_mountinfo_entries();
+            let fs_type = find_mount_for_path(&entries, path).map(|m| m.fs_type.as_str());
+            if fs_type.is_some_and(is_network_fs_type) {
+                return false;
+            }
+            is_linux_virtual_fs(path, fs_type)
         }
 
         fn may_have_virtual_children(&self, dir: &Path) -> bool {
-            dir == Path::new("/") || is_linux_virtual_fs(dir, None)
+            if dir == Path::new("/") || is_linux_virtual_fs(dir, None) {
+                return true;
+            }
+            let dir_str = dir.to_string_lossy();
+            let entries = read_mountinfo_entries();
+            entries.iter().any(|m| {
+                !is_network_fs_type(&m.fs_type)
+                    && is_linux_virtual_fs(Path::new(&m.mount_point), Some(&m.fs_type))
+                    && m.mount_point.starts_with(dir_str.as_ref())
+            })
         }
     }
 
@@ -480,17 +665,29 @@ mod imp {
             Self
         }
 
-        fn block_name_for_path(path: &Path) -> Option<String> {
+        fn block_name_for_path(path: &Path, mounts: &[MountEntry]) -> Option<String> {
             let st = statat(rustix::fs::CWD, path, AtFlags::empty()).ok()?;
             let major = rustix::fs::major(st.st_dev);
             let minor = rustix::fs::minor(st.st_dev);
-            let sys_link = format!("/sys/dev/block/{major}:{minor}");
-            let target = fs::read_link(sys_link).ok()?;
-            target.file_name().map(|s| s.to_string_lossy().into_owned())
+            if major != 0 {
+                let sys_link = format!("/sys/dev/block/{major}:{minor}");
+                if let Ok(target) = fs::read_link(sys_link) {
+                    if let Some(name) = target.file_name() {
+                        return Some(name.to_string_lossy().into_owned());
+                    }
+                }
+            }
+            let mount = find_mount_for_path(mounts, path)?;
+            if let Ok(canon) = fs::canonicalize(&mount.source) {
+                if let Some(name) = canon.file_name() {
+                    return Some(name.to_string_lossy().into_owned());
+                }
+            }
+            block_device_from_mount_source(&mount.source)
         }
 
-        fn physical_disks_for(path: &Path) -> Vec<String> {
-            let Some(dev) = Self::block_name_for_path(path) else {
+        fn physical_disks_for(path: &Path, mounts: &[MountEntry]) -> Vec<String> {
+            let Some(dev) = Self::block_name_for_path(path, mounts) else {
                 return Vec::new();
             };
             let base = strip_partition_suffix(&dev);
@@ -509,7 +706,13 @@ mod imp {
 
     impl DeviceProbe for UnixDeviceProbe {
         fn probe_media_type(&self, path: &Path) -> DriveMediaType {
-            let disks = Self::physical_disks_for(path);
+            let mounts = read_mountinfo_entries();
+            if let Some(mount) = find_mount_for_path(&mounts, path) {
+                if is_network_fs_type(&mount.fs_type) {
+                    return DriveMediaType::Network;
+                }
+            }
+            let disks = Self::physical_disks_for(path, &mounts);
             if disks.is_empty() {
                 return DriveMediaType::Unknown;
             }
@@ -532,11 +735,26 @@ mod imp {
         }
 
         fn physical_disk_id(&self, path: &Path) -> String {
-            let disks = Self::physical_disks_for(path);
-            disks
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| "unknown".to_string())
+            let mounts = read_mountinfo_entries();
+            if let Some(mount) = find_mount_for_path(&mounts, path) {
+                if is_network_fs_type(&mount.fs_type) {
+                    return if mount.source.is_empty() {
+                        mount.mount_point.clone()
+                    } else {
+                        mount.source.clone()
+                    };
+                }
+            }
+            let disks = Self::physical_disks_for(path, &mounts);
+            if !disks.is_empty() {
+                return disks.join("+");
+            }
+            if let Ok(st) = statat(rustix::fs::CWD, path, AtFlags::empty()) {
+                let major = rustix::fs::major(st.st_dev);
+                let minor = rustix::fs::minor(st.st_dev);
+                return format!("dev-{major}:{minor}");
+            }
+            "unknown".to_string()
         }
     }
 }

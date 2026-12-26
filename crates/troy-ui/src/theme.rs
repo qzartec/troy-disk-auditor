@@ -1,5 +1,6 @@
 use std::f32::consts::TAU;
 use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
 
 use egui::epaint::{Mesh, Vertex};
 use egui::{Color32, Context, CornerRadius, Painter, Pos2, Rect, Stroke, StrokeKind, Visuals};
@@ -12,7 +13,12 @@ pub fn to_color32(c: Rgba8) -> Color32 {
 
 #[must_use]
 pub fn scale_alpha(c: Color32, factor: f32) -> Color32 {
-    c.gamma_multiply(factor.clamp(0.0, 1.0))
+    let f = if factor.is_finite() {
+        factor.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    c.gamma_multiply(f)
 }
 
 #[must_use]
@@ -36,7 +42,15 @@ pub fn theme_hash(palette: &ThemePalette) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     palette.canvas.to_array().hash(&mut hasher);
     palette.surface.to_array().hash(&mut hasher);
+    palette.specular_rim.to_array().hash(&mut hasher);
+    palette.divider.to_array().hash(&mut hasher);
+    palette.text_primary.to_array().hash(&mut hasher);
+    palette.text_secondary.to_array().hash(&mut hasher);
     palette.accent_primary.to_array().hash(&mut hasher);
+    palette.accent_secondary.to_array().hash(&mut hasher);
+    palette.healthy.to_array().hash(&mut hasher);
+    palette.warning.to_array().hash(&mut hasher);
+    palette.critical.to_array().hash(&mut hasher);
     palette.is_dark.hash(&mut hasher);
     palette.is_admin.hash(&mut hasher);
     hasher.finish()
@@ -148,7 +162,12 @@ pub fn paint_card_frame(
 }
 
 pub fn paint_ambient_glow(painter: &Painter, center: Pos2, radius: f32, tint_rgba: Color32) {
-    if radius <= 1.0 || tint_rgba.a() == 0 {
+    if !radius.is_finite()
+        || !center.x.is_finite()
+        || !center.y.is_finite()
+        || radius <= 1.0
+        || tint_rgba.a() == 0
+    {
         return;
     }
 
@@ -185,68 +204,153 @@ pub fn paint_ambient_glow(painter: &Painter, center: Pos2, radius: f32, tint_rgb
     painter.add(egui::Shape::mesh(mesh));
 }
 
-pub fn install_fonts(ctx: &Context) {
-    use egui::{FontData, FontDefinitions, FontFamily, FontId, TextStyle};
+fn cjk_fallback_candidates(win_fonts_dir: &Path) -> Vec<PathBuf> {
+    vec![
+        win_fonts_dir.join("msyh.ttc"),
+        win_fonts_dir.join("msyhl.ttc"),
+        win_fonts_dir.join("simsun.ttc"),
+        win_fonts_dir.join("YuGothR.ttc"),
+        win_fonts_dir.join("malgun.ttf"),
+        PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        PathBuf::from("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"),
+        PathBuf::from("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
+        PathBuf::from("/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc"),
+        PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
+    ]
+}
+
+fn load_first_readable(paths: &[PathBuf]) -> Option<Vec<u8>> {
+    for path in paths {
+        if let Ok(bytes) = std::fs::read(path) {
+            if !bytes.is_empty() {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
+fn build_font_definitions(
+    primary_pair: Option<(Vec<u8>, Vec<u8>)>,
+    cjk_fallback: Option<Vec<u8>>,
+) -> Option<(egui::FontDefinitions, Option<egui::FontFamily>)> {
+    use egui::{FontData, FontDefinitions, FontFamily};
+    if primary_pair.is_none() && cjk_fallback.is_none() {
+        return None;
+    }
     let mut fonts = FontDefinitions::default();
+    let heading = primary_pair
+        .as_ref()
+        .map(|_| FontFamily::Name("Troy Semibold".into()));
+    if let Some((body, title)) = primary_pair {
+        let heading_family = heading
+            .clone()
+            .unwrap_or_else(|| FontFamily::Name("Troy Semibold".into()));
+        let base_list = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        for (family, name, bytes) in [
+            (FontFamily::Proportional, "body", body),
+            (heading_family, "title", title),
+        ] {
+            fonts
+                .font_data
+                .insert(name.into(), FontData::from_owned(bytes).into());
+            let mut list = base_list.clone();
+            list.insert(0, name.into());
+            fonts.families.insert(family, list);
+        }
+    }
+    if let Some(cjk_bytes) = cjk_fallback {
+        let cjk_name = "troy_cjk_fallback".to_string();
+        fonts
+            .font_data
+            .insert(cjk_name.clone(), FontData::from_owned(cjk_bytes).into());
+        for family in fonts.families.values_mut() {
+            if !family.iter().any(|existing| existing == &cjk_name) {
+                family.push(cjk_name.clone());
+            }
+        }
+    }
+    Some((fonts, heading))
+}
+
+pub fn install_fonts(ctx: &Context) {
+    use egui::{FontId, TextStyle};
     let dir = std::env::var_os("WINDIR")
-        .map(std::path::PathBuf::from)
+        .map(PathBuf::from)
         .unwrap_or_default()
         .join("Fonts");
     let pairs = [
         (dir.join("segoeui.ttf"), dir.join("seguisb.ttf")),
         (
-            "/usr/share/fonts/cantarell/Cantarell-Regular.otf".into(),
-            "/usr/share/fonts/cantarell/Cantarell-Bold.otf".into(),
+            PathBuf::from("/usr/share/fonts/cantarell/Cantarell-Regular.otf"),
+            PathBuf::from("/usr/share/fonts/cantarell/Cantarell-Bold.otf"),
         ),
         (
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf".into(),
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf".into(),
+            PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+            PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
         ),
     ];
-    for (regular, strong) in pairs {
-        let (Ok(body), Ok(title)) = (std::fs::read(regular), std::fs::read(strong)) else {
-            continue;
-        };
-        let heading = FontFamily::Name("Troy Semibold".into());
-        for (family, name, bytes) in [
-            (FontFamily::Proportional, "body", body),
-            (heading.clone(), "title", title),
-        ] {
-            fonts
-                .font_data
-                .insert(name.into(), FontData::from_owned(bytes).into());
-            let mut list = fonts.families[&FontFamily::Proportional].clone();
-            list.insert(0, name.into());
-            fonts.families.insert(family, list);
-        }
+    let primary_pair = pairs.into_iter().find_map(|(regular, strong)| {
+        let body = std::fs::read(regular).ok()?;
+        let title = std::fs::read(strong).ok()?;
+        Some((body, title))
+    });
+    let cjk_fallback = load_first_readable(&cjk_fallback_candidates(&dir));
+    if let Some((fonts, heading)) = build_font_definitions(primary_pair, cjk_fallback) {
         ctx.set_fonts(fonts);
-        ctx.all_styles_mut(|s| {
-            s.text_styles
-                .insert(TextStyle::Heading, FontId::new(21.0, heading.clone()));
-            s.text_styles
-                .insert(TextStyle::Body, FontId::proportional(14.0));
-            s.text_styles
-                .insert(TextStyle::Button, FontId::new(14.0, heading.clone()));
-        });
-        break;
+        if let Some(heading_family) = heading {
+            ctx.all_styles_mut(|s| {
+                s.text_styles
+                    .insert(TextStyle::Heading, FontId::new(21.0, heading_family.clone()));
+                s.text_styles
+                    .insert(TextStyle::Body, FontId::proportional(14.0));
+                s.text_styles
+                    .insert(TextStyle::Button, FontId::new(14.0, heading_family.clone()));
+            });
+        }
+    }
+}
+
+fn decode_icon_rgba(bytes: &[u8]) -> egui::IconData {
+    match image::load_from_memory(bytes) {
+        Ok(decoded) => {
+            let rgba = decoded
+                .resize_exact(128, 128, image::imageops::FilterType::Lanczos3)
+                .into_rgba8();
+            egui::IconData {
+                rgba: rgba.into_raw(),
+                width: 128,
+                height: 128,
+            }
+        }
+        Err(_) => egui::IconData {
+            rgba: vec![0, 0, 0, 0],
+            width: 1,
+            height: 1,
+        },
+    }
+}
+
+fn decode_logo_image(bytes: &[u8]) -> egui::ColorImage {
+    match image::load_from_memory(bytes) {
+        Ok(decoded) => {
+            let rgba = decoded
+                .resize_exact(128, 128, image::imageops::FilterType::Lanczos3)
+                .into_rgba8();
+            egui::ColorImage::from_rgba_unmultiplied([128, 128], rgba.as_raw())
+        }
+        Err(_) => egui::ColorImage::new([1, 1], vec![Color32::TRANSPARENT]),
     }
 }
 
 pub fn window_icon() -> egui::IconData {
     static ICON: std::sync::OnceLock<egui::IconData> = std::sync::OnceLock::new();
-    ICON.get_or_init(|| {
-        let ico = include_bytes!("../assets/troy-app.ico");
-        let image = image::load_from_memory(ico)
-            .expect("invalid bundled Troy icon")
-            .resize_exact(128, 128, image::imageops::FilterType::Lanczos3)
-            .into_rgba8();
-        egui::IconData {
-            rgba: image.into_raw(),
-            width: 128,
-            height: 128,
-        }
-    })
-    .clone()
+    ICON.get_or_init(|| decode_icon_rgba(include_bytes!("../assets/troy-app.ico")))
+        .clone()
 }
 
 pub(crate) fn paint_logo(painter: &Painter, rect: Rect) {
@@ -255,11 +359,7 @@ pub(crate) fn paint_logo(painter: &Painter, rect: Rect) {
     let texture = ctx
         .data(|data| data.get_temp::<egui::TextureHandle>(id))
         .unwrap_or_else(|| {
-            let logo = image::load_from_memory(include_bytes!("../assets/qzartec-troy.png"))
-                .expect("invalid bundled Qzartec logo")
-                .resize_exact(128, 128, image::imageops::FilterType::Lanczos3)
-                .into_rgba8();
-            let image = egui::ColorImage::from_rgba_unmultiplied([128, 128], logo.as_raw());
+            let image = decode_logo_image(include_bytes!("../assets/qzartec-troy.png"));
             let handle = ctx.load_texture("Qzartec Troy", image, egui::TextureOptions::LINEAR);
             ctx.data_mut(|data| data.insert_temp(id, handle.clone()));
             handle
@@ -287,3 +387,5 @@ pub(crate) fn in_flight_color(palette: &ThemePalette) -> Color32 {
         Color32::from_rgb(212, 166, 132)
     }
 }
+
+

@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
-use troy_model::DriveMediaType;
+use troy_model::{DriveMediaType, RawOsName};
+
+use crate::engine::CancellationToken;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FileIdentity {
@@ -29,12 +31,23 @@ pub enum ScanError {
     NotFound { path: PathBuf },
     #[error("I/O error at {path}: {message}")]
     Io { path: PathBuf, message: String },
+    #[error("device disconnected at {path}: {message}")]
+    DeviceDisconnected { path: PathBuf, message: String },
+    #[error("scan capacity exceeded")]
+    CapacityExceeded,
     #[error("scan cancelled")]
     Cancelled,
     #[error("invalid node ID: {0}")]
     InvalidNode(u32),
     #[error("invalid path: {path}")]
     InvalidPath { path: PathBuf },
+}
+
+impl ScanError {
+    #[must_use]
+    pub const fn is_device_disconnect(&self) -> bool {
+        matches!(self, Self::DeviceDisconnected { .. })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +144,8 @@ pub struct CompactDirEntry {
     pub is_symlink: bool,
     pub is_reparse_point: bool,
     pub is_cloud_only: bool,
+    pub is_special: bool,
+    pub io_error: bool,
     pub access_denied: bool,
     pub allocated_bytes: u64,
     pub logical_bytes: u64,
@@ -143,6 +158,7 @@ pub struct CompactDirEntry {
 pub struct DirListingBatch {
     pub names: String,
     pub entries: Vec<CompactDirEntry>,
+    pub raw_os_names: Vec<(u32, RawOsName)>,
 }
 
 impl DirListingBatch {
@@ -156,24 +172,64 @@ impl DirListingBatch {
         Self {
             names: String::with_capacity(name_bytes_cap),
             entries: Vec::with_capacity(entry_cap),
+            raw_os_names: Vec::new(),
         }
     }
 
-    pub fn push_name(&mut self, name: &str) -> (u32, u16) {
+    pub fn try_push_name(&mut self, name: &str) -> Result<(u32, u16), ScanError> {
         let mut end = name.len().min(u16::MAX as usize);
         while end > 0 && !name.is_char_boundary(end) {
             end -= 1;
         }
-        let offset = u32::try_from(self.names.len()).expect("DirListingBatch names exceeded u32");
+        let offset = u32::try_from(self.names.len()).map_err(|_| ScanError::CapacityExceeded)?;
+        let new_len = self
+            .names
+            .len()
+            .checked_add(end)
+            .ok_or(ScanError::CapacityExceeded)?;
+        if u32::try_from(new_len).is_err() {
+            return Err(ScanError::CapacityExceeded);
+        }
         self.names.push_str(&name[..end]);
-        (offset, end as u16)
+        Ok((offset, end as u16))
+    }
+
+    pub fn push_name(&mut self, name: &str) -> (u32, u16) {
+        self.try_push_name(name).unwrap_or((0, 0))
+    }
+
+    pub fn record_raw_os_name(&mut self, entry_index: u32, raw: RawOsName) {
+        self.raw_os_names.push((entry_index, raw));
+    }
+
+    #[must_use]
+    pub fn raw_os_name(&self, entry_index: u32) -> Option<&RawOsName> {
+        if self.raw_os_names.is_empty() {
+            return None;
+        }
+        self.raw_os_names
+            .iter()
+            .find(|(idx, _)| *idx == entry_index)
+            .map(|(_, raw)| raw)
     }
 
     #[must_use]
     pub fn name(&self, entry: &CompactDirEntry) -> &str {
         let start = entry.name_offset as usize;
-        let end = start + entry.name_len as usize;
+        let Some(end) = start.checked_add(entry.name_len as usize) else {
+            return "";
+        };
         self.names.get(start..end).unwrap_or("")
+    }
+
+    #[must_use]
+    pub fn child_path(&self, parent_path: &Path, entry_index: u32, entry: &CompactDirEntry) -> PathBuf {
+        if let Some(raw) = self.raw_os_name(entry_index) {
+            if let Some(os_name) = raw_os_name_to_os_string(raw) {
+                return parent_path.join(os_name);
+            }
+        }
+        parent_path.join(self.name(entry))
     }
 
     #[must_use]
@@ -189,6 +245,8 @@ impl DirListingBatch {
                 is_symlink: entry.is_symlink,
                 is_reparse_point: entry.is_reparse_point,
                 is_cloud_only: entry.is_cloud_only,
+                is_special: false,
+                io_error: false,
                 access_denied: entry.access_denied,
                 allocated_bytes: entry.allocated_bytes,
                 logical_bytes: entry.logical_bytes,
@@ -203,9 +261,9 @@ impl DirListingBatch {
     #[must_use]
     pub fn into_dir_entries(self, parent_path: &Path) -> Vec<DirEntryMeta> {
         let mut out = Vec::with_capacity(self.entries.len());
-        for entry in &self.entries {
+        for (idx, entry) in self.entries.iter().enumerate() {
             let name = self.name(entry).to_owned();
-            let path = parent_path.join(&name);
+            let path = self.child_path(parent_path, idx as u32, entry);
             out.push(DirEntryMeta {
                 name,
                 path,
@@ -225,12 +283,37 @@ impl DirListingBatch {
     }
 }
 
+fn raw_os_name_to_os_string(raw: &RawOsName) -> Option<std::ffi::OsString> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        match raw {
+            RawOsName::UnixBytes(bytes) => Some(std::ffi::OsString::from_vec(bytes.clone())),
+            RawOsName::WindowsWide(_) => None,
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        match raw {
+            RawOsName::WindowsWide(wide) => Some(std::ffi::OsString::from_wide(wide)),
+            RawOsName::UnixBytes(_) => None,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = raw;
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DirReadOptions {
     pub volume_hint: Option<u64>,
     pub order: MetadataOrder,
     pub parallel_stat: bool,
     pub is_network: bool,
+    pub follow_reparse: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -262,7 +345,26 @@ pub trait FsBackend: Send + Sync {
         self.read_dir_batch(path)
     }
 
+    fn read_dir_chunked_ctx(
+        &self,
+        path: &Path,
+        options: DirReadOptions,
+        _cancel: Option<&CancellationToken>,
+        _on_retry: Option<&dyn Fn()>,
+        on_chunk: &mut dyn FnMut(DirListingBatch) -> Result<(), ScanError>,
+    ) -> Result<DirListingBatch, ScanError> {
+        self.read_dir_chunked(path, options, on_chunk)
+    }
+
     fn stat_root(&self, path: &Path) -> Result<DirEntryMeta, ScanError>;
+
+    fn stat_root_ctx(
+        &self,
+        path: &Path,
+        _cancel: Option<&CancellationToken>,
+    ) -> Result<DirEntryMeta, ScanError> {
+        self.stat_root(path)
+    }
 
     fn volume_stats(&self, path: &Path) -> Result<VolumeStats, ScanError>;
 

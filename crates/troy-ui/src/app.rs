@@ -1,12 +1,14 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 
 use egui::{Context, InputState, Key};
-use troy_model::{MotionPreset, ThemeMode};
+use troy_model::{CollectorEntry, DiskInfo, MotionPreset, NodeFlags, NodeId, RichError, ThemeMode};
 use troy_platform::{
     export_collector_to_xlsx, BackupSourceItem, DeleteMode, DeletionService, FileManagerBridge,
-    MotionPreferencesProvider, PreviewProvider, SystemPathsPolicy, TaskQueueManager, TrashProvider,
-    VolumeMonitor,
+    JanitorRecoveryReport, MotionPreferencesProvider, PreviewProvider, RestoreRequest,
+    RestoreSource, SystemPathsPolicy, TaskQueueManager, TrashProvider, VolumeMonitor,
 };
 use troy_state::{
     map_shortcut, AppState, KeyCode, Modifiers, RepaintSchedule, ShortcutAction, ShortcutEffect,
@@ -15,21 +17,27 @@ use troy_state::{
 
 use crate::backup_ui::{
     show_backup_dialog_with_host, show_cancel_all_confirm_dialog_with_strings,
-    show_task_queue_overlay_positioned_with_strings, BackupDialogOutcome, BackupDialogState,
-    CancelAllConfirmOutcome, OwnerFilterAction, TaskQueueAction,
+    show_task_queue_overlay_with_context, BackupDialogOutcome, BackupDialogState,
+    CancelAllConfirmOutcome, OwnerFilterAction, TaskOverlayContext, TaskQueueAction,
 };
 use crate::chrome::{
-    show_quick_preview_with_strings, show_toast_and_error_with_strings, show_toolbar_with_config,
-    ChromeAction,
+    show_failure_history_with_strings, show_notice_banner_with_strings,
+    show_quick_preview_with_host, show_recovery_banner_with_strings,
+    show_shutdown_confirm_dialog_with_strings, show_shutdown_progress_dialog_with_strings,
+    show_toast_and_error_with_strings, show_toolbar_with_config, ChromeAction, ShutdownChoice,
+    ShutdownConfirmState, ShutdownMode,
 };
 use crate::collector::{
-    show_collector_with_strings, show_delete_confirm_dialog_with_strings, CollectorAction,
-    DeleteConfirmOutcome,
+    show_collector_with_options, show_delete_confirm_dialog_with_options, CollectorAction,
+    CollectorOptions, DeleteConfirmOutcome,
 };
-use crate::host::{RemoteDestinationSelection, TroyUiHostConfig};
+use crate::host::{rich_error_message, RemoteDestinationSelection, TroyUiHostConfig};
 use crate::overview::{
-    overview_with_intro, show_network_folder_dialog, NetworkFolderConnectFn,
-    NetworkFolderDialogOutcome, NetworkFolderDialogState, OverviewAction,
+    overview_with_options, show_network_folder_dialog_with_options, NetworkFolderConnectFn,
+    NetworkFolderDialogOutcome, NetworkFolderDialogState, OverviewAction, OverviewOptions,
+};
+use crate::restore_ui::{
+    show_restore_dialog_with_strings, RestoreDialogOutcome, RestoreDialogState,
 };
 use crate::scanning::{show_scanning_with_config, ScanningAction};
 use crate::sidebar::{show_sidebar_with_policy_and_strings, SidebarAction};
@@ -51,8 +59,25 @@ pub type PickSaveXlsxCallback = Box<dyn FnMut(&str) -> Option<PathBuf>>;
 pub type BackupDirChangeCallback = Box<dyn FnMut(Option<&Path>)>;
 pub type TaskQueuePosChangeCallback = Box<dyn FnMut(Option<[f32; 2]>)>;
 pub type StopAndShowPartialCallback = Box<dyn FnMut(u64)>;
-pub type RemoteBackupConfirmCallback =
-    Box<dyn FnMut(troy_platform::BackupRequest, RemoteDestinationSelection)>;
+pub type RemoteBackupConfirmCallback = Box<
+    dyn FnMut(troy_platform::BackupRequest, RemoteDestinationSelection) -> Result<u64, RichError>,
+>;
+pub type SubtreeRescanCallback = Box<dyn FnMut(u64, NodeId, PathBuf, bool)>;
+pub type RestoreRequestCallback = Box<dyn FnMut(RestoreRequest) -> Result<u64, RichError>>;
+pub type RetryFailedItemsCallback = Box<dyn FnMut(String, Vec<PathBuf>) -> Result<u64, RichError>>;
+pub type OpenLogsDirCallback = Box<dyn FnMut()>;
+pub type ShutdownChoiceCallback = Box<dyn FnMut(ShutdownChoice)>;
+pub type ScanCancelledCallback = Box<dyn FnMut(u64)>;
+
+const VOLUME_REFRESH_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct SharedVolumeMonitor(Arc<dyn VolumeMonitor>);
+
+impl VolumeMonitor for SharedVolumeMonitor {
+    fn list_volumes(&self) -> Vec<DiskInfo> {
+        self.0.list_volumes()
+    }
+}
 
 pub struct TroyUiApp {
     pub state: AppState,
@@ -68,6 +93,12 @@ pub struct TroyUiApp {
     pub on_stop_and_show_partial: Option<StopAndShowPartialCallback>,
     pub on_request_index_owners: Option<Box<dyn FnMut()>>,
     pub on_remote_backup_confirm: Option<RemoteBackupConfirmCallback>,
+    pub on_subtree_rescan_request: Option<SubtreeRescanCallback>,
+    pub on_restore_request: Option<RestoreRequestCallback>,
+    pub on_retry_failed_items: Option<RetryFailedItemsCallback>,
+    pub on_open_logs_dir: Option<OpenLogsDirCallback>,
+    pub on_shutdown_choice: Option<ShutdownChoiceCallback>,
+    pub on_scan_cancelled: Option<ScanCancelledCallback>,
     pub pick_folder: Option<Box<dyn FnMut() -> Option<PathBuf>>>,
     pub connect_network_folder: Option<NetworkFolderConnectFn>,
     pub pick_save_xlsx: Option<PickSaveXlsxCallback>,
@@ -83,15 +114,29 @@ pub struct TroyUiApp {
     pub confirm_cancel_all_paused: Option<Vec<u64>>,
     pub task_queue: Option<TaskQueueManager>,
     pub task_queue_expanded: bool,
+    pub restore_dialog: Option<RestoreDialogState>,
+    pub shutdown_confirm: Option<ShutdownConfirmState>,
+    pub shutdown_mode: ShutdownMode,
+    pub crash_recovery_report: Option<JanitorRecoveryReport>,
+    pub startup_notice: Option<String>,
     overview_progress: f32,
+    shared_volumes: Arc<dyn VolumeMonitor>,
+    volume_rx: Option<Receiver<Vec<DiskInfo>>>,
+    last_volume_refresh: Option<std::time::Instant>,
+    shutdown_close_sent: bool,
 }
 
 impl TroyUiApp {
     #[must_use]
-    pub fn new(services: UiServices) -> Self {
+    pub fn new(mut services: UiServices) -> Self {
         let preset = services.motion_prefs.detect_preset();
         let mut state = AppState::new(preset);
         state.refresh_volumes(services.volumes.as_ref());
+        let placeholder: Box<dyn VolumeMonitor> =
+            Box::new(troy_platform::MockVolumeMonitor::new(Vec::new()));
+        let shared_volumes: Arc<dyn VolumeMonitor> =
+            Arc::from(std::mem::replace(&mut services.volumes, placeholder));
+        services.volumes = Box::new(SharedVolumeMonitor(Arc::clone(&shared_volumes)));
         Self {
             state,
             services,
@@ -106,6 +151,12 @@ impl TroyUiApp {
             on_stop_and_show_partial: None,
             on_request_index_owners: None,
             on_remote_backup_confirm: None,
+            on_subtree_rescan_request: None,
+            on_restore_request: None,
+            on_retry_failed_items: None,
+            on_open_logs_dir: None,
+            on_shutdown_choice: None,
+            on_scan_cancelled: None,
             pick_folder: None,
             connect_network_folder: None,
             pick_save_xlsx: None,
@@ -121,8 +172,156 @@ impl TroyUiApp {
             confirm_cancel_all_paused: None,
             task_queue: None,
             task_queue_expanded: true,
+            restore_dialog: None,
+            shutdown_confirm: None,
+            shutdown_mode: ShutdownMode::Running,
+            crash_recovery_report: None,
+            startup_notice: None,
             overview_progress: 0.0,
+            shared_volumes,
+            volume_rx: None,
+            last_volume_refresh: None,
+            shutdown_close_sent: false,
         }
+    }
+
+    pub fn set_crash_recovery_report(&mut self, report: JanitorRecoveryReport) {
+        let notable = report.has_recovered_items()
+            || !report.failed_cleanups.is_empty()
+            || !report.resumable_wal_backups.is_empty();
+        self.crash_recovery_report = notable.then_some(report);
+    }
+
+    pub fn set_startup_notice(&mut self, notice: String) {
+        self.startup_notice = (!notice.trim().is_empty()).then_some(notice);
+    }
+
+    pub fn open_restore_dialog(&mut self, source: Option<RestoreSource>) {
+        let dialog = match source {
+            Some(src) => RestoreDialogState::with_source(&src),
+            None => RestoreDialogState::new(),
+        };
+        self.restore_dialog = Some(dialog);
+    }
+
+    #[must_use]
+    pub fn has_pending_mutations(&self) -> bool {
+        self.task_queue
+            .as_ref()
+            .is_some_and(TaskQueueManager::has_active_or_cleaning_up_tasks)
+            || self.state.collector.is_countdown_active()
+    }
+
+    fn pending_task_count(&self) -> usize {
+        let tasks = self.task_queue.as_ref().map_or(0, |mgr| {
+            mgr.snapshot()
+                .tasks
+                .iter()
+                .filter(|t| t.status.is_active_or_queued())
+                .count()
+        });
+        tasks + usize::from(self.state.collector.is_countdown_active())
+    }
+
+    pub fn request_shutdown_confirm(&mut self) {
+        if self.shutdown_mode != ShutdownMode::Running {
+            return;
+        }
+        self.shutdown_confirm = Some(ShutdownConfirmState {
+            active_tasks: self.pending_task_count(),
+            countdown_active: self.state.collector.is_countdown_active(),
+        });
+    }
+
+    #[must_use]
+    pub fn is_modal_active(&self) -> bool {
+        self.backup_dialog.is_some()
+            || self.network_folder_dialog.is_some()
+            || self.confirm_delete_dialog
+            || self.confirm_cancel_all_paused.is_some()
+            || self.restore_dialog.is_some()
+            || self.shutdown_confirm.is_some()
+            || self.shutdown_mode != ShutdownMode::Running
+    }
+
+    fn refresh_volumes_in_background(&mut self) {
+        if self.volume_rx.is_some() {
+            return;
+        }
+        if self
+            .last_volume_refresh
+            .is_some_and(|t| t.elapsed() < VOLUME_REFRESH_MIN_INTERVAL)
+        {
+            return;
+        }
+        self.last_volume_refresh = Some(std::time::Instant::now());
+        let monitor = Arc::clone(&self.shared_volumes);
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("troy-volume-refresh".to_string())
+            .spawn(move || {
+                let _ = tx.send(monitor.list_volumes());
+            });
+        if spawned.is_ok() {
+            self.volume_rx = Some(rx);
+        }
+    }
+
+    fn poll_volume_refresh(&mut self) -> bool {
+        let Some(rx) = &self.volume_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(volumes) => {
+                self.state.volumes = volumes;
+                self.volume_rx = None;
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.volume_rx = None;
+                false
+            }
+        }
+    }
+
+    fn lock_collector_for_task(&mut self, task_id: u64) {
+        match self.state.tree.as_ref() {
+            Some(tree) => self
+                .state
+                .collector
+                .lock_entries_for_task_in_tree(task_id, tree),
+            None => self.state.collector.lock_entries_for_task(task_id),
+        }
+    }
+
+    fn collector_entries_for_sources(&self, sources: &[BackupSourceItem]) -> Vec<CollectorEntry> {
+        sources
+            .iter()
+            .map(|src| {
+                self.state
+                    .collector
+                    .entries()
+                    .iter()
+                    .find(|e| e.path == src.path)
+                    .cloned()
+                    .unwrap_or_else(|| CollectorEntry {
+                        node_id: None,
+                        path: src.path.clone(),
+                        name: src.name.clone(),
+                        allocated_bytes: src.allocated_bytes,
+                        logical_bytes: src.allocated_bytes,
+                        is_dir: src.is_dir,
+                        flags: if src.is_dir {
+                            NodeFlags::DIR
+                        } else {
+                            NodeFlags::FILE
+                        },
+                        created_unix_secs: None,
+                        modified_unix_secs: None,
+                    })
+            })
+            .collect()
     }
 
     pub fn ensure_task_queue(&mut self) -> &TaskQueueManager {
@@ -149,14 +348,18 @@ impl TroyUiApp {
 
     pub fn render_ui(&mut self, ui: &mut egui::Ui, dt_sec: f32) -> RepaintSchedule {
         let ctx = ui.ctx().clone();
-        let was_countdown = self.state.collector.is_countdown_active();
-        let mut schedule = self.state.tick(dt_sec);
+        let strings_arc = Arc::clone(&self.host_config.strings);
+        let strings = strings_arc.as_ref();
+        let scans_before: Vec<u64> = self.state.active_scans.iter().map(|s| s.id).collect();
+        let tick = self.state.tick_with_outcome(dt_sec);
+        let mut schedule = tick.schedule;
+        if self.poll_volume_refresh() {
+            schedule = schedule.merge(RepaintSchedule::Immediate);
+        } else if self.volume_rx.is_some() {
+            schedule = schedule.merge(RepaintSchedule::AfterMs(66));
+        }
 
-        if was_countdown
-            && !self.state.collector.is_countdown_active()
-            && !self.state.collector.delete_cancelled_flash()
-            && !self.state.collector.is_empty()
-        {
+        if tick.delete_countdown_fired && !self.state.collector.is_empty() {
             let items = self.state.collector.staged_paths_with_sizes();
             let mode = self.delete_mode;
             let policy = Arc::clone(&self.services.policy);
@@ -164,7 +367,7 @@ impl TroyUiApp {
             let task_id = self
                 .ensure_task_queue_with_ctx(&ctx)
                 .enqueue_delete(items, mode, policy, trash);
-            self.state.collector.lock_entries_for_task(task_id);
+            self.lock_collector_for_task(task_id);
             self.state.clock.motion.set_rolling_bytes(0.0);
             self.task_queue_expanded = true;
             schedule = schedule.merge(RepaintSchedule::Immediate);
@@ -179,6 +382,7 @@ impl TroyUiApp {
             for report in completed_deletes {
                 self.state.apply_delete_report(&report);
             }
+            self.refresh_volumes_in_background();
             self.state
                 .clock
                 .motion
@@ -186,12 +390,8 @@ impl TroyUiApp {
             schedule = schedule.merge(RepaintSchedule::Immediate);
         }
 
-        if !ctx.egui_wants_keyboard_input()
-            && self.backup_dialog.is_none()
-            && self.network_folder_dialog.is_none()
-            && !self.confirm_delete_dialog
-            && self.confirm_cancel_all_paused.is_none()
-        {
+        let modal_active = self.is_modal_active();
+        if !ctx.egui_wants_keyboard_input() && !modal_active {
             let shortcuts = ctx.input(extract_shortcuts);
             for action in shortcuts {
                 if self.state.collector.is_countdown_active()
@@ -226,6 +426,9 @@ impl TroyUiApp {
             MotionPreset::Reduced => 0.0,
         };
         if overview {
+            if self.overview_progress == 0.0 {
+                self.refresh_volumes_in_background();
+            }
             self.overview_progress = if duration > 0. {
                 (self.overview_progress + dt_sec.clamp(0., 0.05) / duration).min(1.)
             } else {
@@ -243,6 +446,11 @@ impl TroyUiApp {
             .fill(surface)
             .inner_margin(egui::Margin::symmetric(20, 10));
 
+        let can_retry_failed = self.on_retry_failed_items.is_some()
+            || self
+                .state
+                .latest_failure_report()
+                .is_some_and(|r| r.operation == "delete");
         let mut chrome_actions = Vec::new();
         let mut owner_actions = Vec::new();
         let mut overview_actions = Vec::new();
@@ -256,6 +464,9 @@ impl TroyUiApp {
             .show_separator_line(false)
             .frame(panel_frame)
             .show(ui, |ui| {
+                if modal_active {
+                    ui.disable();
+                }
                 chrome_actions.extend(show_toolbar_with_config(
                     ui,
                     &self.state,
@@ -264,16 +475,28 @@ impl TroyUiApp {
                 ));
             });
 
+        let collector_opts = CollectorOptions {
+            streamer_mode: self.host_config.streamer_mode,
+            delete_mode: self.delete_mode,
+        };
+        let overview_opts = OverviewOptions {
+            strings,
+            streamer_mode: self.host_config.streamer_mode,
+        };
         if in_map {
             egui::Panel::bottom("troy_collector")
                 .show_separator_line(false)
                 .frame(panel_frame)
                 .show(ui, |ui| {
-                    collector_actions.extend(show_collector_with_strings(
+                    if modal_active {
+                        ui.disable();
+                    }
+                    collector_actions.extend(show_collector_with_options(
                         ui,
                         &self.state,
                         &palette,
-                        self.host_config.strings.as_ref(),
+                        strings,
+                        &collector_opts,
                     ));
                 });
 
@@ -284,12 +507,16 @@ impl TroyUiApp {
                 .default_size(355.0)
                 .min_size(280.0)
                 .show(ui, |ui| {
+                    if modal_active {
+                        ui.disable();
+                    }
                     sidebar_actions.extend(show_sidebar_with_policy_and_strings(
                         ui,
                         &self.state,
                         &palette,
                         Some(self.services.policy.as_ref()),
-                        self.host_config.strings.as_ref(),
+                        strings,
+                        self.host_config.streamer_mode,
                     ));
                 });
         }
@@ -301,14 +528,42 @@ impl TroyUiApp {
                     .inner_margin(if in_map { 10 } else { 24 }),
             )
             .show(ui, |ui| {
+                if modal_active {
+                    ui.disable();
+                }
                 chrome_actions.extend(show_toast_and_error_with_strings(
                     ui,
                     &self.state,
                     &palette,
-                    self.host_config.strings.as_ref(),
+                    strings,
+                ));
+                let can_open_logs = self.on_open_logs_dir.is_some();
+                if let Some(report) = &self.crash_recovery_report {
+                    chrome_actions.extend(show_recovery_banner_with_strings(
+                        ui,
+                        &palette,
+                        strings,
+                        report,
+                        can_open_logs,
+                    ));
+                }
+                if let Some(notice) = &self.startup_notice {
+                    chrome_actions.extend(show_notice_banner_with_strings(
+                        ui, &palette, strings, notice,
+                    ));
+                }
+                chrome_actions.extend(show_failure_history_with_strings(
+                    ui,
+                    &self.state,
+                    &palette,
+                    strings,
+                    self.host_config.streamer_mode,
+                    can_retry_failed,
+                    can_open_logs,
                 ));
 
                 if in_map {
+                    self.sunburst.streamer_mode = self.host_config.streamer_mode;
                     sunburst_actions.extend(self.sunburst.show_with_policy_and_strings(
                         ui,
                         &self.state,
@@ -335,18 +590,108 @@ impl TroyUiApp {
                         );
                     });
                 } else {
-                    overview_actions.extend(overview_with_intro(ui, &self.state, &palette, intro));
+                    overview_actions.extend(overview_with_options(
+                        ui,
+                        &self.state,
+                        &palette,
+                        intro,
+                        &overview_opts,
+                    ));
                 }
             });
 
-        chrome_actions.extend(show_quick_preview_with_strings(
+        if let Some(ref mgr) = self.task_queue {
+            let snap = mgr.snapshot();
+            let mut returned_count = 0usize;
+            for task in &snap.tasks {
+                if matches!(
+                    task.status,
+                    troy_platform::TaskStatus::Cancelled | troy_platform::TaskStatus::Failed(_)
+                ) {
+                    returned_count += self
+                        .state
+                        .collector
+                        .cancel_in_flight_task(task.id, self.state.tree.as_ref());
+                }
+            }
+            let active_ids: Vec<u64> = snap
+                .tasks
+                .iter()
+                .filter(|t| !t.status.is_terminal())
+                .map(|t| t.id)
+                .collect();
+            self.state.collector.retain_in_flight_tasks(&active_ids);
+            if let Some(tree) = &self.state.tree {
+                if !self.state.collector.in_flight_batches().is_empty() {
+                    self.state.collector.sync_in_flight_ancestors(tree);
+                }
+            }
+            if returned_count > 0 {
+                self.state
+                    .clock
+                    .motion
+                    .set_rolling_bytes(self.state.collector.summary().total_allocated_bytes as f64);
+                schedule = schedule.merge(RepaintSchedule::Immediate);
+            }
+            if snap.has_any() {
+                let mut skipped_map = HashMap::new();
+                for task in &snap.tasks {
+                    if task.skipped_files > 0 {
+                        let records = mgr.task_skipped_items(task.id);
+                        if !records.is_empty() {
+                            skipped_map.insert(task.id, records);
+                        }
+                    }
+                }
+                let overlay_ctx = TaskOverlayContext {
+                    streamer_mode: self.host_config.streamer_mode,
+                    skipped_items: (!skipped_map.is_empty()).then_some(&skipped_map),
+                };
+                let mut pos_changed = false;
+                task_actions.extend(show_task_queue_overlay_with_context(
+                    &ctx,
+                    &snap,
+                    self.state.size_unit,
+                    &palette,
+                    &mut self.task_queue_pos,
+                    &mut pos_changed,
+                    strings,
+                    &overlay_ctx,
+                ));
+                if pos_changed {
+                    if let Some(cb) = &mut self.on_task_queue_pos_change {
+                        cb(self.task_queue_pos);
+                    }
+                }
+                if snap.has_running() {
+                    schedule = schedule.merge(RepaintSchedule::AfterMs(66));
+                }
+            }
+        }
+
+        if modal_active {
+            owner_actions.clear();
+            overview_actions.clear();
+            scanning_actions.clear();
+            sunburst_actions.clear();
+            sidebar_actions.clear();
+            collector_actions.clear();
+            task_actions.clear();
+            paint_modal_scrim(&ctx, &palette);
+        }
+
+        chrome_actions.extend(show_quick_preview_with_host(
             &ctx,
             &self.state,
             &palette,
-            self.host_config.strings.as_ref(),
+            strings,
+            self.host_config.streamer_mode,
         ));
 
         if let Some(mut dialog) = self.backup_dialog.take() {
+            if let Some(ref mgr) = self.task_queue {
+                dialog.set_active_tasks(&mgr.snapshot());
+            }
             let res = show_backup_dialog_with_host(
                 &ctx,
                 &mut dialog,
@@ -372,18 +717,29 @@ impl TroyUiApp {
                 }
                 BackupDialogOutcome::Cancelled => {}
                 BackupDialogOutcome::Confirmed(req) => {
+                    let backup_opts = dialog.to_options();
                     let dest_dir = req.destination_dir.clone();
+                    let sources = req.sources.clone();
                     if !dest_dir.as_os_str().is_empty() {
                         self.last_backup_dir = Some(dest_dir.clone());
                         if let Some(cb) = &mut self.on_backup_dir_change {
                             cb(Some(&dest_dir));
                         }
                     }
-                    let task_id = self.ensure_task_queue_with_ctx(&ctx).enqueue_backup(req);
-                    self.state.collector.lock_entries_for_task(task_id);
-                    self.state.clock.motion.set_rolling_bytes(0.0);
+                    let task_id = self
+                        .ensure_task_queue_with_ctx(&ctx)
+                        .enqueue_backup_with_options(req, backup_opts);
+                    let entries = self.collector_entries_for_sources(&sources);
+                    self.state.collector.lock_specific_paths_for_task(
+                        task_id,
+                        self.state.tree.as_ref(),
+                        entries,
+                    );
+                    self.state.clock.motion.set_rolling_bytes(
+                        self.state.collector.summary().total_allocated_bytes as f64,
+                    );
                     self.task_queue_expanded = true;
-                    let msg = self.host_config.strings.toast_backup_queued().into_owned();
+                    let msg = strings.toast_backup_queued().into_owned();
                     self.state.set_toast(ToastMessage::info(msg));
                     schedule = schedule.merge(RepaintSchedule::Immediate);
                 }
@@ -391,24 +747,49 @@ impl TroyUiApp {
                     request,
                     destination,
                 } => {
-                    if let Some(cb) = &mut self.on_remote_backup_confirm {
-                        cb(request, destination);
+                    let sources = request.sources.clone();
+                    let outcome = match self.on_remote_backup_confirm.as_mut() {
+                        Some(cb) => {
+                            cb(request, destination).map_err(|err| rich_error_message(&err))
+                        }
+                        None => Err(strings.remote_backup_unavailable().into_owned()),
+                    };
+                    match outcome {
+                        Ok(task_id) => {
+                            let entries = self.collector_entries_for_sources(&sources);
+                            self.state.collector.lock_specific_paths_for_task(
+                                task_id,
+                                self.state.tree.as_ref(),
+                                entries,
+                            );
+                            self.task_queue_expanded = true;
+                            let msg = strings.toast_backup_queued().into_owned();
+                            self.state.set_toast(ToastMessage::info(msg));
+                        }
+                        Err(detail) => {
+                            dialog.confirming = false;
+                            let msg = if self.on_remote_backup_confirm.is_some() {
+                                strings.remote_backup_failed(&detail)
+                            } else {
+                                detail
+                            };
+                            self.state.set_toast(ToastMessage::error(msg));
+                            self.backup_dialog = Some(dialog);
+                        }
                     }
-                    self.task_queue_expanded = true;
-                    let msg = self.host_config.strings.toast_backup_queued().into_owned();
-                    self.state.set_toast(ToastMessage::info(msg));
                     schedule = schedule.merge(RepaintSchedule::Immediate);
                 }
             }
         }
 
         if let Some(mut dialog) = self.network_folder_dialog.take() {
-            match show_network_folder_dialog(
+            match show_network_folder_dialog_with_options(
                 &ctx,
                 &mut dialog,
                 &palette,
                 &mut self.pick_folder,
                 self.connect_network_folder.as_ref(),
+                &overview_opts,
             ) {
                 NetworkFolderDialogOutcome::KeepOpen => {
                     if dialog.is_connecting() {
@@ -434,12 +815,12 @@ impl TroyUiApp {
             {
                 self.confirm_delete_dialog = false;
             } else {
-                match show_delete_confirm_dialog_with_strings(
+                match show_delete_confirm_dialog_with_options(
                     &ctx,
                     &self.state,
-                    self.delete_mode,
                     &palette,
-                    self.host_config.strings.as_ref(),
+                    strings,
+                    &collector_opts,
                 ) {
                     DeleteConfirmOutcome::KeepOpen => {}
                     DeleteConfirmOutcome::Cancelled => {
@@ -452,6 +833,89 @@ impl TroyUiApp {
                         schedule = schedule.merge(RepaintSchedule::Immediate);
                     }
                 }
+            }
+        }
+
+        if let Some(mut dialog) = self.restore_dialog.take() {
+            let outcome = show_restore_dialog_with_strings(
+                &ctx,
+                &mut dialog,
+                &palette,
+                &mut self.pick_folder,
+                strings,
+                self.state.size_unit,
+                self.host_config.streamer_mode,
+            );
+            match outcome {
+                RestoreDialogOutcome::KeepOpen => {
+                    if dialog.is_running() {
+                        schedule = schedule.merge(RepaintSchedule::AfterMs(66));
+                    }
+                    self.restore_dialog = Some(dialog);
+                }
+                RestoreDialogOutcome::Cancelled => {
+                    schedule = schedule.merge(RepaintSchedule::Immediate);
+                }
+                RestoreDialogOutcome::Confirmed(req) => {
+                    let result = match self.on_restore_request.as_mut() {
+                        Some(cb) => cb(*req).map_err(|err| {
+                            strings.restore_failed(&rich_error_message(&err))
+                        }),
+                        None => Err(strings.restore_unavailable().into_owned()),
+                    };
+                    match result {
+                        Ok(task_id) => {
+                            self.task_queue_expanded = true;
+                            self.state
+                                .set_toast(ToastMessage::info(strings.restore_queued(task_id)));
+                        }
+                        Err(msg) => {
+                            dialog.error = Some(msg);
+                            self.restore_dialog = Some(dialog);
+                        }
+                    }
+                    schedule = schedule.merge(RepaintSchedule::Immediate);
+                }
+            }
+        }
+
+        if self.shutdown_mode != ShutdownMode::Running {
+            if self.has_pending_mutations() {
+                show_shutdown_progress_dialog_with_strings(
+                    &ctx,
+                    self.shutdown_mode,
+                    self.pending_task_count(),
+                    &palette,
+                    strings,
+                );
+                schedule = schedule.merge(RepaintSchedule::AfterMs(66));
+            } else if !self.shutdown_close_sent {
+                self.shutdown_close_sent = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                schedule = schedule.merge(RepaintSchedule::Immediate);
+            }
+        } else if let Some(confirm) = self.shutdown_confirm {
+            if let Some(choice) =
+                show_shutdown_confirm_dialog_with_strings(&ctx, &confirm, &palette, strings)
+            {
+                self.shutdown_confirm = None;
+                match choice {
+                    ShutdownChoice::DrainAndClose => {
+                        self.shutdown_mode = ShutdownMode::DrainAndClose;
+                    }
+                    ShutdownChoice::CancelAndRollback => {
+                        self.shutdown_mode = ShutdownMode::CancelAndRollback;
+                        self.state.collector.cancel_delete();
+                        if let Some(mgr) = &self.task_queue {
+                            mgr.cancel_all_active();
+                        }
+                    }
+                    ShutdownChoice::Stay => {}
+                }
+                if let Some(cb) = &mut self.on_shutdown_choice {
+                    cb(choice);
+                }
+                schedule = schedule.merge(RepaintSchedule::Immediate);
             }
         }
 
@@ -474,13 +938,12 @@ impl TroyUiApp {
             } else {
                 0
             };
-            if active_count == 0 {
-            } else {
+            if active_count > 0 {
                 match show_cancel_all_confirm_dialog_with_strings(
                     &ctx,
                     active_count,
                     &palette,
-                    self.host_config.strings.as_ref(),
+                    strings,
                 ) {
                     CancelAllConfirmOutcome::KeepOpen => {
                         self.confirm_cancel_all_paused = Some(paused_ids);
@@ -497,37 +960,6 @@ impl TroyUiApp {
                         }
                         schedule = schedule.merge(RepaintSchedule::Immediate);
                     }
-                }
-            }
-        }
-
-        if let Some(ref mgr) = self.task_queue {
-            let snap = mgr.snapshot();
-            let active_ids: Vec<u64> = snap
-                .tasks
-                .iter()
-                .filter(|t| !t.status.is_terminal())
-                .map(|t| t.id)
-                .collect();
-            self.state.collector.retain_in_flight_tasks(&active_ids);
-            if snap.has_any() {
-                let mut pos_changed = false;
-                task_actions.extend(show_task_queue_overlay_positioned_with_strings(
-                    &ctx,
-                    &snap,
-                    self.state.size_unit,
-                    &palette,
-                    &mut self.task_queue_pos,
-                    &mut pos_changed,
-                    self.host_config.strings.as_ref(),
-                ));
-                if pos_changed {
-                    if let Some(cb) = &mut self.on_task_queue_pos_change {
-                        cb(self.task_queue_pos);
-                    }
-                }
-                if snap.has_running() {
-                    schedule = schedule.merge(RepaintSchedule::AfterMs(66));
                 }
             }
         }
@@ -562,6 +994,14 @@ impl TroyUiApp {
         self.apply_collector_actions(collector_actions);
         self.apply_task_queue_actions(task_actions);
 
+        if let Some(cb) = &mut self.on_scan_cancelled {
+            for id in scans_before {
+                if !self.state.active_scans.iter().any(|s| s.id == id) {
+                    cb(id);
+                }
+            }
+        }
+
         self.last_schedule = schedule;
         schedule
     }
@@ -581,7 +1021,11 @@ impl TroyUiApp {
 
     fn handle_shortcut(&mut self, action: ShortcutAction) {
         if action == ShortcutAction::TriggerDelete {
-            if !self.state.collector.is_empty() && !self.state.collector.is_countdown_active() {
+            if self.state.active_scans.is_empty()
+                && self.state.tree.is_some()
+                && !self.state.collector.is_empty()
+                && !self.state.collector.is_countdown_active()
+            {
                 self.confirm_delete_dialog = true;
             }
             return;
@@ -611,35 +1055,106 @@ impl TroyUiApp {
                 }
             }
             ShortcutEffect::NeedsRescanCurrent => {
-                if let Some(tree) = &self.state.tree {
-                    let path = tree.full_path(self.state.current_root);
-                    let label = tree.name(self.state.current_root).to_string();
-                    let is_admin = tree.is_admin;
-                    if let Some(cb) = &mut self.on_scan_request {
-                        cb(path, label, is_admin, false);
-                    }
-                } else if self.host_config.embedded_mode {
-                    if let Some(cb) = &mut self.on_scan_request {
-                        cb(PathBuf::new(), String::new(), false, false);
-                    }
+                if self.state.tree.is_some() {
+                    self.request_rescan_node(self.state.current_root);
+                } else {
+                    self.request_embedded_rescan();
                 }
             }
             ShortcutEffect::NeedsRescanAll => {
-                if let Some(tree) = &self.state.tree {
-                    let path = tree.full_path(troy_model::NodeId::ROOT);
-                    let label = tree.name(troy_model::NodeId::ROOT).to_string();
-                    let is_admin = tree.is_admin;
-                    if let Some(cb) = &mut self.on_scan_request {
-                        cb(path, label, is_admin, false);
-                    }
-                } else if self.host_config.embedded_mode {
-                    if let Some(cb) = &mut self.on_scan_request {
-                        cb(PathBuf::new(), String::new(), false, false);
-                    }
+                if self.state.tree.is_some() {
+                    self.request_rescan_node(NodeId::ROOT);
+                } else {
+                    self.request_embedded_rescan();
                 }
             }
             ShortcutEffect::None | ShortcutEffect::Handled => {}
         }
+    }
+
+    fn request_embedded_rescan(&mut self) {
+        if self.host_config.embedded_mode {
+            if let Some(cb) = &mut self.on_scan_request {
+                cb(PathBuf::new(), String::new(), false, false);
+            }
+        }
+    }
+
+    fn request_rescan_node(&mut self, id: NodeId) {
+        let Some(tree) = &self.state.tree else {
+            return;
+        };
+        if self.state.collector.is_countdown_active()
+            || self.state.collector.is_blocked_by_in_flight(tree, id)
+        {
+            let msg = self.host_config.strings.rescan_busy_in_task().into_owned();
+            self.state.set_toast(ToastMessage::error(msg));
+            return;
+        }
+        let path = tree.full_path(id);
+        let label = tree.name(id).to_string();
+        let is_admin = tree.is_admin;
+        let generation_id = tree.generation_id();
+        if id == NodeId::ROOT {
+            if let Some(cb) = &mut self.on_scan_request {
+                cb(path, label, is_admin, false);
+            }
+            return;
+        }
+        if let Some(cb) = &mut self.on_subtree_rescan_request {
+            cb(generation_id, id, path, is_admin);
+        } else {
+            self.state.queue_subtree_rescan(path);
+        }
+    }
+
+    fn retry_failed_items(&mut self) {
+        let strings = Arc::clone(&self.host_config.strings);
+        let Some(report) = self.state.latest_failure_report().cloned() else {
+            return;
+        };
+        let paths: Vec<PathBuf> = report.failed_items.iter().map(|i| i.path.clone()).collect();
+        if paths.is_empty() {
+            return;
+        }
+        if let Some(cb) = self.on_retry_failed_items.as_mut() {
+            let count = paths.len();
+            match cb(report.operation.clone(), paths) {
+                Ok(_) => {
+                    self.state.clear_failure_history();
+                    self.state
+                        .set_toast(ToastMessage::info(strings.retry_failed_queued(count)));
+                }
+                Err(err) => {
+                    self.state
+                        .set_toast(ToastMessage::error(rich_error_message(&err)));
+                }
+            }
+            return;
+        }
+        if report.operation != "delete" {
+            let msg = strings.retry_failed_unavailable().into_owned();
+            self.state.set_toast(ToastMessage::error(msg));
+            return;
+        }
+        let items = self.state.retry_failed_items();
+        if items.is_empty() {
+            let msg = strings.retry_failed_unavailable().into_owned();
+            self.state.set_toast(ToastMessage::error(msg));
+            return;
+        }
+        let count = items.len();
+        let mode = self.delete_mode;
+        let policy = Arc::clone(&self.services.policy);
+        let trash = Arc::clone(&self.services.trash);
+        let task_id = self
+            .ensure_task_queue()
+            .enqueue_delete(items, mode, policy, trash);
+        self.lock_collector_for_task(task_id);
+        self.state.clear_failure_history();
+        self.task_queue_expanded = true;
+        self.state
+            .set_toast(ToastMessage::info(strings.retry_failed_queued(count)));
     }
 
     fn apply_chrome_actions(&mut self, actions: Vec<ChromeAction>) {
@@ -688,6 +1203,16 @@ impl TroyUiApp {
                     }
                 }
                 ChromeAction::DismissError => self.state.clear_error(),
+                ChromeAction::DismissErrorToast => self.state.dismiss_error_toast(),
+                ChromeAction::RetryFailedItems => self.retry_failed_items(),
+                ChromeAction::OpenLogsDir => {
+                    if let Some(cb) = &mut self.on_open_logs_dir {
+                        cb();
+                    }
+                }
+                ChromeAction::DismissFailureHistory => self.state.clear_failure_history(),
+                ChromeAction::DismissRecoveryBanner => self.crash_recovery_report = None,
+                ChromeAction::DismissStartupNotice => self.startup_notice = None,
             }
         }
     }
@@ -735,6 +1260,9 @@ impl TroyUiApp {
                     self.network_folder_dialog = Some(NetworkFolderDialogState::with_path(
                         self.last_network_folder.clone().unwrap_or_default(),
                     ));
+                }
+                OverviewAction::OpenRestoreDialog => {
+                    self.open_restore_dialog(None);
                 }
                 OverviewAction::RevealPath(path) => {
                     if let Err(err) = self.services.file_manager.reveal_in_file_manager(&path) {
@@ -854,16 +1382,7 @@ impl TroyUiApp {
                         }
                     }
                 }
-                SunburstAction::RescanFolder(id) => {
-                    if let Some(tree) = &self.state.tree {
-                        let path = tree.full_path(id);
-                        let label = tree.name(id).to_string();
-                        let is_admin = tree.is_admin;
-                        if let Some(cb) = &mut self.on_scan_request {
-                            cb(path, label, is_admin, false);
-                        }
-                    }
-                }
+                SunburstAction::RescanFolder(id) => self.request_rescan_node(id),
             }
         }
     }
@@ -918,16 +1437,7 @@ impl TroyUiApp {
                         }
                     }
                 }
-                SidebarAction::RescanFolder(id) => {
-                    if let Some(tree) = &self.state.tree {
-                        let path = tree.full_path(id);
-                        let label = tree.name(id).to_string();
-                        let is_admin = tree.is_admin;
-                        if let Some(cb) = &mut self.on_scan_request {
-                            cb(path, label, is_admin, false);
-                        }
-                    }
-                }
+                SidebarAction::RescanFolder(id) => self.request_rescan_node(id),
             }
         }
     }
@@ -951,6 +1461,7 @@ impl TroyUiApp {
         let Some(ref mgr) = self.task_queue else {
             return;
         };
+        let mut open_restore: Option<Option<RestoreSource>> = None;
         for act in actions {
             match act {
                 TaskQueueAction::Pause(id) => mgr.pause_task(id),
@@ -960,11 +1471,37 @@ impl TroyUiApp {
                 TaskQueueAction::Cancel(id) => mgr.cancel_task(id),
                 TaskQueueAction::RequestCancelAll => {
                     let paused_ids = mgr.pause_all_active();
-                    self.confirm_cancel_all_paused = Some(paused_ids);
+                    match &mut self.confirm_cancel_all_paused {
+                        Some(existing) => {
+                            for id in paused_ids {
+                                if !existing.contains(&id) {
+                                    existing.push(id);
+                                }
+                            }
+                        }
+                        None => self.confirm_cancel_all_paused = Some(paused_ids),
+                    }
                 }
                 TaskQueueAction::Dismiss(id) => mgr.dismiss_task(id),
                 TaskQueueAction::DismissCompleted => mgr.dismiss_completed(),
+                TaskQueueAction::RestoreFromTask(id) => {
+                    let source = mgr.snapshot().tasks.into_iter().find(|t| t.id == id).and_then(
+                        |t| match t.kind {
+                            troy_platform::TaskKindSummary::BackupCopy { target_path } => {
+                                Some(RestoreSource::CopyDirectory(target_path))
+                            }
+                            troy_platform::TaskKindSummary::BackupZip { target_path, .. } => {
+                                Some(RestoreSource::ZipArchive(target_path))
+                            }
+                            troy_platform::TaskKindSummary::Delete { .. } => None,
+                        },
+                    );
+                    open_restore = Some(source);
+                }
             }
+        }
+        if let Some(source) = open_restore {
+            self.open_restore_dialog(source);
         }
     }
 
@@ -977,6 +1514,33 @@ impl TroyUiApp {
                         self.state.clock.motion.set_rolling_bytes(
                             self.state.collector.summary().total_allocated_bytes as f64,
                         );
+                    }
+                }
+                CollectorAction::UnstagePath(path) => {
+                    if self.state.collector.unstage_path(&path) {
+                        self.state.clock.motion.set_rolling_bytes(
+                            self.state.collector.summary().total_allocated_bytes as f64,
+                        );
+                    }
+                }
+                CollectorAction::RetryFailedItems => {
+                    if self.state.latest_failure_report().is_some() {
+                        self.retry_failed_items();
+                    } else {
+                        let items = self.state.retry_failed_items();
+                        if !items.is_empty() {
+                            let count = items.len();
+                            let mode = self.delete_mode;
+                            let policy = Arc::clone(&self.services.policy);
+                            let trash = Arc::clone(&self.services.trash);
+                            let task_id = self
+                                .ensure_task_queue()
+                                .enqueue_delete(items, mode, policy, trash);
+                            self.lock_collector_for_task(task_id);
+                            self.task_queue_expanded = true;
+                            let msg = self.host_config.strings.retry_failed_queued(count);
+                            self.state.set_toast(ToastMessage::info(msg));
+                        }
                     }
                 }
                 CollectorAction::QuickPreview(id) => {
@@ -1070,6 +1634,20 @@ impl TroyUiApp {
             }
         }
     }
+}
+
+fn paint_modal_scrim(ctx: &Context, palette: &troy_model::ThemePalette) {
+    let rect = ctx.content_rect();
+    let area = egui::Area::new(egui::Id::unique("troy_modal_scrim"))
+        .order(egui::Order::Middle)
+        .fixed_pos(rect.min)
+        .interactable(false);
+    let layer = area.layer();
+    let shade = crate::theme::scale_alpha(crate::theme::to_color32(palette.canvas), 0.55);
+    area.show(ctx, |ui| {
+        ui.painter().rect_filled(rect, 0.0, shade);
+    });
+    ctx.memory_mut(|m| m.set_modal_layer(layer));
 }
 
 impl eframe::App for TroyUiApp {

@@ -1,6 +1,7 @@
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
+use troy_model::path_norm::{classify_windows_path_bytes, WindowsPathKind};
 use troy_model::CollectorRejectReason;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -38,7 +39,18 @@ pub fn check_protected_path(
 }
 
 fn is_protected_windows(raw: &str, user_home: Option<&Path>) -> bool {
-    let norm = normalize_windows_path(raw);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+
+    match classify_windows_path_bytes(trimmed) {
+        WindowsPathKind::BlockedDeviceNamespace { .. }
+        | WindowsPathKind::MalformedExtendedEmpty => return true,
+        _ => {}
+    }
+
+    let norm = normalize_windows_path(trimmed);
     if norm.is_empty() {
         return true;
     }
@@ -150,22 +162,28 @@ fn is_windows_drive_root(norm: &str) -> bool {
 
 #[must_use]
 pub fn normalize_windows_path(raw: &str) -> String {
-    let mut s = raw.trim().replace('/', "\\");
-    let mut is_unc = false;
-    if let Some(rest) = s.strip_prefix("\\\\?\\") {
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("unc\\") {
-            s = format!("\\\\{}", &rest[4..]);
-            is_unc = true;
-        } else {
-            s = rest.to_string();
-        }
-    } else if let Some(rest) = s.strip_prefix("\\\\.\\") {
-        s = rest.to_string();
-    } else if s.starts_with("\\\\") {
-        is_unc = true;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
     }
 
-    let lowered = s.to_ascii_lowercase();
+    let (body, is_unc) = match classify_windows_path_bytes(trimmed) {
+        WindowsPathKind::ExtendedUnc {
+            server_and_share_tail,
+        }
+        | WindowsPathKind::StandardUnc {
+            server_and_share_tail,
+        } => (server_and_share_tail.replace('/', "\\"), true),
+        WindowsPathKind::ExtendedDrive { path_tail, .. } => (path_tail.replace('/', "\\"), false),
+        WindowsPathKind::ExtendedVolumeGuid { guid_and_tail } => {
+            (guid_and_tail.replace('/', "\\"), false)
+        }
+        WindowsPathKind::StandardLocalOrRelative { raw } => (raw.replace('/', "\\"), false),
+        WindowsPathKind::BlockedDeviceNamespace { .. }
+        | WindowsPathKind::MalformedExtendedEmpty => return String::new(),
+    };
+
+    let lowered = body.to_lowercase();
     if lowered.is_empty() {
         return String::new();
     }
@@ -221,7 +239,7 @@ pub fn normalize_windows_path(raw: &str) -> String {
 
 #[must_use]
 pub fn normalize_linux_path(raw: &str) -> String {
-    let trimmed = raw.trim().replace('\\', "/");
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
@@ -242,6 +260,191 @@ pub fn normalize_linux_path(raw: &str) -> String {
     } else {
         format!("/{}", stack.join("/"))
     }
+}
+
+fn canonicalize_or_resolve_parent(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(canon);
+    }
+
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = path;
+    while let Some(name) = cursor.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut resolved = canon_parent;
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return Some(resolved);
+        }
+        cursor = parent;
+    }
+
+    if path.is_relative() {
+        if let Ok(cwd) = std::env::current_dir() {
+            let mut combined = cwd;
+            for comp in path.components() {
+                match comp {
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        combined.pop();
+                    }
+                    Component::Normal(seg) => combined.push(seg),
+                    _ => {}
+                }
+            }
+            return Some(combined);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn expand_windows_long_path(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut buf = vec![0u16; 512];
+    let len = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if len == 0 {
+        return None;
+    }
+    let final_len = if (len as usize) >= buf.len() {
+        buf.resize(len as usize + 1, 0);
+        unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) }
+    } else {
+        len
+    };
+    if final_len == 0 || (final_len as usize) >= buf.len() {
+        return None;
+    }
+    Some(PathBuf::from(std::ffi::OsString::from_wide(
+        &buf[..final_len as usize],
+    )))
+}
+
+#[cfg(windows)]
+fn resolve_user_home_from_env(
+    userprofile: Option<std::ffi::OsString>,
+    homedrive: Option<std::ffi::OsString>,
+    homepath: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(p) = userprofile.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    if let (Some(drive), Some(path)) = (homedrive, homepath) {
+        if !drive.is_empty() && !path.is_empty() {
+            let mut combined = drive;
+            combined.push(path);
+            return Some(PathBuf::from(combined));
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn resolve_system_user_home() -> Option<PathBuf> {
+    resolve_user_home_from_env(
+        std::env::var_os("USERPROFILE"),
+        std::env::var_os("HOMEDRIVE"),
+        std::env::var_os("HOMEPATH"),
+    )
+    .or_else(resolve_windows_known_folder_profile)
+}
+
+#[cfg(windows)]
+fn resolve_windows_known_folder_profile() -> Option<PathBuf> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStringExt;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const FOLDERID_PROFILE: Guid = Guid {
+        data1: 0x5E6C_858F,
+        data2: 0x0E22,
+        data3: 0x4760,
+        data4: [0x9A, 0xFE, 0xEA, 0x33, 0x17, 0xB6, 0x71, 0x73],
+    };
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const Guid,
+            dw_flags: u32,
+            h_token: *mut c_void,
+            ppsz_path: *mut *mut u16,
+        ) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    let mut raw_ptr: *mut u16 = std::ptr::null_mut();
+    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_PROFILE, 0, std::ptr::null_mut(), &mut raw_ptr) };
+    if hr < 0 || raw_ptr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    while unsafe { *raw_ptr.add(len) } != 0 {
+        len += 1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(raw_ptr, len) };
+    let path = PathBuf::from(std::ffi::OsString::from_wide(slice));
+    unsafe { CoTaskMemFree(raw_ptr.cast()) };
+    if path.as_os_str().is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+#[cfg(not(windows))]
+fn resolve_system_user_home() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    #[cfg(unix)]
+    {
+        let uid = rustix::process::geteuid().as_raw();
+        if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
+            let uid_str = uid.to_string();
+            for line in passwd.lines() {
+                let mut fields = line.split(':');
+                let _user = fields.next();
+                let _pw = fields.next();
+                let f_uid = fields.next();
+                let _gid = fields.next();
+                let _gecos = fields.next();
+                let f_home = fields.next();
+                if f_uid == Some(uid_str.as_str()) {
+                    if let Some(home) = f_home.filter(|h| !h.is_empty()) {
+                        return Some(PathBuf::from(home));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 pub trait SystemPathsPolicy: Send + Sync {
@@ -267,10 +470,7 @@ impl OsSystemPathsPolicy {
     #[must_use]
     pub fn current() -> Self {
         let os = TargetOs::current();
-        let user_home = match os {
-            TargetOs::Windows => std::env::var_os("USERPROFILE").map(PathBuf::from),
-            TargetOs::Linux => std::env::var_os("HOME").map(PathBuf::from),
-        };
+        let user_home = resolve_system_user_home();
         Self { os, user_home }
     }
 
@@ -287,7 +487,20 @@ impl OsSystemPathsPolicy {
 
 impl SystemPathsPolicy for OsSystemPathsPolicy {
     fn check(&self, path: &Path) -> Result<(), CollectorRejectReason> {
-        check_protected_path(path, self.os, self.user_home.as_deref())
+        check_protected_path(path, self.os, self.user_home.as_deref())?;
+
+        if self.os == TargetOs::current() {
+            #[cfg(windows)]
+            if let Some(long_path) = expand_windows_long_path(path) {
+                check_protected_path(&long_path, self.os, self.user_home.as_deref())?;
+            }
+
+            if let Some(resolved) = canonicalize_or_resolve_parent(path) {
+                check_protected_path(&resolved, self.os, self.user_home.as_deref())?;
+            }
+        }
+
+        Ok(())
     }
 }
 

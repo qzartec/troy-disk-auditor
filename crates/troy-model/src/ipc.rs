@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::diagnostics::RichErrorCode;
 use crate::disk::HiddenSpaceBreakdown;
 use crate::tree::NodeFlags;
 
@@ -29,6 +30,61 @@ pub enum ScanErrorKind {
     Protocol,
     PermissionRequired,
     InvalidPath,
+    DeviceDisconnected,
+    HelperDisconnected,
+    CapacityCapReached,
+    TransientNetwork,
+    Timeout,
+}
+
+impl ScanErrorKind {
+    #[must_use]
+    pub const fn from_rich_code(code: RichErrorCode) -> Self {
+        match code {
+            RichErrorCode::AccessDenied => Self::AccessDenied,
+            RichErrorCode::ElevationRequiredOrCancelled => Self::PermissionRequired,
+            RichErrorCode::ResourceNotFound => Self::NotFound,
+            RichErrorCode::CancelledByUser => Self::Cancelled,
+            RichErrorCode::IpcProtocolFrameViolation => Self::Protocol,
+            RichErrorCode::InvalidPathSyntax
+            | RichErrorCode::DeviceNamespaceBlocked
+            | RichErrorCode::ProtectedSystemPath => Self::InvalidPath,
+            RichErrorCode::DevicePhysicallyDisconnected => Self::DeviceDisconnected,
+            RichErrorCode::HelperUnexpectedDisconnect => Self::HelperDisconnected,
+            RichErrorCode::CapacitySoftCapReached => Self::CapacityCapReached,
+            RichErrorCode::TransientNetworkFailure | RichErrorCode::CloudRateLimited => {
+                Self::TransientNetwork
+            }
+            RichErrorCode::HostUnreachableTimeout => Self::Timeout,
+            _ => Self::Io,
+        }
+    }
+
+    #[must_use]
+    pub const fn to_rich_code(self) -> RichErrorCode {
+        match self {
+            Self::AccessDenied => RichErrorCode::AccessDenied,
+            Self::NotFound => RichErrorCode::ResourceNotFound,
+            Self::Io => RichErrorCode::UnclassifiedIo,
+            Self::Cancelled => RichErrorCode::CancelledByUser,
+            Self::Protocol => RichErrorCode::IpcProtocolFrameViolation,
+            Self::PermissionRequired => RichErrorCode::ElevationRequiredOrCancelled,
+            Self::InvalidPath => RichErrorCode::InvalidPathSyntax,
+            Self::DeviceDisconnected => RichErrorCode::DevicePhysicallyDisconnected,
+            Self::HelperDisconnected => RichErrorCode::HelperUnexpectedDisconnect,
+            Self::CapacityCapReached => RichErrorCode::CapacitySoftCapReached,
+            Self::TransientNetwork => RichErrorCode::TransientNetworkFailure,
+            Self::Timeout => RichErrorCode::HostUnreachableTimeout,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct VolumeStatsPayload {
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub available_bytes: u64,
+    pub purgeable_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

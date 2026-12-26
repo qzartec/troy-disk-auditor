@@ -44,11 +44,13 @@ impl HiddenSpaceBreakdown {
         other_volumes_bytes: u64,
     ) -> Self {
         let total_hidden = volume_used_bytes.saturating_sub(scanned_unique_bytes);
-        let accounted = purgeable_bytes.saturating_add(other_volumes_bytes);
-        let still_hidden_bytes = total_hidden.saturating_sub(accounted);
+        let clamped_purgeable = purgeable_bytes.min(total_hidden);
+        let remaining_after_purgeable = total_hidden.saturating_sub(clamped_purgeable);
+        let clamped_other = other_volumes_bytes.min(remaining_after_purgeable);
+        let still_hidden_bytes = remaining_after_purgeable.saturating_sub(clamped_other);
         Self {
-            purgeable_bytes,
-            other_volumes_bytes,
+            purgeable_bytes: clamped_purgeable,
+            other_volumes_bytes: clamped_other,
             still_hidden_bytes,
         }
     }
@@ -85,6 +87,11 @@ pub struct DiskInfo {
 
 impl DiskInfo {
     #[must_use]
+    pub const fn has_known_capacity(&self) -> bool {
+        self.total_bytes > 0
+    }
+
+    #[must_use]
     pub fn usage_ratio(&self) -> f64 {
         if self.total_bytes == 0 {
             return 0.0;
@@ -111,12 +118,12 @@ impl DiskInfo {
     }
 
     #[must_use]
-    pub fn gauge_level(&self) -> GaugeLevel {
+    pub fn try_gauge_level(&self) -> Option<GaugeLevel> {
         if self.total_bytes == 0 {
-            return GaugeLevel::Green;
+            return None;
         }
         let free_pct = (self.effective_available_bytes() as f64 / self.total_bytes as f64) * 100.0;
-        if free_pct >= 50.0 {
+        let level = if free_pct >= 50.0 {
             GaugeLevel::Green
         } else if free_pct >= 30.0 {
             GaugeLevel::Yellow
@@ -124,7 +131,13 @@ impl DiskInfo {
             GaugeLevel::Orange
         } else {
             GaugeLevel::Red
-        }
+        };
+        Some(level)
+    }
+
+    #[must_use]
+    pub fn gauge_level(&self) -> GaugeLevel {
+        self.try_gauge_level().unwrap_or(GaugeLevel::Green)
     }
 }
 

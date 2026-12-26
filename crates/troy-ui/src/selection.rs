@@ -13,7 +13,7 @@ pub(crate) fn available(
     if state.collector.is_countdown_active() || id == NodeId::ROOT {
         return false;
     }
-    if state.collector.covering_in_flight_node(tree, id).is_some() {
+    if state.collector.is_blocked_by_in_flight(tree, id) {
         return false;
     }
     if let Some(owner) = state.collector.covering_node(tree, id) {
@@ -53,3 +53,5 @@ pub(crate) fn range(
 pub(crate) fn modified(ui: &egui::Ui) -> bool {
     ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command)
 }
+
+

@@ -62,67 +62,163 @@ impl SpringParams {
 
     #[must_use]
     pub fn damping_ratio(self) -> f32 {
-        let omega = self.stiffness.max(1e-6).sqrt();
-        self.damping / (2.0 * omega)
+        let stiffness = if self.stiffness.is_finite() {
+            self.stiffness.max(1e-6)
+        } else {
+            1.0
+        };
+        let damping = if self.damping.is_finite() {
+            self.damping.max(0.0)
+        } else {
+            0.0
+        };
+        let omega = stiffness.sqrt();
+        damping / (2.0 * omega)
     }
 
     #[must_use]
     pub fn for_eco(self) -> Self {
-        let omega = (self.stiffness * 1.8).sqrt();
+        let base_stiffness = if self.stiffness.is_finite() && self.stiffness > 0.0 {
+            self.stiffness.clamp(1e-4, 1e6)
+        } else {
+            1.0
+        };
+        let base_epsilon = if self.epsilon.is_finite() && self.epsilon > 0.0 {
+            self.epsilon.max(1e-6)
+        } else {
+            0.001
+        };
+        let omega = (base_stiffness * 1.8).sqrt();
         Self {
             stiffness: omega * omega,
             damping: 2.0 * omega,
-            epsilon: self.epsilon * 2.0,
+            epsilon: base_epsilon * 2.0,
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct SpringState {
-    pub value: f32,
-    pub target: f32,
-    pub velocity: f32,
+    pub value: f64,
+    pub target: f64,
+    pub velocity: f64,
 }
 
 impl SpringState {
     #[must_use]
-    pub const fn new(initial: f32) -> Self {
+    pub const fn new(initial: f64) -> Self {
+        let safe = if initial.is_finite() { initial } else { 0.0 };
         Self {
-            value: initial,
-            target: initial,
+            value: safe,
+            target: safe,
             velocity: 0.0,
         }
     }
 
-    pub fn set_target(&mut self, target: f32) {
+    #[must_use]
+    pub const fn value_f32(&self) -> f32 {
+        self.value as f32
+    }
+
+    #[must_use]
+    pub const fn target_f32(&self) -> f32 {
+        self.target as f32
+    }
+
+    #[must_use]
+    pub const fn velocity_f32(&self) -> f32 {
+        self.velocity as f32
+    }
+
+    pub fn set_target(&mut self, target: f64) {
+        if !target.is_finite() {
+            return;
+        }
         self.target = target;
     }
 
     pub fn snap_to_target(&mut self) {
+        if !self.target.is_finite() {
+            self.target = if self.value.is_finite() {
+                self.value
+            } else {
+                0.0
+            };
+        }
         self.value = self.target;
         self.velocity = 0.0;
     }
 
     #[must_use]
-    pub fn is_settled(&self, epsilon: f32) -> bool {
-        self.velocity.abs() < epsilon && (self.target - self.value).abs() < epsilon
+    pub fn effective_epsilon(&self, epsilon: f64) -> f64 {
+        let base = if epsilon.is_finite() {
+            epsilon.max(1e-7)
+        } else {
+            1e-7
+        };
+        let value_mag = if self.value.is_finite() {
+            self.value.abs()
+        } else {
+            0.0
+        };
+        let target_mag = if self.target.is_finite() {
+            self.target.abs()
+        } else {
+            0.0
+        };
+        let scale = target_mag.max(value_mag).max(1.0);
+        base.max(scale * f64::EPSILON * 16.0)
+    }
+
+    #[must_use]
+    pub fn is_settled(&self, epsilon: f64) -> bool {
+        if !self.value.is_finite() || !self.target.is_finite() || !self.velocity.is_finite() {
+            return true;
+        }
+        let eff_eps = self.effective_epsilon(epsilon);
+        self.velocity.abs() < eff_eps && (self.target - self.value).abs() < eff_eps
     }
 
     pub fn step(&mut self, dt_sec: f32, params: SpringParams) -> bool {
-        let eps = params.epsilon.max(1e-6);
-        if !dt_sec.is_finite() || dt_sec <= 0.0 {
-            return !self.is_settled(eps);
-        }
-        if self.is_settled(eps) {
+        if !self.value.is_finite() || !self.target.is_finite() || !self.velocity.is_finite() {
+            if !self.target.is_finite() {
+                self.target = 0.0;
+            }
             self.snap_to_target();
             return false;
         }
 
-        let dt = dt_sec.min(0.5);
+        let base_eps = if params.epsilon.is_finite() {
+            f64::from(params.epsilon).max(1e-7)
+        } else {
+            1e-7
+        };
+        let eff_eps = self.effective_epsilon(base_eps);
+
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return !self.is_settled(eff_eps);
+        }
+        if self.is_settled(eff_eps) {
+            self.snap_to_target();
+            return false;
+        }
+
+        let dt = f64::from(dt_sec.min(0.5));
+        let prev_value = self.value;
         let x0 = self.value - self.target;
         let v0 = self.velocity;
-        let omega = params.stiffness.max(1e-4).sqrt();
-        let zeta = params.damping.max(0.0) / (2.0 * omega);
+        let stiffness = if params.stiffness.is_finite() {
+            f64::from(params.stiffness).max(1e-4)
+        } else {
+            1.0
+        };
+        let damping = if params.damping.is_finite() {
+            f64::from(params.damping).max(0.0)
+        } else {
+            0.0
+        };
+        let omega = stiffness.sqrt();
+        let zeta = damping / (2.0 * omega);
 
         let (x_next, v_next) = if zeta < 1.0 - 1e-4 {
             let omega_d = omega * (1.0 - zeta * zeta).sqrt();
@@ -163,7 +259,7 @@ impl SpringState {
         self.value = self.target + x_next;
         self.velocity = v_next;
 
-        if self.is_settled(eps) {
+        if self.value == prev_value || self.is_settled(eff_eps) {
             self.snap_to_target();
             false
         } else {

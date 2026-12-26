@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use troy_model::{DiskInfo, DriveMediaType, SourceKind};
@@ -93,7 +94,15 @@ pub fn is_real_filesystem(fs_type: &str) -> bool {
             | "autofs"
             | "rpc_pipefs"
             | "efivarfs"
+            | "squashfs"
+            | "overlay"
     )
+}
+
+#[must_use]
+pub fn is_network_or_fuse_filesystem(fs_type: &str) -> bool {
+    matches!(fs_type, "nfs" | "nfs4" | "cifs" | "smb3" | "sshfs")
+        || fs_type.starts_with("fuse.")
 }
 
 #[must_use]
@@ -120,7 +129,47 @@ pub fn parse_mountinfo(contents: &str) -> Vec<MountEntry> {
             source,
         });
     }
+    deduplicate_btrfs_mounts(entries)
+}
+
+#[must_use]
+pub fn deduplicate_btrfs_mounts(entries: Vec<MountEntry>) -> Vec<MountEntry> {
+    let mut best_btrfs_index: HashMap<String, usize> = HashMap::new();
+    let mut keep = vec![true; entries.len()];
+
+    for (idx, entry) in entries.iter().enumerate() {
+        if entry.filesystem != "btrfs" {
+            continue;
+        }
+        if let Some(&prev_idx) = best_btrfs_index.get(&entry.source) {
+            let prev_len = entries[prev_idx].mount_point.as_os_str().len();
+            let cur_len = entry.mount_point.as_os_str().len();
+            if cur_len < prev_len {
+                keep[prev_idx] = false;
+                best_btrfs_index.insert(entry.source.clone(), idx);
+            } else {
+                keep[idx] = false;
+            }
+        } else {
+            best_btrfs_index.insert(entry.source.clone(), idx);
+        }
+    }
+
     entries
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, e)| keep[i].then_some(e))
+        .collect()
+}
+
+#[must_use]
+pub fn resolve_windows_system_drive_prefix(env_value: Option<&str>) -> String {
+    let trimmed = env_value.map(str::trim).unwrap_or("");
+    if trimmed.len() >= 2 && trimmed.as_bytes()[0].is_ascii_alphabetic() && trimmed.as_bytes()[1] == b':' {
+        trimmed[..2].to_ascii_lowercase()
+    } else {
+        "c:".to_string()
+    }
 }
 
 #[must_use]
@@ -135,7 +184,33 @@ pub fn build_disk_info(
     is_system: bool,
     is_removable: bool,
 ) -> DiskInfo {
-    let used_bytes = total_bytes.saturating_sub(available_bytes);
+    build_disk_info_with_total_free(
+        mount_path,
+        label,
+        filesystem,
+        total_bytes,
+        available_bytes,
+        available_bytes,
+        media_type,
+        is_system,
+        is_removable,
+    )
+}
+
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn build_disk_info_with_total_free(
+    mount_path: PathBuf,
+    label: String,
+    filesystem: String,
+    total_bytes: u64,
+    total_free_bytes: u64,
+    available_bytes: u64,
+    media_type: DriveMediaType,
+    is_system: bool,
+    is_removable: bool,
+) -> DiskInfo {
+    let used_bytes = total_bytes.saturating_sub(total_free_bytes);
     let id = mount_path.to_string_lossy().into_owned();
     let name = if label.trim().is_empty() {
         id.clone()
@@ -193,11 +268,11 @@ fn os_list_volumes() -> Vec<DiskInfo> {
     if len == 0 {
         return Vec::new();
     }
-    let roots = parse_drive_strings_utf16(&buf);
+    let valid_len = (len as usize).min(buf.len());
+    let roots = parse_drive_strings_utf16(&buf[..valid_len]);
     let probe = OsDeviceProbe;
-    let sys_drive = std::env::var("SystemDrive")
-        .unwrap_or_else(|_| "C:".to_string())
-        .to_ascii_lowercase();
+    let sys_drive_env = std::env::var("SystemDrive").ok();
+    let sys_drive = resolve_windows_system_drive_prefix(sys_drive_env.as_deref());
 
     let mut out = Vec::new();
     for root in roots {
@@ -249,11 +324,12 @@ fn os_list_volumes() -> Vec<DiskInfo> {
         let root_lower = root.to_string_lossy().to_ascii_lowercase();
         let is_system = root_lower.starts_with(&sys_drive);
 
-        out.push(build_disk_info(
+        out.push(build_disk_info_with_total_free(
             root,
             label,
             filesystem,
             total,
+            total_free,
             free_avail,
             media_type,
             is_system,
@@ -270,6 +346,31 @@ fn utf16_nul_to_string(buf: &[u16]) -> String {
 }
 
 #[cfg(not(windows))]
+fn statvfs_with_timeout(
+    mount_point: &std::path::Path,
+    timeout: std::time::Duration,
+) -> Option<(u64, u64, u64)> {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let path = mount_point.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("troy-statvfs".to_string())
+        .spawn(move || {
+            if let Ok(st) = rustix::fs::statvfs(&path) {
+                let frsize = if st.f_frsize > 0 {
+                    st.f_frsize
+                } else {
+                    st.f_bsize
+                };
+                let total = st.f_blocks.saturating_mul(frsize);
+                let total_free = st.f_bfree.saturating_mul(frsize);
+                let available = st.f_bavail.saturating_mul(frsize);
+                let _ = tx.send((total, total_free, available));
+            }
+        });
+    rx.recv_timeout(timeout).ok()
+}
+
+#[cfg(not(windows))]
 fn os_list_volumes() -> Vec<DiskInfo> {
     use rustix::fs::statvfs;
     use troy_scanner::{DeviceProbe, OsDeviceProbe};
@@ -280,26 +381,36 @@ fn os_list_volumes() -> Vec<DiskInfo> {
     let probe = OsDeviceProbe;
     let mut out = Vec::new();
     for entry in parse_mountinfo(&contents) {
-        let Ok(st) = statvfs(&entry.mount_point) else {
+        let stats = if is_network_or_fuse_filesystem(&entry.filesystem) {
+            statvfs_with_timeout(&entry.mount_point, std::time::Duration::from_millis(500))
+        } else {
+            statvfs(&entry.mount_point).ok().map(|st| {
+                let frsize = if st.f_frsize > 0 {
+                    st.f_frsize
+                } else {
+                    st.f_bsize
+                };
+                (
+                    st.f_blocks.saturating_mul(frsize),
+                    st.f_bfree.saturating_mul(frsize),
+                    st.f_bavail.saturating_mul(frsize),
+                )
+            })
+        };
+        let Some((total, total_free, available)) = stats else {
             continue;
         };
-        let frsize = if st.f_frsize > 0 {
-            st.f_frsize
-        } else {
-            st.f_bsize
-        };
-        let total = st.f_blocks.saturating_mul(frsize);
-        let available = st.f_bavail.saturating_mul(frsize);
         if total == 0 {
             continue;
         }
         let is_system = entry.mount_point == std::path::Path::new("/");
         let media_type = probe.probe_media_type(&entry.mount_point);
-        out.push(build_disk_info(
+        out.push(build_disk_info_with_total_free(
             entry.mount_point,
             String::new(),
             entry.filesystem,
             total,
+            total_free,
             available,
             media_type,
             is_system,

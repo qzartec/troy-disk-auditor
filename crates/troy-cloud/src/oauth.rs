@@ -1,14 +1,43 @@
-use crate::traits::{CloudError, CloudProviderKind};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use troy_model::sha256_bytes;
+
+use crate::secret_store::{constant_time_str_eq, ZeroizingString};
+use crate::traits::{CloudCancellationToken, CloudError, CloudHttpClient, CloudProviderKind};
+
+const MIN_LOOPBACK_STATE_LEN: usize = 16;
+const LOOPBACK_POLL_QUANTUM_MS: u64 = 20;
+const LOOPBACK_READ_TIMEOUT_SECS: u64 = 5;
+const LOOPBACK_MAX_REQUEST_BYTES: usize = 8192;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PkceChallenge {
-    pub verifier: String,
+    pub verifier: ZeroizingString,
     pub challenge: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuthTokenResponse {
+    pub access_token: ZeroizingString,
+    pub refresh_token: Option<ZeroizingString>,
+    pub expires_in_secs: Option<u64>,
+    pub token_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawOAuthTokenResponse {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_in: Option<u64>,
+    token_type: Option<String>,
 }
 
 #[must_use]
 pub fn generate_pkce_from_bytes(random_bytes: &[u8; 32]) -> PkceChallenge {
-    let verifier = base64url_encode(random_bytes);
+    let verifier = ZeroizingString::new(base64url_encode(random_bytes));
     let digest = sha256(verifier.as_bytes());
     let challenge = base64url_encode(&digest);
     PkceChallenge {
@@ -26,7 +55,7 @@ pub fn build_authorize_url(
     pkce: &PkceChallenge,
 ) -> String {
     let scope = provider.default_scopes().join(" ");
-    let mut url = String::with_capacity(256);
+    let mut url = String::with_capacity(288);
     url.push_str(provider.oauth_auth_endpoint());
     url.push_str("?response_type=code");
     url.push_str("&client_id=");
@@ -40,13 +69,38 @@ pub fn build_authorize_url(
     url.push_str("&code_challenge=");
     push_percent_encoded(&mut url, &pkce.challenge);
     url.push_str("&code_challenge_method=S256");
+    match provider {
+        CloudProviderKind::GoogleDrive => {
+            url.push_str("&access_type=offline&prompt=consent");
+        }
+        CloudProviderKind::Dropbox => {
+            url.push_str("&token_access_type=offline");
+        }
+        CloudProviderKind::OneDrive | CloudProviderKind::Box => {}
+    }
     url
 }
 
 pub fn parse_callback_query(url_query: &str, expected_state: &str) -> Result<String, CloudError> {
-    let query = match url_query.split_once('?') {
+    if expected_state.is_empty() {
+        return Err(CloudError::SecurityViolation(
+            "expected OAuth state must not be empty".to_string(),
+        ));
+    }
+
+    let trimmed = url_query.trim();
+    let without_method = trimmed
+        .strip_prefix("GET ")
+        .or_else(|| trimmed.strip_prefix("POST "))
+        .unwrap_or(trimmed);
+    let request_target = without_method
+        .split_whitespace()
+        .next()
+        .unwrap_or(without_method);
+
+    let query = match request_target.split_once('?') {
         Some((_, after)) => after,
-        None => url_query,
+        None => request_target,
     };
     let query = query.split('#').next().unwrap_or(query);
 
@@ -83,15 +137,16 @@ pub fn parse_callback_query(url_query: &str, expected_state: &str) -> Result<Str
     }
 
     match state {
-        Some(actual) if actual == expected_state => {}
+        Some(actual) if constant_time_str_eq(&actual, expected_state) => {}
         Some(_) => {
-            return Err(CloudError::Api {
-                status: 400,
-                message: "OAuth state mismatch".to_string(),
-            });
+            return Err(CloudError::SecurityViolation(
+                "OAuth CSRF state mismatch".to_string(),
+            ));
         }
         None => {
-            return Err(CloudError::Parse("missing OAuth state parameter".to_string()));
+            return Err(CloudError::Parse(
+                "missing OAuth state parameter".to_string(),
+            ));
         }
     }
 
@@ -99,6 +154,176 @@ pub fn parse_callback_query(url_query: &str, expected_state: &str) -> Result<Str
         Some(c) if !c.is_empty() => Ok(c),
         _ => Err(CloudError::Parse("missing OAuth code parameter".to_string())),
     }
+}
+
+pub struct LoopbackOAuthListener {
+    listener: TcpListener,
+    port: u16,
+}
+
+impl LoopbackOAuthListener {
+    pub fn bind() -> Result<Self, CloudError> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| CloudError::Network(format!("failed to bind OAuth loopback: {e}")))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| CloudError::Network(format!("failed to read loopback port: {e}")))?
+            .port();
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| CloudError::Network(format!("failed to configure loopback listener: {e}")))?;
+        Ok(Self { listener, port })
+    }
+
+    #[must_use]
+    pub const fn port(&self) -> u16 {
+        self.port
+    }
+
+    #[must_use]
+    pub fn redirect_uri(&self) -> String {
+        format!("http://127.0.0.1:{}/callback", self.port)
+    }
+
+    pub fn wait_for_code(
+        &self,
+        expected_state: &str,
+        timeout: Duration,
+        cancel: &CloudCancellationToken,
+    ) -> Result<String, CloudError> {
+        if expected_state.len() < MIN_LOOPBACK_STATE_LEN {
+            return Err(CloudError::SecurityViolation(format!(
+                "OAuth state must be at least {MIN_LOOPBACK_STATE_LEN} characters"
+            )));
+        }
+
+        let started = Instant::now();
+        let mut stream = loop {
+            if cancel.is_cancelled() {
+                return Err(CloudError::Cancelled);
+            }
+            if started.elapsed() >= timeout {
+                return Err(CloudError::Network(
+                    "OAuth loopback callback timed out".to_string(),
+                ));
+            }
+            match self.listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    let remaining = timeout.saturating_sub(started.elapsed());
+                    let step = remaining.min(Duration::from_millis(LOOPBACK_POLL_QUANTUM_MS));
+                    if !step.is_zero() {
+                        std::thread::sleep(step);
+                    }
+                }
+                Err(e) => {
+                    return Err(CloudError::Network(format!(
+                        "OAuth loopback accept failed: {e}"
+                    )));
+                }
+            }
+        };
+
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(LOOPBACK_READ_TIMEOUT_SECS)));
+
+        let mut buf = [0u8; LOOPBACK_MAX_REQUEST_BYTES];
+        let n = stream
+            .read(&mut buf)
+            .map_err(|e| CloudError::Network(format!("OAuth loopback read failed: {e}")))?;
+        let raw_req = String::from_utf8_lossy(&buf[..n]);
+        let request_line = raw_req.lines().next().unwrap_or_default();
+
+        let result = parse_callback_query(request_line, expected_state);
+        let (status_line, body) = match &result {
+            Ok(_) => (
+                "HTTP/1.1 200 OK",
+                "<html><body><h3>Authorization complete. You may close this window.</h3></body></html>",
+            ),
+            Err(_) => (
+                "HTTP/1.1 400 Bad Request",
+                "<html><body><h3>Authorization failed. Return to Troy Disk Auditor.</h3></body></html>",
+            ),
+        };
+        let response = format!(
+            "{status_line}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+        result
+    }
+}
+
+pub fn exchange_authorization_code<C: CloudHttpClient + ?Sized>(
+    client: &C,
+    token_endpoint: &str,
+    client_id: &str,
+    code: &str,
+    redirect_uri: &str,
+    pkce_verifier: &ZeroizingString,
+) -> Result<OAuthTokenResponse, CloudError> {
+    let mut form = String::with_capacity(256);
+    form.push_str("grant_type=authorization_code&client_id=");
+    push_percent_encoded(&mut form, client_id);
+    form.push_str("&code=");
+    push_percent_encoded(&mut form, code);
+    form.push_str("&redirect_uri=");
+    push_percent_encoded(&mut form, redirect_uri);
+    form.push_str("&code_verifier=");
+    push_percent_encoded(&mut form, pkce_verifier.as_str());
+
+    let resp = client.post_form(token_endpoint, &[], &form)?;
+    parse_token_response(&resp.body, resp.status)
+}
+
+pub fn refresh_access_token<C: CloudHttpClient + ?Sized>(
+    client: &C,
+    token_endpoint: &str,
+    client_id: &str,
+    refresh_token: &ZeroizingString,
+) -> Result<OAuthTokenResponse, CloudError> {
+    let mut form = String::with_capacity(192);
+    form.push_str("grant_type=refresh_token&client_id=");
+    push_percent_encoded(&mut form, client_id);
+    form.push_str("&refresh_token=");
+    push_percent_encoded(&mut form, refresh_token.as_str());
+
+    let resp = client.post_form(token_endpoint, &[], &form)?;
+    parse_token_response(&resp.body, resp.status)
+}
+
+fn parse_token_response(body: &str, status: u16) -> Result<OAuthTokenResponse, CloudError> {
+    if !(200..=299).contains(&status) {
+        if status == 400 || status == 401 {
+            return Err(CloudError::AuthExpiredOrRevoked(format!(
+                "token endpoint rejected request with HTTP {status}"
+            )));
+        }
+        return Err(CloudError::Api {
+            status,
+            message: crate::traits::truncate_sanitized_detail(
+                body,
+                crate::traits::MAX_ERROR_DETAIL_CHARS,
+            ),
+        });
+    }
+    let parsed: RawOAuthTokenResponse = serde_json::from_str(body)
+        .map_err(|e| CloudError::Parse(format!("oauth token response: {e}")))?;
+    if parsed.access_token.is_empty() {
+        return Err(CloudError::Parse(
+            "oauth token response missing access_token".to_string(),
+        ));
+    }
+    Ok(OAuthTokenResponse {
+        access_token: ZeroizingString::new(parsed.access_token),
+        refresh_token: parsed
+            .refresh_token
+            .filter(|t| !t.is_empty())
+            .map(ZeroizingString::new),
+        expires_in_secs: parsed.expires_in,
+        token_type: parsed.token_type,
+    })
 }
 
 #[must_use]
@@ -133,91 +358,7 @@ pub fn base64url_encode(input: &[u8]) -> String {
 
 #[must_use]
 pub fn sha256(data: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1,
-        0x923f_82a4, 0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3,
-        0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786,
-        0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
-        0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7, 0xc6e0_0bf3, 0xd5a7_9147,
-        0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13,
-        0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
-        0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
-        0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a,
-        0x5b9c_ca4f, 0x682e_6ff3, 0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208,
-        0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
-    ];
-
-    let mut h: [u32; 8] = [
-        0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
-        0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
-    ];
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(data.len() + 9 + (64 - (data.len() + 9) % 64) % 64);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0x00);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    let mut w = [0u32; 64];
-    for block in padded.as_chunks::<64>().0 {
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-
-    let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
+    sha256_bytes(data)
 }
 
 pub(crate) fn push_percent_encoded(out: &mut String, input: &str) {

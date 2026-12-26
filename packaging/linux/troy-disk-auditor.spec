@@ -28,10 +28,12 @@ Recommends:     xdg-desktop-portal
 %description
 Troy Disk Auditor is a fast, open-source native Rust disk space analyzer
 featuring parallel SSD/NVMe scanning, spindle-friendly HDD ordering,
-local and network folder scanning, hard-link deduplication, an interactive
-sunburst map with vertical owner filtering, topology-aware RAM-buffered
-Copy and parallel SIMD ZIP backup with trace-free cancel rollback, and a
-safe staging Collector with XLSX export and transactional deletion.
+local and network folder scanning, OneDrive/Cloud Filter placeholder
+inspection, hard-link deduplication, an interactive sunburst map with
+vertical owner filtering, transactional RAM-buffered Copy and parallel
+SIMD ZIP backup with checksum verification and two-step verified Restore,
+self-healing cooperative retries, crash recovery, and a safe staging
+Collector with XLSX export and transactional deletion.
 Provided AS IS under the Apache License 2.0 without warranty or liability
 of any kind; see LICENSE, NOTICE, and THIRD-PARTY-NOTICES.txt.
 
@@ -72,6 +74,9 @@ gtk-update-icon-cache -q %{_datadir}/icons/hicolor &>/dev/null || :
 %license %{_licensedir}/%{name}/
 
 %changelog
+* Sat Dec 26 2026 Andrey Filatov <druid123@users.noreply.github.com> - 0.9.0-1
+- Release Troy Disk Auditor 0.9.0 with transactional atomic backup writes and checksum verification, two-step verified Restore with archive-bomb and Zip Slip guards, self-healing cooperative retries, CrashRecoveryJanitor, FreeDesktop Trash 1.0 integration, rich JSONL diagnostics, 6 UI languages, and refreshed screenshots (Apache-2.0).
+
 * Fri Dec 25 2026 Andrey Filatov <druid123@users.noreply.github.com> - 0.8.0-1
 - Release Troy Disk Auditor 0.8.0 with a clean comment-free source tree and synchronized cross-platform packaging (Apache-2.0).
 

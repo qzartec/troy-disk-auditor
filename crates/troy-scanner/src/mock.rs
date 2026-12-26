@@ -1,6 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+fn rw_read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn rw_write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|e| e.into_inner())
+}
 
 use troy_model::DriveMediaType;
 
@@ -14,6 +22,7 @@ struct MockFsState {
     default_volume_stats: VolumeStats,
     virtual_paths: HashSet<PathBuf>,
     errors: HashMap<PathBuf, ScanError>,
+    root_errors: HashMap<PathBuf, ScanError>,
     default_dev_id: Option<u64>,
     read_dir_calls: HashMap<PathBuf, usize>,
 }
@@ -30,11 +39,11 @@ impl MockFs {
     }
 
     pub fn set_default_dev_id(&self, dev_id: u64) {
-        self.state.write().expect("lock poisoned").default_dev_id = Some(dev_id);
+        rw_write(&self.state).default_dev_id = Some(dev_id);
     }
 
     pub fn set_root(&self, meta: DirEntryMeta) {
-        let mut st = self.state.write().expect("lock poisoned");
+        let mut st = rw_write(&self.state);
         let path = meta.path.clone();
         st.dirs.entry(path.clone()).or_default();
         st.roots.insert(path, meta);
@@ -43,7 +52,7 @@ impl MockFs {
     pub fn add_dir(&self, parent: impl AsRef<Path>, name: impl Into<String>) -> PathBuf {
         let name = name.into();
         let path = parent.as_ref().join(&name);
-        let mut st = self.state.write().expect("lock poisoned");
+        let mut st = rw_write(&self.state);
         let dev_id = st.default_dev_id;
         let mut meta = DirEntryMeta::dir(name, path.clone());
         meta.dev_id = dev_id;
@@ -56,7 +65,7 @@ impl MockFs {
     }
 
     pub fn add_entry(&self, parent: impl AsRef<Path>, entry: DirEntryMeta) {
-        let mut st = self.state.write().expect("lock poisoned");
+        let mut st = rw_write(&self.state);
         if entry.is_dir && !entry.is_symlink && !entry.is_reparse_point {
             st.dirs.entry(entry.path.clone()).or_default();
         }
@@ -75,7 +84,7 @@ impl MockFs {
     ) -> PathBuf {
         let name = name.into();
         let path = parent.as_ref().join(&name);
-        let dev_id = self.state.read().expect("lock poisoned").default_dev_id;
+        let dev_id = rw_read(&self.state).default_dev_id;
         let mut entry = DirEntryMeta::file(name, path.clone(), allocated_bytes, logical_bytes);
         entry.dev_id = dev_id;
         self.add_entry(parent, entry);
@@ -157,49 +166,34 @@ impl MockFs {
     }
 
     pub fn mark_virtual_fs(&self, path: impl Into<PathBuf>) {
-        self.state
-            .write()
-            .expect("lock poisoned")
-            .virtual_paths
-            .insert(path.into());
+        rw_write(&self.state).virtual_paths.insert(path.into());
     }
 
     pub fn inject_error(&self, path: impl Into<PathBuf>, error: ScanError) {
-        self.state
-            .write()
-            .expect("lock poisoned")
-            .errors
-            .insert(path.into(), error);
+        rw_write(&self.state).errors.insert(path.into(), error);
+    }
+
+    pub fn inject_root_error(&self, path: impl Into<PathBuf>, error: ScanError) {
+        rw_write(&self.state).root_errors.insert(path.into(), error);
     }
 
     pub fn replace_dir_entries(&self, dir: impl Into<PathBuf>, entries: Vec<DirEntryMeta>) {
-        self.state
-            .write()
-            .expect("lock poisoned")
-            .dirs
-            .insert(dir.into(), entries);
+        rw_write(&self.state).dirs.insert(dir.into(), entries);
     }
 
     pub fn set_volume_stats(&self, path: impl Into<PathBuf>, stats: VolumeStats) {
-        self.state
-            .write()
-            .expect("lock poisoned")
+        rw_write(&self.state)
             .volume_stats
             .insert(path.into(), stats);
     }
 
     pub fn set_default_volume_stats(&self, stats: VolumeStats) {
-        self.state
-            .write()
-            .expect("lock poisoned")
-            .default_volume_stats = stats;
+        rw_write(&self.state).default_volume_stats = stats;
     }
 
     #[must_use]
     pub fn read_dir_call_count(&self, path: impl AsRef<Path>) -> usize {
-        self.state
-            .read()
-            .expect("lock poisoned")
+        rw_read(&self.state)
             .read_dir_calls
             .get(path.as_ref())
             .copied()
@@ -209,7 +203,7 @@ impl MockFs {
 
 impl FsBackend for MockFs {
     fn read_dir(&self, path: &Path) -> Result<Vec<DirEntryMeta>, ScanError> {
-        let mut st = self.state.write().expect("lock poisoned");
+        let mut st = rw_write(&self.state);
         *st.read_dir_calls.entry(path.to_path_buf()).or_insert(0) += 1;
         if let Some(err) = st.errors.get(path) {
             return Err(err.clone());
@@ -223,7 +217,10 @@ impl FsBackend for MockFs {
     }
 
     fn stat_root(&self, path: &Path) -> Result<DirEntryMeta, ScanError> {
-        let st = self.state.read().expect("lock poisoned");
+        let st = rw_read(&self.state);
+        if let Some(err) = st.root_errors.get(path) {
+            return Err(err.clone());
+        }
         if let Some(root) = st.roots.get(path) {
             return Ok(root.clone());
         }
@@ -243,7 +240,7 @@ impl FsBackend for MockFs {
     }
 
     fn volume_stats(&self, path: &Path) -> Result<VolumeStats, ScanError> {
-        let st = self.state.read().expect("lock poisoned");
+        let st = rw_read(&self.state);
         Ok(st
             .volume_stats
             .get(path)
@@ -252,7 +249,7 @@ impl FsBackend for MockFs {
     }
 
     fn is_virtual_fs_path(&self, path: &Path) -> bool {
-        let st = self.state.read().expect("lock poisoned");
+        let st = rw_read(&self.state);
         st.virtual_paths.iter().any(|vp| path.starts_with(vp))
     }
 }
@@ -274,14 +271,11 @@ impl MockDeviceProbe {
         media_type: DriveMediaType,
         physical_disk_id: impl Into<String>,
     ) {
-        self.mappings
-            .write()
-            .expect("lock poisoned")
-            .insert(path.into(), (media_type, physical_disk_id.into()));
+        rw_write(&self.mappings).insert(path.into(), (media_type, physical_disk_id.into()));
     }
 
     fn resolve(&self, path: &Path) -> Option<(DriveMediaType, String)> {
-        let map = self.mappings.read().expect("lock poisoned");
+        let map = rw_read(&self.mappings);
         map.iter()
             .filter(|(prefix, _)| path.starts_with(prefix.as_path()))
             .max_by_key(|(prefix, _)| prefix.as_os_str().len())

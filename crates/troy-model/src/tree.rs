@@ -1,9 +1,19 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
+use crate::diagnostics::RichErrorCode;
 use crate::disk::{HiddenSpaceBreakdown, SourceKind};
+use crate::path_norm::{has_windows_drive_prefix, sanitize_path_segment};
+
+static NEXT_TREE_GENERATION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_generation_id() -> u64 {
+    NEXT_TREE_GENERATION_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct NodeId(pub u32);
@@ -21,6 +31,22 @@ impl NodeId {
 pub struct NameSpan {
     pub offset: u32,
     pub len: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RawOsName {
+    UnixBytes(Vec<u8>),
+    WindowsWide(Vec<u16>),
+}
+
+impl RawOsName {
+    #[must_use]
+    pub fn byte_capacity(&self) -> usize {
+        match self {
+            Self::UnixBytes(v) => v.capacity(),
+            Self::WindowsWide(v) => v.capacity() * std::mem::size_of::<u16>(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -41,22 +67,36 @@ impl StringArena {
         }
     }
 
-    pub fn intern(&mut self, name: &str) -> NameSpan {
+    pub fn try_intern(&mut self, name: &str) -> Result<NameSpan, TreeError> {
         let mut end = name.len().min(u16::MAX as usize);
         while end > 0 && !name.is_char_boundary(end) {
             end -= 1;
         }
         let slice = &name.as_bytes()[..end];
-        let offset = u32::try_from(self.bytes.len()).expect("StringArena exceeded u32 offset");
+        let offset = u32::try_from(self.bytes.len()).map_err(|_| TreeError::ArenaCapacityExceeded)?;
+        let new_len = self
+            .bytes
+            .len()
+            .checked_add(slice.len())
+            .ok_or(TreeError::ArenaCapacityExceeded)?;
+        if u32::try_from(new_len).is_err() {
+            return Err(TreeError::ArenaCapacityExceeded);
+        }
         let len = slice.len() as u16;
         self.bytes.extend_from_slice(slice);
-        NameSpan { offset, len }
+        Ok(NameSpan { offset, len })
+    }
+
+    pub fn intern(&mut self, name: &str) -> NameSpan {
+        self.try_intern(name).unwrap_or_default()
     }
 
     #[must_use]
     pub fn get(&self, span: NameSpan) -> &str {
         let start = span.offset as usize;
-        let end = start + span.len as usize;
+        let Some(end) = start.checked_add(span.len as usize) else {
+            return "";
+        };
         let slice = self.bytes.get(start..end).unwrap_or(&[]);
         std::str::from_utf8(slice).unwrap_or("")
     }
@@ -95,6 +135,8 @@ impl NodeFlags {
     pub const PURGEABLE: Self = Self(1 << 10);
     pub const REMOVED: Self = Self(1 << 11);
     pub const AGGREGATED_TAIL: Self = Self(1 << 12);
+    pub const IO_ERROR: Self = Self(1 << 13);
+    pub const NON_UTF8_NAME: Self = Self(1 << 14);
 
     #[must_use]
     pub const fn empty() -> Self {
@@ -188,6 +230,16 @@ impl NodeFlags {
     pub const fn is_aggregated_tail(self) -> bool {
         self.contains(Self::AGGREGATED_TAIL)
     }
+
+    #[must_use]
+    pub const fn is_io_error(self) -> bool {
+        self.contains(Self::IO_ERROR)
+    }
+
+    #[must_use]
+    pub const fn is_non_utf8_name(self) -> bool {
+        self.contains(Self::NON_UTF8_NAME)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -220,11 +272,26 @@ pub enum TreeError {
     InvalidNode(NodeId),
     #[error("cannot remove root node")]
     CannotRemoveRoot,
+    #[error("scan tree arena capacity exceeded")]
+    ArenaCapacityExceeded,
+    #[error("scan tree cannot be empty")]
+    EmptyTree,
+    #[error("node {node:?} references invalid target {target:?}")]
+    InvalidGraphReference { node: NodeId, target: NodeId },
+    #[error("cycle detected at node {0:?}")]
+    CycleDetected(NodeId),
+    #[error("topological order violated: parent {parent:?} >= child {child:?}")]
+    InvalidTopologicalOrder { parent: NodeId, child: NodeId },
+    #[error("owner table length {0} exceeds u16 limit")]
+    OwnerTableOverflow(usize),
+    #[error("node {node:?} has out-of-bounds name span ({offset}..+{len})")]
+    InvalidNameSpan { node: NodeId, offset: u32, len: u16 },
 }
 
 pub struct ChildIter<'a> {
     nodes: &'a [Node],
     current: Option<NodeId>,
+    remaining: usize,
 }
 
 impl<'a> Iterator for ChildIter<'a> {
@@ -232,6 +299,11 @@ impl<'a> Iterator for ChildIter<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         while let Some(id) = self.current {
+            if self.remaining == 0 {
+                self.current = None;
+                return None;
+            }
+            self.remaining -= 1;
             let node = self.nodes.get(id.index())?;
             self.current = node.next_sibling;
             if !node.flags.is_removed() {
@@ -242,7 +314,15 @@ impl<'a> Iterator for ChildIter<'a> {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default)]
+struct ScanTreeSideTables {
+    remote_ids: BTreeMap<NodeId, String>,
+    raw_os_names: BTreeMap<NodeId, RawOsName>,
+    hardlink_groups: BTreeMap<u64, Vec<NodeId>>,
+    folded_owner_bytes: BTreeMap<u16, u64>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ScanTree {
     pub root_path: PathBuf,
     pub source_kind: SourceKind,
@@ -253,20 +333,157 @@ pub struct ScanTree {
     pub volume_total_bytes: u64,
     nodes: Vec<Node>,
     names: StringArena,
+    owners: Vec<String>,
+    node_owners: Vec<u16>,
+    pub is_partial: bool,
+    pub protocol_badge: Option<String>,
+    pub node_cap_reached: bool,
+    pub aggregated_tail_files: u64,
+    pub aggregated_tail_bytes: u64,
+    pub generation_id: u64,
+    pub degraded_reason: Option<RichErrorCode>,
+    side: Box<ScanTreeSideTables>,
+}
+
+#[derive(Serialize)]
+struct RawScanTreeRef<'a> {
+    root_path: &'a PathBuf,
+    source_kind: SourceKind,
+    is_admin: bool,
+    hidden_space: HiddenSpaceBreakdown,
+    scanned_unique_bytes: u64,
+    volume_used_bytes: u64,
+    volume_total_bytes: u64,
+    nodes: &'a [Node],
+    names: &'a StringArena,
+    owners: &'a [String],
+    node_owners: &'a [u16],
+    is_partial: bool,
+    protocol_badge: &'a Option<String>,
+    node_cap_reached: bool,
+    aggregated_tail_files: u64,
+    aggregated_tail_bytes: u64,
+    generation_id: u64,
+    degraded_reason: Option<RichErrorCode>,
+    remote_ids: &'a BTreeMap<NodeId, String>,
+    raw_os_names: &'a BTreeMap<NodeId, RawOsName>,
+    hardlink_groups: &'a BTreeMap<u64, Vec<NodeId>>,
+    folded_owner_bytes: &'a BTreeMap<u16, u64>,
+}
+
+impl Serialize for ScanTree {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let raw = RawScanTreeRef {
+            root_path: &self.root_path,
+            source_kind: self.source_kind,
+            is_admin: self.is_admin,
+            hidden_space: self.hidden_space,
+            scanned_unique_bytes: self.scanned_unique_bytes,
+            volume_used_bytes: self.volume_used_bytes,
+            volume_total_bytes: self.volume_total_bytes,
+            nodes: &self.nodes,
+            names: &self.names,
+            owners: &self.owners,
+            node_owners: &self.node_owners,
+            is_partial: self.is_partial,
+            protocol_badge: &self.protocol_badge,
+            node_cap_reached: self.node_cap_reached,
+            aggregated_tail_files: self.aggregated_tail_files,
+            aggregated_tail_bytes: self.aggregated_tail_bytes,
+            generation_id: self.generation_id,
+            degraded_reason: self.degraded_reason,
+            remote_ids: &self.side.remote_ids,
+            raw_os_names: &self.side.raw_os_names,
+            hardlink_groups: &self.side.hardlink_groups,
+            folded_owner_bytes: &self.side.folded_owner_bytes,
+        };
+        raw.serialize(serializer)
+    }
+}
+
+#[derive(Deserialize)]
+struct RawScanTree {
+    root_path: PathBuf,
+    source_kind: SourceKind,
+    is_admin: bool,
+    hidden_space: HiddenSpaceBreakdown,
+    scanned_unique_bytes: u64,
+    volume_used_bytes: u64,
+    volume_total_bytes: u64,
+    nodes: Vec<Node>,
+    names: StringArena,
     #[serde(default)]
     owners: Vec<String>,
     #[serde(default)]
     node_owners: Vec<u16>,
     #[serde(default)]
-    pub is_partial: bool,
+    is_partial: bool,
     #[serde(default)]
-    pub protocol_badge: Option<String>,
+    protocol_badge: Option<String>,
     #[serde(default)]
-    pub node_cap_reached: bool,
+    node_cap_reached: bool,
     #[serde(default)]
-    pub aggregated_tail_files: u64,
+    aggregated_tail_files: u64,
     #[serde(default)]
-    pub aggregated_tail_bytes: u64,
+    aggregated_tail_bytes: u64,
+    #[serde(default)]
+    generation_id: u64,
+    #[serde(default)]
+    degraded_reason: Option<RichErrorCode>,
+    #[serde(default)]
+    remote_ids: BTreeMap<NodeId, String>,
+    #[serde(default)]
+    raw_os_names: BTreeMap<NodeId, RawOsName>,
+    #[serde(default)]
+    hardlink_groups: BTreeMap<u64, Vec<NodeId>>,
+    #[serde(default)]
+    folded_owner_bytes: BTreeMap<u16, u64>,
+}
+
+impl<'de> Deserialize<'de> for ScanTree {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RawScanTree::deserialize(deserializer)?;
+        let generation_id = if raw.generation_id == 0 {
+            next_generation_id()
+        } else {
+            raw.generation_id
+        };
+        let tree = Self {
+            root_path: raw.root_path,
+            source_kind: raw.source_kind,
+            is_admin: raw.is_admin,
+            hidden_space: raw.hidden_space,
+            scanned_unique_bytes: raw.scanned_unique_bytes,
+            volume_used_bytes: raw.volume_used_bytes,
+            volume_total_bytes: raw.volume_total_bytes,
+            nodes: raw.nodes,
+            names: raw.names,
+            owners: raw.owners,
+            node_owners: raw.node_owners,
+            is_partial: raw.is_partial,
+            protocol_badge: raw.protocol_badge,
+            node_cap_reached: raw.node_cap_reached,
+            aggregated_tail_files: raw.aggregated_tail_files,
+            aggregated_tail_bytes: raw.aggregated_tail_bytes,
+            generation_id,
+            degraded_reason: raw.degraded_reason,
+            side: Box::new(ScanTreeSideTables {
+                remote_ids: raw.remote_ids,
+                raw_os_names: raw.raw_os_names,
+                hardlink_groups: raw.hardlink_groups,
+                folded_owner_bytes: raw.folded_owner_bytes,
+            }),
+        };
+        tree.validate_invariants()
+            .map_err(serde::de::Error::custom)?;
+        Ok(tree)
+    }
 }
 
 pub const OWNER_UNKNOWN: u16 = u16::MAX;
@@ -299,25 +516,35 @@ pub fn join_path_segments_preserving_style<'a>(
 ) -> PathBuf {
     if let Some(raw) = base.to_str() {
         if is_posix_path_str(raw, source_kind) {
-            let mut out = raw.replace('\\', "/");
+            let mut out = if source_kind == SourceKind::CloudRemote && raw.contains("://") {
+                raw.replace('\\', "/")
+            } else {
+                raw.to_string()
+            };
             for seg in segments {
-                let clean = seg.trim_matches('/');
-                if clean.is_empty() {
+                let Some(clean) = sanitize_path_segment(seg, true) else {
                     continue;
-                }
+                };
                 if !out.is_empty() && !out.ends_with('/') {
                     out.push('/');
                 }
-                out.push_str(clean);
+                out.push_str(&clean);
             }
             return PathBuf::from(out);
         }
     }
     let mut path = base.to_path_buf();
     for seg in segments {
-        if !seg.is_empty() {
-            path.push(seg);
+        if seg.is_empty() || seg == "." || seg == ".." {
+            continue;
         }
+        if seg.starts_with('/') || seg.starts_with('\\') || has_windows_drive_prefix(seg) {
+            continue;
+        }
+        let Some(clean) = sanitize_path_segment(seg, false) else {
+            continue;
+        };
+        path.push(clean);
     }
     path
 }
@@ -336,7 +563,11 @@ impl ScanTree {
     pub fn new(root_path: impl Into<PathBuf>, source_kind: SourceKind) -> Self {
         let raw_root = root_path.into();
         let root_path = match raw_root.to_str() {
-            Some(s) if is_posix_path_str(s, source_kind) && s.contains('\\') => {
+            Some(s)
+                if source_kind == SourceKind::CloudRemote
+                    && s.contains("://")
+                    && s.contains('\\') =>
+            {
                 PathBuf::from(s.replace('\\', "/"))
             }
             _ => raw_root,
@@ -377,7 +608,106 @@ impl ScanTree {
             node_cap_reached: false,
             aggregated_tail_files: 0,
             aggregated_tail_bytes: 0,
+            generation_id: next_generation_id(),
+            degraded_reason: None,
+            side: Box::new(ScanTreeSideTables::default()),
         }
+    }
+
+    #[must_use]
+    pub const fn generation_id(&self) -> u64 {
+        self.generation_id
+    }
+
+    pub fn bump_generation(&mut self) -> u64 {
+        self.generation_id = next_generation_id();
+        self.generation_id
+    }
+
+    pub fn validate_invariants(&self) -> Result<(), TreeError> {
+        let len = self.nodes.len();
+        if len == 0 {
+            return Err(TreeError::EmptyTree);
+        }
+        if self.owners.len() > usize::from(OWNER_UNKNOWN) {
+            return Err(TreeError::OwnerTableOverflow(self.owners.len()));
+        }
+        if let Some(root_parent) = self.nodes[0].parent {
+            return Err(TreeError::InvalidGraphReference {
+                node: NodeId::ROOT,
+                target: root_parent,
+            });
+        }
+
+        let arena_len = self.names.len();
+        for (i, node) in self.nodes.iter().enumerate() {
+            let cur_id = NodeId(i as u32);
+            let span_end = (node.name.offset as usize).checked_add(node.name.len as usize);
+            if span_end.is_none_or(|end| end > arena_len) {
+                return Err(TreeError::InvalidNameSpan {
+                    node: cur_id,
+                    offset: node.name.offset,
+                    len: node.name.len,
+                });
+            }
+            if i > 0 {
+                if let Some(parent) = node.parent {
+                    if parent.index() >= len {
+                        return Err(TreeError::InvalidGraphReference {
+                            node: cur_id,
+                            target: parent,
+                        });
+                    }
+                    if parent.index() >= i {
+                        return Err(TreeError::InvalidTopologicalOrder {
+                            parent,
+                            child: cur_id,
+                        });
+                    }
+                }
+            }
+            if let Some(child) = node.first_child {
+                if child.index() >= len {
+                    return Err(TreeError::InvalidGraphReference {
+                        node: cur_id,
+                        target: child,
+                    });
+                }
+                if child.index() <= i {
+                    return Err(TreeError::InvalidTopologicalOrder {
+                        parent: cur_id,
+                        child,
+                    });
+                }
+            }
+            if let Some(sib) = node.next_sibling {
+                if sib.index() >= len {
+                    return Err(TreeError::InvalidGraphReference {
+                        node: cur_id,
+                        target: sib,
+                    });
+                }
+                if sib.index() == i {
+                    return Err(TreeError::CycleDetected(cur_id));
+                }
+            }
+        }
+
+        let mut visited_in_sibling_chain = vec![false; len];
+        for node in &self.nodes {
+            let mut cur = node.first_child;
+            let mut steps = 0usize;
+            while let Some(cid) = cur {
+                if steps >= len || visited_in_sibling_chain[cid.index()] {
+                    return Err(TreeError::CycleDetected(cid));
+                }
+                visited_in_sibling_chain[cid.index()] = true;
+                steps += 1;
+                cur = self.nodes[cid.index()].next_sibling;
+            }
+        }
+
+        Ok(())
     }
 
     #[must_use]
@@ -407,6 +737,62 @@ impl ScanTree {
             .map_or("", |n| self.names.get(n.name))
     }
 
+    pub fn set_remote_id(&mut self, id: NodeId, remote_id: impl Into<String>) {
+        if id.index() < self.nodes.len() {
+            self.side.remote_ids.insert(id, remote_id.into());
+        }
+    }
+
+    #[must_use]
+    pub fn remote_id(&self, id: NodeId) -> Option<&str> {
+        self.side.remote_ids.get(&id).map(String::as_str)
+    }
+
+    #[must_use]
+    pub fn remote_ids(&self) -> &BTreeMap<NodeId, String> {
+        &self.side.remote_ids
+    }
+
+    pub fn set_raw_os_name(&mut self, id: NodeId, raw: RawOsName) {
+        if id.index() < self.nodes.len() {
+            self.side.raw_os_names.insert(id, raw);
+        }
+    }
+
+    #[must_use]
+    pub fn raw_os_name(&self, id: NodeId) -> Option<&RawOsName> {
+        self.side.raw_os_names.get(&id)
+    }
+
+    #[must_use]
+    pub fn raw_os_names(&self) -> &BTreeMap<NodeId, RawOsName> {
+        &self.side.raw_os_names
+    }
+
+    pub fn register_hardlink(&mut self, group_id: u64, node_id: NodeId) {
+        if node_id.index() >= self.nodes.len() {
+            return;
+        }
+        let members = self.side.hardlink_groups.entry(group_id).or_default();
+        if !members.contains(&node_id) {
+            members.push(node_id);
+        }
+    }
+
+    #[must_use]
+    pub fn hardlink_groups(&self) -> &BTreeMap<u64, Vec<NodeId>> {
+        &self.side.hardlink_groups
+    }
+
+    #[must_use]
+    pub fn hardlink_group_for_node(&self, node_id: NodeId) -> Option<(u64, &[NodeId])> {
+        self.side
+            .hardlink_groups
+            .iter()
+            .find(|(_, members)| members.contains(&node_id))
+            .map(|(&gid, members)| (gid, members.as_slice()))
+    }
+
     pub fn add_child(
         &mut self,
         parent: NodeId,
@@ -418,8 +804,10 @@ impl ScanTree {
         if parent.index() >= self.nodes.len() {
             return Err(TreeError::InvalidParent(parent));
         }
-        let id = NodeId(u32::try_from(self.nodes.len()).expect("ScanTree exceeded u32 nodes"));
-        let name_span = self.names.intern(name);
+        let id = NodeId(
+            u32::try_from(self.nodes.len()).map_err(|_| TreeError::ArenaCapacityExceeded)?,
+        );
+        let name_span = self.names.try_intern(name)?;
         let old_first = self.nodes[parent.index()].first_child;
         let file_count = if flags.is_file() { 1 } else { 0 };
         let dir_count = if flags.is_dir() { 1 } else { 0 };
@@ -451,6 +839,23 @@ impl ScanTree {
         logical_bytes: u64,
         file_count_delta: u32,
     ) -> Result<(), TreeError> {
+        self.fold_into_tail_node_with_owner(
+            tail_id,
+            allocated_bytes,
+            logical_bytes,
+            file_count_delta,
+            None,
+        )
+    }
+
+    pub fn fold_into_tail_node_with_owner(
+        &mut self,
+        tail_id: NodeId,
+        allocated_bytes: u64,
+        logical_bytes: u64,
+        file_count_delta: u32,
+        owner: Option<&str>,
+    ) -> Result<(), TreeError> {
         let node = self
             .nodes
             .get_mut(tail_id.index())
@@ -464,6 +869,12 @@ impl ScanTree {
             .aggregated_tail_files
             .saturating_add(u64::from(file_count_delta));
         self.aggregated_tail_bytes = self.aggregated_tail_bytes.saturating_add(allocated_bytes);
+        if let Some(owner_name) = owner {
+            if let Some(owner_idx) = self.intern_owner(owner_name) {
+                let slot = self.side.folded_owner_bytes.entry(owner_idx).or_insert(0);
+                *slot = slot.saturating_add(allocated_bytes);
+            }
+        }
         Ok(())
     }
 
@@ -485,13 +896,17 @@ impl ScanTree {
         }
         let mut segments = Vec::new();
         let mut cursor = Some(id);
+        let mut steps = 0usize;
         while let Some(cur) = cursor {
-            if cur == NodeId::ROOT {
+            if cur == NodeId::ROOT || steps >= self.nodes.len() {
                 break;
             }
-            let node = &self.nodes[cur.index()];
+            let Some(node) = self.nodes.get(cur.index()) else {
+                break;
+            };
             segments.push(self.names.get(node.name));
             cursor = node.parent;
+            steps += 1;
         }
         join_path_segments_preserving_style(
             &self.root_path,
@@ -506,6 +921,7 @@ impl ScanTree {
         ChildIter {
             nodes: &self.nodes,
             current: first,
+            remaining: self.nodes.len(),
         }
     }
 
@@ -513,8 +929,12 @@ impl ScanTree {
     pub fn sorted_children(&self, parent: NodeId) -> Vec<NodeId> {
         let mut out: Vec<NodeId> = self.children(parent).collect();
         out.sort_by(|&a, &b| {
-            let na = &self.nodes[a.index()];
-            let nb = &self.nodes[b.index()];
+            let Some(na) = self.nodes.get(a.index()) else {
+                return std::cmp::Ordering::Equal;
+            };
+            let Some(nb) = self.nodes.get(b.index()) else {
+                return std::cmp::Ordering::Equal;
+            };
             nb.allocated_bytes
                 .cmp(&na.allocated_bytes)
                 .then_with(|| self.names.get(na.name).cmp(self.names.get(nb.name)))
@@ -526,9 +946,12 @@ impl ScanTree {
         if self.nodes.is_empty() {
             return;
         }
-        for idx in (0..self.nodes.len()).rev() {
+        let len = self.nodes.len();
+        let mut hidden_root_children: Vec<NodeId> = Vec::new();
+
+        for idx in (0..len).rev() {
             let flags = self.nodes[idx].flags;
-            if flags.is_removed() {
+            if flags.is_removed() || flags.is_hidden_space() {
                 continue;
             }
             if !flags.is_dir() {
@@ -546,15 +969,28 @@ impl ScanTree {
             let mut files = 0u32;
             let mut dirs = 0u32;
             let mut child = self.nodes[idx].first_child;
+            let mut steps = 0usize;
             while let Some(cid) = child {
-                let cn = &self.nodes[cid.index()];
+                if steps >= len {
+                    break;
+                }
+                steps += 1;
+                let Some(cn) = self.nodes.get(cid.index()) else {
+                    break;
+                };
                 if !cn.flags.is_removed() {
-                    alloc = alloc.saturating_add(cn.allocated_bytes);
-                    logical = logical.saturating_add(cn.logical_bytes);
-                    files = files.saturating_add(cn.file_count);
-                    dirs = dirs
-                        .saturating_add(cn.dir_count)
-                        .saturating_add(u32::from(cn.flags.is_dir()));
+                    if cn.flags.is_hidden_space() {
+                        if idx == NodeId::ROOT.index() {
+                            hidden_root_children.push(cid);
+                        }
+                    } else {
+                        alloc = alloc.saturating_add(cn.allocated_bytes);
+                        logical = logical.saturating_add(cn.logical_bytes);
+                        files = files.saturating_add(cn.file_count);
+                        dirs = dirs
+                            .saturating_add(cn.dir_count)
+                            .saturating_add(u32::from(cn.flags.is_dir()));
+                    }
                 }
                 child = cn.next_sibling;
             }
@@ -565,7 +1001,48 @@ impl ScanTree {
             node.dir_count = dirs;
         }
 
-        self.scanned_unique_bytes = self.nodes[NodeId::ROOT.index()].allocated_bytes;
+        let real_scanned = self.nodes[NodeId::ROOT.index()].allocated_bytes;
+        self.scanned_unique_bytes = real_scanned;
+
+        if !hidden_root_children.is_empty() {
+            let mut hidden_alloc_sum = 0u64;
+            let mut hidden_logical_sum = 0u64;
+            if self.volume_used_bytes > 0 {
+                let updated = HiddenSpaceBreakdown::compute(
+                    self.volume_used_bytes,
+                    real_scanned,
+                    self.hidden_space.purgeable_bytes,
+                    self.hidden_space.other_volumes_bytes,
+                );
+                self.hidden_space = updated;
+                let total_hidden = updated.total();
+                for (i, &hid) in hidden_root_children.iter().enumerate() {
+                    if let Some(hnode) = self.nodes.get_mut(hid.index()) {
+                        if i == 0 && total_hidden > 0 {
+                            hnode.allocated_bytes = total_hidden;
+                            hnode.logical_bytes = total_hidden;
+                            hidden_alloc_sum = total_hidden;
+                            hidden_logical_sum = total_hidden;
+                        } else {
+                            hnode.allocated_bytes = 0;
+                            hnode.logical_bytes = 0;
+                            hnode.flags.insert(NodeFlags::REMOVED);
+                        }
+                    }
+                }
+            } else {
+                for &hid in &hidden_root_children {
+                    if let Some(hnode) = self.nodes.get(hid.index()) {
+                        hidden_alloc_sum = hidden_alloc_sum.saturating_add(hnode.allocated_bytes);
+                        hidden_logical_sum =
+                            hidden_logical_sum.saturating_add(hnode.logical_bytes);
+                    }
+                }
+            }
+            let root = &mut self.nodes[NodeId::ROOT.index()];
+            root.allocated_bytes = root.allocated_bytes.saturating_add(hidden_alloc_sum);
+            root.logical_bytes = root.logical_bytes.saturating_add(hidden_logical_sum);
+        }
     }
 
     pub fn mark_removed(&mut self, id: NodeId) -> Result<(), TreeError> {
@@ -592,6 +1069,7 @@ impl ScanTree {
             return Ok(0);
         }
 
+        let len = self.nodes.len();
         let removed_alloc = target.allocated_bytes;
         let removed_logical = target.logical_bytes;
         let removed_files = target.file_count;
@@ -599,38 +1077,76 @@ impl ScanTree {
             .dir_count
             .saturating_add(u32::from(target.flags.is_dir()));
 
+        let mut removed_primaries: Vec<(NodeId, u64, u64)> = Vec::new();
         let mut stack = vec![id];
+        let mut visited = 0usize;
         while let Some(cur) = stack.pop() {
-            let n = &mut self.nodes[cur.index()];
+            if visited >= len {
+                break;
+            }
+            visited += 1;
+            let Some(n) = self.nodes.get_mut(cur.index()) else {
+                continue;
+            };
+            if n.flags.is_removed() {
+                continue;
+            }
+            if n.flags.is_hardlink_primary() {
+                removed_primaries.push((cur, n.allocated_bytes, n.logical_bytes));
+            }
             n.flags.insert(NodeFlags::REMOVED);
             let mut child = n.first_child;
+            let mut steps = 0usize;
             while let Some(cid) = child {
-                if !self.nodes[cid.index()].flags.is_removed() {
+                if steps >= len {
+                    break;
+                }
+                steps += 1;
+                let Some(cn) = self.nodes.get(cid.index()) else {
+                    break;
+                };
+                if !cn.flags.is_removed() {
                     stack.push(cid);
                 }
-                child = self.nodes[cid.index()].next_sibling;
+                child = cn.next_sibling;
             }
         }
 
         if let Some(parent_id) = target.parent {
-            if self.nodes[parent_id.index()].first_child == Some(id) {
-                self.nodes[parent_id.index()].first_child = target.next_sibling;
-            } else {
-                let mut cursor = self.nodes[parent_id.index()].first_child;
-                while let Some(cid) = cursor {
-                    let next = self.nodes[cid.index()].next_sibling;
-                    if next == Some(id) {
-                        self.nodes[cid.index()].next_sibling = target.next_sibling;
-                        break;
+            if let Some(pnode) = self.nodes.get_mut(parent_id.index()) {
+                if pnode.first_child == Some(id) {
+                    pnode.first_child = target.next_sibling;
+                } else {
+                    let mut cursor = pnode.first_child;
+                    let mut steps = 0usize;
+                    while let Some(cid) = cursor {
+                        if steps >= len {
+                            break;
+                        }
+                        steps += 1;
+                        let next = self.nodes.get(cid.index()).and_then(|n| n.next_sibling);
+                        if next == Some(id) {
+                            if let Some(cnode) = self.nodes.get_mut(cid.index()) {
+                                cnode.next_sibling = target.next_sibling;
+                            }
+                            break;
+                        }
+                        cursor = next;
                     }
-                    cursor = next;
                 }
             }
         }
 
         let mut cursor = target.parent;
+        let mut steps = 0usize;
         while let Some(pid) = cursor {
-            let p = &mut self.nodes[pid.index()];
+            if steps >= len {
+                break;
+            }
+            steps += 1;
+            let Some(p) = self.nodes.get_mut(pid.index()) else {
+                break;
+            };
             p.allocated_bytes = p.allocated_bytes.saturating_sub(removed_alloc);
             p.logical_bytes = p.logical_bytes.saturating_sub(removed_logical);
             p.file_count = p.file_count.saturating_sub(removed_files);
@@ -638,8 +1154,184 @@ impl ScanTree {
             cursor = p.parent;
         }
 
-        self.scanned_unique_bytes = self.scanned_unique_bytes.saturating_sub(removed_alloc);
-        Ok(removed_alloc)
+        if !target.flags.is_hidden_space() {
+            self.scanned_unique_bytes = self.scanned_unique_bytes.saturating_sub(removed_alloc);
+        }
+
+        let mut transferred_alloc_total = 0u64;
+        if !removed_primaries.is_empty() && !self.side.hardlink_groups.is_empty() {
+            let mut promotions: Vec<(NodeId, u64, u64)> = Vec::new();
+            let nodes_ref = &self.nodes;
+            self.side.hardlink_groups.retain(|_, members| {
+                let removed_prim = removed_primaries
+                    .iter()
+                    .find(|(pid, _, _)| members.contains(pid))
+                    .copied();
+                members.retain(|mid| {
+                    nodes_ref
+                        .get(mid.index())
+                        .is_some_and(|n| !n.flags.is_removed())
+                });
+                if let Some((_, prim_alloc, prim_logical)) = removed_prim {
+                    if let Some(&survivor) = members.first() {
+                        promotions.push((survivor, prim_alloc, prim_logical));
+                    }
+                }
+                !members.is_empty()
+            });
+
+            for (survivor, prim_alloc, prim_logical) in promotions {
+                if let Some(snode) = self.nodes.get_mut(survivor.index()) {
+                    snode.flags.remove(NodeFlags::HARDLINK_SECONDARY);
+                    snode.flags.insert(NodeFlags::HARDLINK_PRIMARY);
+                    snode.allocated_bytes = snode.allocated_bytes.saturating_add(prim_alloc);
+                    snode.logical_bytes = snode.logical_bytes.saturating_add(prim_logical);
+                    let mut anc = snode.parent;
+                    let mut anc_steps = 0usize;
+                    while let Some(pid) = anc {
+                        if anc_steps >= len {
+                            break;
+                        }
+                        anc_steps += 1;
+                        let Some(p) = self.nodes.get_mut(pid.index()) else {
+                            break;
+                        };
+                        p.allocated_bytes = p.allocated_bytes.saturating_add(prim_alloc);
+                        p.logical_bytes = p.logical_bytes.saturating_add(prim_logical);
+                        anc = p.parent;
+                    }
+                    transferred_alloc_total = transferred_alloc_total.saturating_add(prim_alloc);
+                    self.scanned_unique_bytes =
+                        self.scanned_unique_bytes.saturating_add(prim_alloc);
+                }
+            }
+        }
+
+        Ok(removed_alloc.saturating_sub(transferred_alloc_total))
+    }
+
+    pub fn compact(&mut self) -> BTreeMap<NodeId, NodeId> {
+        let mut id_map = BTreeMap::new();
+        if self.nodes.is_empty() {
+            return id_map;
+        }
+        let len = self.nodes.len();
+        let mut new_nodes: Vec<Node> = Vec::new();
+        let mut new_names = StringArena::new();
+        let has_owners = !self.node_owners.is_empty();
+        let mut new_node_owners: Vec<u16> = Vec::new();
+
+        let mut queue = std::collections::VecDeque::new();
+        let root_old = self.nodes[0];
+        let root_span = new_names.intern(self.names.get(root_old.name));
+        new_nodes.push(Node {
+            parent: None,
+            first_child: None,
+            next_sibling: None,
+            name: root_span,
+            ..root_old
+        });
+        if has_owners {
+            new_node_owners.push(
+                self.node_owners
+                    .first()
+                    .copied()
+                    .unwrap_or(OWNER_UNKNOWN),
+            );
+        }
+        id_map.insert(NodeId::ROOT, NodeId::ROOT);
+        queue.push_back(NodeId::ROOT);
+
+        let mut processed = 0usize;
+        while let Some(old_parent) = queue.pop_front() {
+            if processed >= len {
+                break;
+            }
+            processed += 1;
+            let Some(&new_parent) = id_map.get(&old_parent) else {
+                continue;
+            };
+            let mut direct_children = Vec::new();
+            let mut cur = self.nodes.get(old_parent.index()).and_then(|n| n.first_child);
+            let mut steps = 0usize;
+            while let Some(cid) = cur {
+                if steps >= len {
+                    break;
+                }
+                steps += 1;
+                let Some(cn) = self.nodes.get(cid.index()) else {
+                    break;
+                };
+                if !cn.flags.is_removed() {
+                    direct_children.push(cid);
+                }
+                cur = cn.next_sibling;
+            }
+            direct_children.reverse();
+            for old_child in direct_children {
+                if id_map.contains_key(&old_child) {
+                    continue;
+                }
+                let old_node = self.nodes[old_child.index()];
+                let new_id = NodeId(new_nodes.len() as u32);
+                let span = new_names.intern(self.names.get(old_node.name));
+                let prev_first = new_nodes[new_parent.index()].first_child;
+                new_nodes.push(Node {
+                    parent: Some(new_parent),
+                    first_child: None,
+                    next_sibling: prev_first,
+                    name: span,
+                    ..old_node
+                });
+                new_nodes[new_parent.index()].first_child = Some(new_id);
+                if has_owners {
+                    new_node_owners.push(
+                        self.node_owners
+                            .get(old_child.index())
+                            .copied()
+                            .unwrap_or(OWNER_UNKNOWN),
+                    );
+                }
+                id_map.insert(old_child, new_id);
+                queue.push_back(old_child);
+            }
+        }
+
+        let mut new_remote_ids = BTreeMap::new();
+        for (old_id, rid) in std::mem::take(&mut self.side.remote_ids) {
+            if let Some(&new_id) = id_map.get(&old_id) {
+                new_remote_ids.insert(new_id, rid);
+            }
+        }
+
+        let mut new_raw_os_names = BTreeMap::new();
+        for (old_id, raw) in std::mem::take(&mut self.side.raw_os_names) {
+            if let Some(&new_id) = id_map.get(&old_id) {
+                new_raw_os_names.insert(new_id, raw);
+            }
+        }
+
+        let mut new_hardlink_groups = BTreeMap::new();
+        for (gid, members) in std::mem::take(&mut self.side.hardlink_groups) {
+            let remapped: Vec<NodeId> = members
+                .into_iter()
+                .filter_map(|mid| id_map.get(&mid).copied())
+                .collect();
+            if !remapped.is_empty() {
+                new_hardlink_groups.insert(gid, remapped);
+            }
+        }
+
+        new_nodes.shrink_to_fit();
+        new_node_owners.shrink_to_fit();
+        self.nodes = new_nodes;
+        self.names = new_names;
+        self.node_owners = new_node_owners;
+        self.side.remote_ids = new_remote_ids;
+        self.side.raw_os_names = new_raw_os_names;
+        self.side.hardlink_groups = new_hardlink_groups;
+        self.bump_generation();
+        id_map
     }
 
     pub fn replace_children(
@@ -651,22 +1343,43 @@ impl ScanTree {
             return Err(TreeError::InvalidParent(parent));
         }
 
+        let len = self.nodes.len();
         let old_first = self.nodes[parent.index()].first_child.take();
         let mut stack = Vec::new();
         let mut cur = old_first;
+        let mut steps = 0usize;
         while let Some(cid) = cur {
+            if steps >= len {
+                break;
+            }
+            steps += 1;
             stack.push(cid);
-            cur = self.nodes[cid.index()].next_sibling;
+            cur = self.nodes.get(cid.index()).and_then(|n| n.next_sibling);
         }
+        let mut visited = 0usize;
         while let Some(id) = stack.pop() {
-            let n = &mut self.nodes[id.index()];
+            if visited >= len {
+                break;
+            }
+            visited += 1;
+            let Some(n) = self.nodes.get_mut(id.index()) else {
+                continue;
+            };
             n.flags.insert(NodeFlags::REMOVED);
             let mut child = n.first_child;
+            let mut csteps = 0usize;
             while let Some(cid) = child {
-                if !self.nodes[cid.index()].flags.is_removed() {
+                if csteps >= len {
+                    break;
+                }
+                csteps += 1;
+                let Some(cn) = self.nodes.get(cid.index()) else {
+                    break;
+                };
+                if !cn.flags.is_removed() {
                     stack.push(cid);
                 }
-                child = self.nodes[cid.index()].next_sibling;
+                child = cn.next_sibling;
             }
         }
 
@@ -705,6 +1418,18 @@ impl ScanTree {
         self.owners.get(usize::from(idx)).map(String::as_str)
     }
 
+    fn intern_owner(&mut self, owner: &str) -> Option<u16> {
+        if let Some(pos) = self.owners.iter().position(|o| o == owner) {
+            u16::try_from(pos).ok().filter(|&p| p != OWNER_UNKNOWN)
+        } else if self.owners.len() < usize::from(OWNER_UNKNOWN) {
+            let pos = self.owners.len() as u16;
+            self.owners.push(owner.to_string());
+            Some(pos)
+        } else {
+            None
+        }
+    }
+
     pub fn set_node_owner(&mut self, id: NodeId, owner: &str) {
         if id.index() >= self.nodes.len() {
             return;
@@ -712,41 +1437,53 @@ impl ScanTree {
         if self.node_owners.len() < self.nodes.len() {
             self.node_owners.resize(self.nodes.len(), OWNER_UNKNOWN);
         }
-        let owner_idx = if let Some(pos) = self.owners.iter().position(|o| o == owner) {
-            pos as u16
-        } else if self.owners.len() < usize::from(OWNER_UNKNOWN) {
-            let pos = self.owners.len() as u16;
-            self.owners.push(owner.to_string());
-            pos
-        } else {
+        let Some(owner_idx) = self.intern_owner(owner) else {
             return;
         };
         self.node_owners[id.index()] = owner_idx;
     }
 
-    pub fn set_owner_table(&mut self, owners: Vec<String>, mut node_owners: Vec<u16>) {
+    pub fn set_owner_table(&mut self, mut owners: Vec<String>, mut node_owners: Vec<u16>) {
+        if owners.len() > usize::from(OWNER_UNKNOWN) {
+            owners.truncate(usize::from(OWNER_UNKNOWN));
+        }
         node_owners.resize(self.nodes.len(), OWNER_UNKNOWN);
         self.owners = owners;
         self.node_owners = node_owners;
     }
 
     #[must_use]
-    pub fn compute_filtered_bytes(&self, selected_owners: &std::collections::BTreeSet<u16>) -> Vec<u64> {
-        let mut filtered = vec![0u64; self.nodes.len()];
-        if self.nodes.is_empty() || selected_owners.is_empty() {
+    pub fn compute_filtered_bytes(&self, selected_owners: &BTreeSet<u16>) -> Vec<u64> {
+        let len = self.nodes.len();
+        let mut filtered = vec![0u64; len];
+        if len == 0 || selected_owners.is_empty() {
             return filtered;
         }
-        let mut order = Vec::with_capacity(self.nodes.len());
+        let mut order = Vec::with_capacity(len);
         let mut stack = vec![NodeId::ROOT];
+        let mut visited = 0usize;
         while let Some(id) = stack.pop() {
-            let node = &self.nodes[id.index()];
+            if visited >= len {
+                break;
+            }
+            visited += 1;
+            let Some(node) = self.nodes.get(id.index()) else {
+                continue;
+            };
             if node.flags.is_removed() {
                 continue;
             }
             order.push(id);
             let mut child = node.first_child;
+            let mut steps = 0usize;
             while let Some(cid) = child {
-                let cn = &self.nodes[cid.index()];
+                if steps >= len {
+                    break;
+                }
+                steps += 1;
+                let Some(cn) = self.nodes.get(cid.index()) else {
+                    break;
+                };
                 if !cn.flags.is_removed() {
                     stack.push(cid);
                 }
@@ -755,7 +1492,9 @@ impl ScanTree {
         }
 
         for id in order.into_iter().rev() {
-            let node = &self.nodes[id.index()];
+            let Some(node) = self.nodes.get(id.index()) else {
+                continue;
+            };
             if !node.flags.is_dir() {
                 let owner_ok = self
                     .node_owner_index(id)
@@ -767,8 +1506,15 @@ impl ScanTree {
                 let mut sum = 0u64;
                 let mut has_children = false;
                 let mut child = node.first_child;
+                let mut steps = 0usize;
                 while let Some(cid) = child {
-                    let cn = &self.nodes[cid.index()];
+                    if steps >= len {
+                        break;
+                    }
+                    steps += 1;
+                    let Some(cn) = self.nodes.get(cid.index()) else {
+                        break;
+                    };
                     if !cn.flags.is_removed() {
                         has_children = true;
                         sum = sum.saturating_add(filtered[cid.index()]);
@@ -791,14 +1537,22 @@ impl ScanTree {
 
     #[must_use]
     pub fn owner_byte_totals(&self) -> Vec<(u16, String, u64)> {
-        if self.owners.is_empty() || self.nodes.is_empty() {
+        let len = self.nodes.len();
+        if self.owners.is_empty() || len == 0 {
             return Vec::new();
         }
         let mut totals = vec![0u64; self.owners.len()];
         let mut owned_counts = vec![0u64; self.owners.len()];
         let mut stack = vec![NodeId::ROOT];
+        let mut visited = 0usize;
         while let Some(id) = stack.pop() {
-            let node = &self.nodes[id.index()];
+            if visited >= len {
+                break;
+            }
+            visited += 1;
+            let Some(node) = self.nodes.get(id.index()) else {
+                continue;
+            };
             if node.flags.is_removed() || node.flags.is_hidden_space() {
                 continue;
             }
@@ -813,8 +1567,15 @@ impl ScanTree {
             } else {
                 let mut has_children = false;
                 let mut child = node.first_child;
+                let mut steps = 0usize;
                 while let Some(cid) = child {
-                    let cn = &self.nodes[cid.index()];
+                    if steps >= len {
+                        break;
+                    }
+                    steps += 1;
+                    let Some(cn) = self.nodes.get(cid.index()) else {
+                        break;
+                    };
                     if !cn.flags.is_removed() {
                         has_children = true;
                         stack.push(cid);
@@ -832,13 +1593,24 @@ impl ScanTree {
                 }
             }
         }
+
+        for (&owner_idx, &bytes) in &self.side.folded_owner_bytes {
+            let i = usize::from(owner_idx);
+            if let Some(slot) = totals.get_mut(i) {
+                *slot = slot.saturating_add(bytes);
+                owned_counts[i] = owned_counts[i].saturating_add(1);
+            }
+        }
+
         let any_nonzero = totals.iter().any(|&b| b > 0);
         let mut out: Vec<(u16, String, u64)> = self
             .owners
             .iter()
             .enumerate()
             .filter(|(i, _)| {
-                owned_counts[*i] > 0 && (!any_nonzero || totals[*i] > 0)
+                *i < usize::from(OWNER_UNKNOWN)
+                    && owned_counts[*i] > 0
+                    && (!any_nonzero || totals[*i] > 0)
             })
             .map(|(i, name)| (i as u16, name.clone(), totals[i]))
             .collect();
@@ -848,9 +1620,38 @@ impl ScanTree {
 
     #[must_use]
     pub fn memory_usage_bytes(&self) -> usize {
+        let owners_bytes = self.owners.capacity() * std::mem::size_of::<String>()
+            + self.owners.iter().map(String::capacity).sum::<usize>();
+        let remote_ids_bytes = self
+            .side
+            .remote_ids
+            .values()
+            .map(|s| s.capacity() + std::mem::size_of::<(NodeId, String)>())
+            .sum::<usize>();
+        let raw_names_bytes = self
+            .side
+            .raw_os_names
+            .values()
+            .map(|r| r.byte_capacity() + std::mem::size_of::<(NodeId, RawOsName)>())
+            .sum::<usize>();
+        let hardlinks_bytes = self
+            .side
+            .hardlink_groups
+            .values()
+            .map(|v| v.capacity() * std::mem::size_of::<NodeId>() + std::mem::size_of::<(u64, Vec<NodeId>)>())
+            .sum::<usize>();
+        let folded_bytes =
+            self.side.folded_owner_bytes.len() * std::mem::size_of::<(u16, u64)>();
+
         self.nodes.capacity() * std::mem::size_of::<Node>()
             + self.names.byte_capacity()
             + self.node_owners.capacity() * std::mem::size_of::<u16>()
+            + owners_bytes
+            + remote_ids_bytes
+            + raw_names_bytes
+            + hardlinks_bytes
+            + folded_bytes
+            + std::mem::size_of::<ScanTreeSideTables>()
             + std::mem::size_of::<Self>()
     }
 }

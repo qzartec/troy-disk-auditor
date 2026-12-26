@@ -1,7 +1,11 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use crate::host::mask_path_for_streamer;
+use crate::strings::{DefaultEnglishStrings, TroyStrings};
 use crate::theme::paint_ambient_glow;
 use crate::widgets::{button, hover, icon, line, sweep, title, Icon, Kind};
 use egui::{
@@ -9,12 +13,20 @@ use egui::{
     Rect, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, Window,
 };
 use std::f32::consts::{FRAC_PI_2, TAU};
-use troy_model::{format_size, DiskInfo, DriveMediaType, SourceKind, ThemePalette};
+use troy_model::path_norm::{
+    classify_windows_path_bytes, extract_unc_share_root_safe, is_blocked_windows_device_path,
+    WindowsPathKind,
+};
+use troy_model::{format_size, DiskInfo, DriveMediaType, SizeUnit, SourceKind, ThemePalette};
 use troy_model::{GaugeLevel, MotionPreset};
 use troy_platform::NetworkConnectResult;
 use troy_state::AppState;
 
 use crate::theme::{gauge_color, paint_card_frame, scale_alpha, to_color32};
+
+const NARROW_WIDTH: f32 = 640.;
+const MAX_CONTENT_WIDTH: f32 = 1380.;
+const UNKNOWN_VALUE: &str = "—";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverviewAction {
@@ -31,17 +43,36 @@ pub enum OverviewAction {
     },
     ScanFolder,
     OpenNetworkFolderDialog,
+    OpenRestoreDialog,
     RevealPath(PathBuf),
     UnstarFolder(PathBuf),
     DropPaths(Vec<PathBuf>),
 }
 
+#[derive(Clone, Copy)]
+pub struct OverviewOptions<'a> {
+    pub strings: &'a dyn TroyStrings,
+    pub streamer_mode: bool,
+}
+
+impl OverviewOptions<'static> {
+    #[must_use]
+    pub fn english() -> Self {
+        Self {
+            strings: &DefaultEnglishStrings,
+            streamer_mode: false,
+        }
+    }
+}
+
 pub type NetworkFolderConnectFn =
     Arc<dyn Fn(&Path, Option<&str>, Option<&str>) -> NetworkConnectResult + Send + Sync>;
 
+pub type NetworkFolderRollbackFn = Arc<dyn Fn(&Path) + Send + Sync>;
+
 type PendingConnectSlot = Arc<Mutex<Option<(PathBuf, NetworkConnectResult)>>>;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct NetworkFolderDialogState {
     pub path_input: String,
     pub use_credentials: bool,
@@ -50,6 +81,21 @@ pub struct NetworkFolderDialogState {
     pub show_password: bool,
     pub error: Option<String>,
     pending_connect: Option<PendingConnectSlot>,
+    pending_cancel: Option<Arc<AtomicBool>>,
+    rollback: Option<NetworkFolderRollbackFn>,
+}
+
+impl std::fmt::Debug for NetworkFolderDialogState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkFolderDialogState")
+            .field("path_input", &self.path_input)
+            .field("use_credentials", &self.use_credentials)
+            .field("username", &self.username)
+            .field("show_password", &self.show_password)
+            .field("error", &self.error)
+            .field("connecting", &self.pending_connect.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl NetworkFolderDialogState {
@@ -65,6 +111,26 @@ impl NetworkFolderDialogState {
     pub fn is_connecting(&self) -> bool {
         self.pending_connect.is_some()
     }
+
+    pub fn set_rollback(&mut self, rollback: NetworkFolderRollbackFn) {
+        self.rollback = Some(rollback);
+    }
+
+    pub fn cancel_pending(&mut self) {
+        let slot = self.pending_connect.take();
+        let flag = self.pending_cancel.take();
+        self.password.clear();
+        let (Some(slot), Some(flag)) = (slot, flag) else {
+            return;
+        };
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        flag.store(true, Ordering::SeqCst);
+        if let Some((path, NetworkConnectResult::Ready)) = guard.take() {
+            if let Some(rollback) = &self.rollback {
+                rollback(&path);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,36 +141,40 @@ pub enum NetworkFolderDialogOutcome {
 }
 
 pub fn normalize_scan_folder_path(raw: &str) -> Result<PathBuf, String> {
+    normalize_scan_folder_path_with_strings(raw, &DefaultEnglishStrings)
+}
+
+pub fn normalize_scan_folder_path_with_strings(
+    raw: &str,
+    strings: &dyn TroyStrings,
+) -> Result<PathBuf, String> {
     let trimmed = raw.trim().trim_matches('"').trim();
     if trimmed.is_empty() {
-        return Err("Enter a folder or network share path, or click Browse…".to_string());
+        return Err(strings.ov_path_empty_error().into_owned());
     }
 
     let is_unc_like = trimmed.starts_with("\\\\") || trimmed.starts_with("//");
     if is_unc_like {
         let normalized = trimmed.replace('/', "\\");
-        let after_prefix = if let Some(rest) = normalized.strip_prefix("\\\\?\\") {
-            if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("unc\\") {
-                &rest[4..]
-            } else {
-                return Ok(PathBuf::from(normalized));
+        return match classify_windows_path_bytes(&normalized) {
+            WindowsPathKind::BlockedDeviceNamespace { .. } => {
+                Err(strings.ov_device_path_error().into_owned())
             }
-        } else if normalized.starts_with("\\\\.\\") {
-            return Err("Device namespace paths cannot be scanned directly.".to_string());
-        } else {
-            normalized.trim_start_matches('\\')
+            WindowsPathKind::MalformedExtendedEmpty => {
+                Err(strings.ov_invalid_path_error().into_owned())
+            }
+            WindowsPathKind::ExtendedDrive { .. } | WindowsPathKind::ExtendedVolumeGuid { .. } => {
+                Ok(PathBuf::from(normalized))
+            }
+            WindowsPathKind::ExtendedUnc { .. } | WindowsPathKind::StandardUnc { .. } => {
+                if extract_unc_share_root_safe(&normalized).is_some() {
+                    Ok(PathBuf::from(normalized))
+                } else {
+                    Err(strings.ov_unc_incomplete_error().into_owned())
+                }
+            }
+            WindowsPathKind::StandardLocalOrRelative { .. } => Ok(PathBuf::from(normalized)),
         };
-
-        let mut parts = after_prefix.split('\\').filter(|s| !s.is_empty());
-        let server = parts.next();
-        let share = parts.next();
-        if server.is_none() || share.is_none() {
-            return Err(
-                "Include both server and share name (for example: \\\\server\\share)."
-                    .to_string(),
-            );
-        }
-        return Ok(PathBuf::from(normalized));
     }
 
     #[cfg(windows)]
@@ -117,6 +187,88 @@ pub fn normalize_scan_folder_path(raw: &str) -> Result<PathBuf, String> {
     }
 }
 
+fn poll_pending_connect(dialog: &mut NetworkFolderDialogState) -> Option<PathBuf> {
+    let finished = dialog
+        .pending_connect
+        .as_ref()
+        .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take());
+    let (path, res) = finished?;
+    dialog.pending_connect = None;
+    dialog.pending_cancel = None;
+    match res {
+        NetworkConnectResult::Ready => {
+            dialog.password.clear();
+            Some(path)
+        }
+        NetworkConnectResult::AuthRequired(msg) => {
+            dialog.use_credentials = true;
+            dialog.error = Some(msg);
+            None
+        }
+        NetworkConnectResult::Failed(msg) => {
+            dialog.error = Some(msg);
+            None
+        }
+    }
+}
+
+fn start_connect(
+    dialog: &mut NetworkFolderDialogState,
+    repaint: Option<Context>,
+    path: PathBuf,
+    conn: &NetworkFolderConnectFn,
+    strings: &dyn TroyStrings,
+) {
+    let slot: PendingConnectSlot = Arc::new(Mutex::new(None));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_slot = Arc::clone(&slot);
+    let worker_cancel = Arc::clone(&cancel);
+    let worker_conn = Arc::clone(conn);
+    let rollback = dialog.rollback.clone();
+    let user = dialog
+        .use_credentials
+        .then(|| dialog.username.trim().to_string());
+    let pass = dialog.use_credentials.then(|| dialog.password.clone());
+    let panic_text = strings.ov_connect_start_failed("internal error");
+    let spawned = thread::Builder::new()
+        .name("troy-net-connect".to_string())
+        .spawn(move || {
+            if worker_cancel.load(Ordering::SeqCst) {
+                return;
+            }
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                worker_conn(&path, user.as_deref(), pass.as_deref())
+            }))
+            .unwrap_or(NetworkConnectResult::Failed(panic_text));
+            let mut guard = worker_slot.lock().unwrap_or_else(|e| e.into_inner());
+            if worker_cancel.load(Ordering::SeqCst) {
+                if matches!(res, NetworkConnectResult::Ready) {
+                    if let Some(rollback) = &rollback {
+                        rollback(&path);
+                    }
+                }
+                return;
+            }
+            *guard = Some((path, res));
+            drop(guard);
+            if let Some(ctx) = repaint {
+                ctx.request_repaint();
+            }
+        });
+    match spawned {
+        Ok(_) => {
+            dialog.pending_connect = Some(slot);
+            dialog.pending_cancel = Some(cancel);
+            dialog.error = None;
+        }
+        Err(err) => {
+            dialog.pending_connect = None;
+            dialog.pending_cancel = None;
+            dialog.error = Some(strings.ov_connect_start_failed(&err.to_string()));
+        }
+    }
+}
+
 pub fn show_network_folder_dialog(
     ctx: &Context,
     dialog: &mut NetworkFolderDialogState,
@@ -124,29 +276,32 @@ pub fn show_network_folder_dialog(
     pick_folder: &mut Option<Box<dyn FnMut() -> Option<PathBuf>>>,
     connector: Option<&NetworkFolderConnectFn>,
 ) -> NetworkFolderDialogOutcome {
+    show_network_folder_dialog_with_options(
+        ctx,
+        dialog,
+        palette,
+        pick_folder,
+        connector,
+        &OverviewOptions::english(),
+    )
+}
+
+pub fn show_network_folder_dialog_with_options(
+    ctx: &Context,
+    dialog: &mut NetworkFolderDialogState,
+    palette: &ThemePalette,
+    pick_folder: &mut Option<Box<dyn FnMut() -> Option<PathBuf>>>,
+    connector: Option<&NetworkFolderConnectFn>,
+    opts: &OverviewOptions<'_>,
+) -> NetworkFolderDialogOutcome {
+    let strings = opts.strings;
     if ctx.input(|i| i.key_pressed(Key::Escape)) {
-        dialog.password.clear();
+        dialog.cancel_pending();
         return NetworkFolderDialogOutcome::Cancelled;
     }
 
-    if let Some(slot) = &dialog.pending_connect {
-        let finished = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some((path, res)) = finished {
-            dialog.pending_connect = None;
-            match res {
-                NetworkConnectResult::Ready => {
-                    dialog.password.clear();
-                    return NetworkFolderDialogOutcome::Confirmed(path);
-                }
-                NetworkConnectResult::AuthRequired(msg) => {
-                    dialog.use_credentials = true;
-                    dialog.error = Some(msg);
-                }
-                NetworkConnectResult::Failed(msg) => {
-                    dialog.error = Some(msg);
-                }
-            }
-        }
+    if let Some(path) = poll_pending_connect(dialog) {
+        return NetworkFolderDialogOutcome::Confirmed(path);
     }
 
     let mut outcome = NetworkFolderDialogOutcome::KeepOpen;
@@ -157,16 +312,19 @@ pub fn show_network_folder_dialog(
     let accent = to_color32(palette.accent_primary);
     let err_col = to_color32(palette.critical);
 
-    let dialog_h = if dialog.use_credentials { 320.0 } else { 236.0 };
+    let vp = ctx.input(|i| i.viewport_rect());
+    let dialog_w = 520.0_f32.min((vp.width() - 24.0).max(280.0));
+    let dialog_h: f32 = if dialog.use_credentials { 320.0 } else { 236.0 };
 
-    Window::new("Scan Local or Network Folder")
+    Window::new(strings.ov_network_dialog_title().as_ref())
         .open(&mut is_open)
         .collapsible(false)
         .resizable(false)
+        .constrain(true)
         .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .min_size([520.0, dialog_h])
-        .max_width(520.0)
+        .min_size([dialog_w, dialog_h.min((vp.height() - 24.0).max(160.0))])
+        .max_width(dialog_w)
         .frame(
             egui::Frame::NONE
                 .fill(to_color32(palette.surface))
@@ -176,7 +334,7 @@ pub fn show_network_folder_dialog(
         )
         .show(ctx, |ui| {
             ui.label(
-                RichText::new("Enter a local folder, mapped drive, or UNC network share:")
+                RichText::new(strings.ov_network_dialog_prompt().as_ref())
                     .strong()
                     .color(primary),
             );
@@ -186,8 +344,8 @@ pub fn show_network_folder_dialog(
                 let edit = ui.add_enabled(
                     !connecting,
                     egui::TextEdit::singleline(&mut dialog.path_input)
-                        .desired_width(ui.available_width() - 108.0)
-                        .hint_text(r"\\server\share\folder or D:\Data"),
+                        .desired_width((ui.available_width() - 108.0).max(60.0))
+                        .hint_text(strings.ov_network_path_hint().as_ref()),
                 );
                 if edit.changed() {
                     dialog.error = None;
@@ -198,9 +356,10 @@ pub fn show_network_folder_dialog(
                 if ui
                     .add_enabled(
                         !connecting,
-                        egui::Button::new("Browse…").min_size(Vec2::new(100.0, 28.0)),
+                        egui::Button::new(strings.ov_browse_label().as_ref())
+                            .min_size(Vec2::new(100.0, 28.0)),
                     )
-                    .on_hover_text("Open system folder picker (supports local and network folders)")
+                    .on_hover_text(strings.ov_browse_hover().as_ref())
                     .clicked()
                 {
                     if let Some(picker) = pick_folder.as_mut() {
@@ -217,7 +376,7 @@ pub fn show_network_folder_dialog(
                 !connecting,
                 egui::Checkbox::new(
                     &mut dialog.use_credentials,
-                    RichText::new("Requires username & password").color(primary),
+                    RichText::new(strings.ov_credentials_checkbox().as_ref()).color(primary),
                 ),
             );
 
@@ -226,13 +385,17 @@ pub fn show_network_folder_dialog(
                 ui.horizontal(|ui| {
                     ui.add_sized(
                         [82.0, 26.0],
-                        egui::Label::new(RichText::new("Username:").small().color(muted)),
+                        egui::Label::new(
+                            RichText::new(strings.ov_username_label().as_ref())
+                                .small()
+                                .color(muted),
+                        ),
                     );
                     let u_edit = ui.add_enabled(
                         !connecting,
                         egui::TextEdit::singleline(&mut dialog.username)
                             .desired_width(ui.available_width())
-                            .hint_text(r"DOMAIN\user or username"),
+                            .hint_text(strings.ov_username_hint().as_ref()),
                     );
                     if u_edit.changed() {
                         dialog.error = None;
@@ -246,14 +409,18 @@ pub fn show_network_folder_dialog(
                 ui.horizontal(|ui| {
                     ui.add_sized(
                         [82.0, 26.0],
-                        egui::Label::new(RichText::new("Password:").small().color(muted)),
+                        egui::Label::new(
+                            RichText::new(strings.ov_password_label().as_ref())
+                                .small()
+                                .color(muted),
+                        ),
                     );
                     let p_edit = ui.add_enabled(
                         !connecting,
                         egui::TextEdit::singleline(&mut dialog.password)
                             .password(!dialog.show_password)
-                            .desired_width(ui.available_width() - 62.0)
-                            .hint_text("Password"),
+                            .desired_width((ui.available_width() - 62.0).max(40.0))
+                            .hint_text(strings.ov_password_hint().as_ref()),
                     );
                     if p_edit.changed() {
                         dialog.error = None;
@@ -262,11 +429,15 @@ pub fn show_network_folder_dialog(
                     {
                         submit = true;
                     }
-                    let toggle_lbl = if dialog.show_password { "Hide" } else { "Show" };
+                    let toggle_lbl = if dialog.show_password {
+                        strings.ov_hide_password()
+                    } else {
+                        strings.ov_show_password()
+                    };
                     if ui
                         .add_enabled(
                             !connecting,
-                            egui::Button::new(toggle_lbl).min_size(Vec2::new(54.0, 26.0)),
+                            egui::Button::new(toggle_lbl.as_ref()).min_size(Vec2::new(54.0, 26.0)),
                         )
                         .clicked()
                     {
@@ -278,7 +449,7 @@ pub fn show_network_folder_dialog(
             ui.add_space(6.0);
             if connecting {
                 ui.label(
-                    RichText::new("Connecting to folder / authenticating…")
+                    RichText::new(strings.ov_connecting_status().as_ref())
                         .small()
                         .italics()
                         .color(accent),
@@ -287,11 +458,9 @@ pub fn show_network_folder_dialog(
                 ui.label(RichText::new(err).small().color(err_col));
             } else {
                 ui.label(
-                    RichText::new(
-                        "If a network share requires authentication, username and password fields open automatically.",
-                    )
-                    .small()
-                    .color(muted),
+                    RichText::new(strings.ov_auth_hint().as_ref())
+                        .small()
+                        .color(muted),
                 );
             }
 
@@ -300,21 +469,26 @@ pub fn show_network_folder_dialog(
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui
-                    .add(egui::Button::new("Cancel").min_size(Vec2::new(92.0, 30.0)))
+                    .add(
+                        egui::Button::new(strings.ov_cancel_button().as_ref())
+                            .min_size(Vec2::new(92.0, 30.0)),
+                    )
                     .clicked()
                 {
                     outcome = NetworkFolderDialogOutcome::Cancelled;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let btn_text = if connecting {
-                        "Connecting…"
+                        strings.ov_connecting_button()
                     } else if dialog.use_credentials {
-                        "Connect & Scan"
+                        strings.ov_connect_and_scan_button()
                     } else {
-                        "Scan Folder"
+                        strings.ov_scan_folder_confirm_button()
                     };
                     let scan_btn = egui::Button::new(
-                        RichText::new(btn_text).strong().color(Color32::WHITE),
+                        RichText::new(btn_text.as_ref())
+                            .strong()
+                            .color(Color32::WHITE),
                     )
                     .fill(accent)
                     .min_size(Vec2::new(136.0, 30.0));
@@ -325,31 +499,12 @@ pub fn show_network_folder_dialog(
             });
 
             if submit && !connecting {
-                match normalize_scan_folder_path(&dialog.path_input) {
+                match normalize_scan_folder_path_with_strings(&dialog.path_input, strings) {
                     Ok(path) => {
                         if dialog.use_credentials && dialog.username.trim().is_empty() {
-                            dialog.error = Some(
-                                "Enter a username (or uncheck 'Requires username & password')."
-                                    .to_string(),
-                            );
+                            dialog.error = Some(strings.ov_username_required_error().into_owned());
                         } else if let Some(conn) = connector {
-                            let slot: PendingConnectSlot = Arc::new(Mutex::new(None));
-                            dialog.pending_connect = Some(Arc::clone(&slot));
-                            dialog.error = None;
-                            let conn = Arc::clone(conn);
-                            let user = dialog
-                                .use_credentials
-                                .then(|| dialog.username.trim().to_string());
-                            let pass = dialog.use_credentials.then(|| dialog.password.clone());
-                            let repaint_ctx = ctx.clone();
-                            let _ = thread::Builder::new()
-                                .name("troy-net-connect".to_string())
-                                .spawn(move || {
-                                    let res = conn(&path, user.as_deref(), pass.as_deref());
-                                    *slot.lock().unwrap_or_else(|e| e.into_inner()) =
-                                        Some((path, res));
-                                    repaint_ctx.request_repaint();
-                                });
+                            start_connect(dialog, Some(ctx.clone()), path, conn, strings);
                         } else {
                             dialog.password.clear();
                             outcome = NetworkFolderDialogOutcome::Confirmed(path);
@@ -361,7 +516,7 @@ pub fn show_network_folder_dialog(
         });
 
     if !is_open || outcome == NetworkFolderDialogOutcome::Cancelled {
-        dialog.password.clear();
+        dialog.cancel_pending();
         return NetworkFolderDialogOutcome::Cancelled;
     }
     outcome
@@ -377,8 +532,223 @@ pub(crate) fn overview_with_intro(
     pal: &ThemePalette,
     intro: f32,
 ) -> Vec<OverviewAction> {
+    overview_with_options(ui, state, pal, intro, &OverviewOptions::english())
+}
+
+fn drop_identity(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let trimmed = text.trim_end_matches(['\\', '/']);
+    if cfg!(windows) {
+        trimmed.to_lowercase().replace('/', "\\")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn sanitize_dropped_paths(raw: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for path in raw {
+        if path.as_os_str().is_empty()
+            || is_blocked_windows_device_path(&path.to_string_lossy())
+            || !seen.insert(drop_identity(&path))
+        {
+            continue;
+        }
+        if path.is_dir() {
+            dirs.push(path);
+        }
+    }
+    let snapshot = dirs.clone();
+    dirs.retain(|p| !snapshot.iter().any(|other| other != p && p.starts_with(other)));
+    dirs
+}
+
+fn safe_rect(min: Pos2, max: Pos2) -> Rect {
+    Rect::from_min_max(
+        min,
+        pos2(max.x.max(min.x + 1.), max.y.max(min.y + 1.)),
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HeaderLayout {
+    title_pos: Pos2,
+    title_width: f32,
+    scan: Rect,
+    network: Rect,
+    restore: Rect,
+    bottom: f32,
+}
+
+fn header_layout(x: f32, y: f32, w: f32) -> HeaderLayout {
+    let gap = 10.;
+    let (scan_w, net_w, restore_w) = (152., 144., 168.);
+    let total = scan_w + net_w + restore_w + gap * 2.;
+    let single_row = w >= total + 280.;
+    let (row_y, bottom) = if single_row {
+        (y, y + 44.)
+    } else {
+        (y + 54., y + 98.)
+    };
+    let scale = if w >= total {
+        1.
+    } else {
+        ((w - gap * 2.) / (scan_w + net_w + restore_w)).clamp(0.1, 1.)
+    };
+    let (scan_w, net_w, restore_w) = (scan_w * scale, net_w * scale, restore_w * scale);
+    let scan = Rect::from_center_size(pos2(x + w - scan_w * 0.5, row_y), vec2(scan_w, 42.));
+    let network = Rect::from_center_size(
+        pos2(scan.left() - gap - net_w * 0.5, row_y),
+        vec2(net_w, 42.),
+    );
+    let restore = Rect::from_center_size(
+        pos2(network.left() - gap - restore_w * 0.5, row_y),
+        vec2(restore_w, 42.),
+    );
+    let title_width = if single_row {
+        (restore.left() - x - gap).max(1.)
+    } else {
+        w.max(1.)
+    };
+    HeaderLayout {
+        title_pos: pos2(x, y),
+        title_width,
+        scan,
+        network,
+        restore,
+        bottom,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OverviewLayout {
+    x: f32,
+    header: HeaderLayout,
+    top: f32,
+    left: f32,
+    summary: Rect,
+    drop: Rect,
+    list: Rect,
+}
+
+fn overview_layout(area: Rect) -> OverviewLayout {
+    let w = area.width().clamp(1., MAX_CONTENT_WIDTH);
+    let x = area.center().x - w * 0.5;
+    let y = area.top() + 22.;
+    let header = header_layout(x, y, w);
+    let top = header.bottom;
+    if w < NARROW_WIDTH {
+        let summary = Rect::from_min_size(pos2(x, top), vec2(w, 310.));
+        let drop = Rect::from_min_size(pos2(x, summary.bottom() + 12.), vec2(w, 72.));
+        let list_top = drop.bottom() + 16.;
+        let list = safe_rect(
+            pos2(x, list_top),
+            pos2(x + w, area.bottom().max(list_top + 80.)),
+        );
+        return OverviewLayout {
+            x,
+            header,
+            top,
+            left: w,
+            summary,
+            drop,
+            list,
+        };
+    }
+    let left = (w * 0.3).clamp(265., 395.);
+    let h = (area.bottom() - top).clamp(370., 714.);
+    let drop_h = if h < 520. { 72. } else { 106. };
+    let summary = Rect::from_min_size(pos2(x, top), vec2(left, h - drop_h - 16.));
+    let drop = Rect::from_min_size(pos2(x, summary.bottom() + 16.), vec2(left, drop_h));
+    let list = safe_rect(
+        pos2(summary.right() + 22., top),
+        pos2(x + w, area.bottom().max(top + 80.)),
+    );
+    OverviewLayout {
+        x,
+        header,
+        top,
+        left,
+        summary,
+        drop,
+        list,
+    }
+}
+
+fn is_public_root(raw: &str) -> bool {
+    let trimmed = raw.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        return true;
+    }
+    let b = trimmed.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn mask_if_streamer(raw: &str, opts: &OverviewOptions<'_>) -> String {
+    if !opts.streamer_mode || is_public_root(raw) {
+        return raw.to_string();
+    }
+    mask_path_for_streamer(raw, opts.strings.streamer_hidden_label().as_ref())
+}
+
+fn volume_display_name(vol: &DiskInfo, opts: &OverviewOptions<'_>) -> String {
+    if !opts.streamer_mode {
+        return vol.name.clone();
+    }
+    if vol.name.contains(['\\', '/']) {
+        return mask_path_for_streamer(&vol.name, opts.strings.streamer_hidden_label().as_ref());
+    }
+    if vol.media_type == DriveMediaType::Network && !is_public_root(&vol.name) {
+        return opts.strings.streamer_hidden_label().into_owned();
+    }
+    vol.name.clone()
+}
+
+fn volume_captions(
+    vol: &DiskInfo,
+    unit: SizeUnit,
+    strings: &dyn TroyStrings,
+    show_purgeable: bool,
+) -> (String, String) {
+    if !vol.has_known_capacity() {
+        let text = strings.ov_capacity_not_reported().into_owned();
+        return (text.clone(), text);
+    }
+    let total = format_size(vol.total_bytes, unit);
+    let free = if show_purgeable {
+        strings.ov_purgeable_caption(&format_size(vol.purgeable_bytes, unit))
+    } else {
+        strings.ov_free_of(&format_size(vol.available_bytes, unit), &total)
+    };
+    let used = strings.ov_used_of(&format_size(vol.used_bytes, unit), &total);
+    (free, used)
+}
+
+fn volume_percent_text(vol: &DiskInfo) -> String {
+    if vol.has_known_capacity() {
+        format!("{:.1}%", vol.usage_ratio() as f32 * 100.)
+    } else {
+        UNKNOWN_VALUE.to_string()
+    }
+}
+
+struct CardEnv<'a, 'b> {
+    state: &'a AppState,
+    pal: &'a ThemePalette,
+    opts: &'a OverviewOptions<'b>,
+}
+
+pub fn overview_with_options(
+    ui: &mut Ui,
+    state: &AppState,
+    pal: &ThemePalette,
+    intro: f32,
+    opts: &OverviewOptions<'_>,
+) -> Vec<OverviewAction> {
+    let strings = opts.strings;
     let mut actions = Vec::new();
-    let dropped: Vec<_> = ui.input(|i| {
+    let dropped: Vec<PathBuf> = ui.input(|i| {
         i.raw
             .dropped_files
             .iter()
@@ -386,7 +756,10 @@ pub(crate) fn overview_with_intro(
             .collect()
     });
     if !dropped.is_empty() {
-        actions.push(OverviewAction::DropPaths(dropped));
+        let dirs = sanitize_dropped_paths(dropped);
+        if !dirs.is_empty() {
+            actions.push(OverviewAction::DropPaths(dirs));
+        }
     }
     let dropping = ui.input(|i| !i.raw.hovered_files.is_empty());
     let mut local: Vec<_> = state
@@ -402,53 +775,62 @@ pub(crate) fn overview_with_intro(
         .collect();
 
     let area = ui.available_rect_before_wrap();
-    let w = area.width().min(1380.);
-    let x = area.center().x - w * 0.5;
-    let y = area.top() + 22.;
+    let layout = overview_layout(area);
+    let x = layout.x;
+    let top = layout.top;
+    let left = layout.left;
+    let summary = layout.summary;
     let p = ui.painter().clone();
     let fg = to_color32(pal.text_primary);
     let muted = to_color32(pal.text_secondary);
     let accent = to_color32(pal.accent_primary);
-    p.text(
-        pos2(x, y),
-        Align2::LEFT_CENTER,
-        "Storage overview",
+    line(
+        &p,
+        layout.header.title_pos,
+        layout.header.title_width,
+        strings.ov_storage_overview_title().as_ref(),
         title(ui, 30.),
         fg,
     );
-    let scan = Rect::from_center_size(pos2(x + w - 76., y), vec2(152., 42.));
     if button(
         ui,
         pal,
-        scan,
-        "+ Scan Folder…",
+        layout.header.scan,
+        strings.ov_scan_folder_button().as_ref(),
         Some(Icon::Folder),
         Kind::Primary,
     )
-    .on_hover_text("Choose any local or network folder to scan")
+    .on_hover_text(strings.ov_scan_folder_tooltip().as_ref())
     .clicked()
     {
         actions.push(OverviewAction::ScanFolder);
     }
-    let net_btn = Rect::from_center_size(pos2(scan.left() - 82., y), vec2(144., 42.));
     if button(
         ui,
         pal,
-        net_btn,
-        "Network Path…",
+        layout.header.network,
+        strings.ov_network_path_button().as_ref(),
         Some(Icon::Folder),
         Kind::Soft,
     )
-    .on_hover_text("Scan a UNC network share (\\\\server\\share) or custom path")
+    .on_hover_text(strings.ov_network_path_tooltip().as_ref())
     .clicked()
     {
         actions.push(OverviewAction::OpenNetworkFolderDialog);
     }
-    let left = (w * 0.3).clamp(265., 395.);
-    let top = y + 44.;
-    let h = (area.bottom() - top).clamp(370., 714.);
-    let drop_h = if h < 520. { 72. } else { 106. };
-    let summary = Rect::from_min_size(pos2(x, top), vec2(left, h - drop_h - 16.));
+    if button(
+        ui,
+        pal,
+        layout.header.restore,
+        strings.ov_restore_backup_button().as_ref(),
+        Some(Icon::Tray),
+        Kind::Soft,
+    )
+    .on_hover_text(strings.ov_restore_backup_tooltip().as_ref())
+    .clicked()
+    {
+        actions.push(OverviewAction::OpenRestoreDialog);
+    }
     paint_card_frame(&p, summary, pal, None);
     let total = local
         .iter()
@@ -479,7 +861,7 @@ pub(crate) fn overview_with_intro(
     p.text(
         pos2(cx, top + 26.),
         Align2::CENTER_CENTER,
-        "Local storage",
+        strings.ov_local_storage_heading().as_ref(),
         title(ui, 17.),
         fg,
     );
@@ -517,7 +899,7 @@ pub(crate) fn overview_with_intro(
     let pct = if total > 0 {
         format!("{:.0}%", ratio * 100.)
     } else {
-        "—".into()
+        UNKNOWN_VALUE.into()
     };
     p.text(
         center - vec2(0., r * 0.07),
@@ -529,7 +911,7 @@ pub(crate) fn overview_with_intro(
     p.text(
         center + vec2(0., r * 0.27),
         Align2::CENTER_CENTER,
-        "Used",
+        strings.ov_used_label().as_ref(),
         FontId::proportional(if compact { 12. } else { 15. }),
         muted,
     );
@@ -538,10 +920,13 @@ pub(crate) fn overview_with_intro(
         stats_y,
         Stroke::new(1., to_color32(pal.divider)),
     );
+    let capacity_label = strings.ov_capacity_label();
+    let used_label = strings.ov_used_label();
+    let free_label = strings.ov_free_label();
     for (index, (label, value, tint)) in [
-        ("Capacity", total, None),
-        ("Used", used, Some(accent)),
-        ("Free", total - used, Some(track)),
+        (capacity_label.as_ref(), total, None),
+        (used_label.as_ref(), used, Some(accent)),
+        (free_label.as_ref(), total.saturating_sub(used), Some(track)),
     ]
     .into_iter()
     .enumerate()
@@ -557,20 +942,26 @@ pub(crate) fn overview_with_intro(
             FontId::proportional(15.),
             muted,
         );
+        let value_text = if total > 0 {
+            format_size(value, state.size_unit)
+        } else {
+            UNKNOWN_VALUE.to_string()
+        };
         p.text(
             pos2(summary.right() - 22., sy),
             Align2::RIGHT_CENTER,
-            format_size(value, state.size_unit),
+            value_text,
             title(ui, 16.),
             fg,
         );
     }
 
-    let drop = Rect::from_min_size(pos2(x, summary.bottom() + 16.), vec2(left, drop_h));
+    let drop = layout.drop;
     let resp = ui
         .interact(drop, ui.make_persistent_id("folder_drop"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Choose folder"));
+    let drop_label = strings.ov_drop_a11y_label();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, drop_label.as_ref()));
     let over = hover(ui, resp.id, dropping || resp.hovered() || resp.has_focus());
     p.rect(
         drop,
@@ -585,21 +976,24 @@ pub(crate) fn overview_with_intro(
         Icon::Folder,
         accent,
     );
-    p.text(
+    let drop_hint = if dropping {
+        strings.ov_drop_release_hint()
+    } else {
+        strings.ov_drop_click_hint()
+    };
+    crate::widgets::centered_line(
+        &p,
         drop.center() + vec2(0., 6.),
-        Align2::CENTER_CENTER,
-        if dropping {
-            "Release to scan"
-        } else {
-            "Click to choose or drop a folder"
-        },
+        drop.width() - 16.,
+        drop_hint.as_ref(),
         title(ui, 14.),
         muted.lerp_to_gamma(accent, over),
     );
-    p.text(
+    crate::widgets::centered_line(
+        &p,
         drop.center() + vec2(0., 24.),
-        Align2::CENTER_CENTER,
-        r"Local or network (\\server\share)",
+        drop.width() - 16.,
+        strings.ov_drop_scope_hint().as_ref(),
         FontId::proportional(11.5),
         scale_alpha(muted, 0.85),
     );
@@ -607,10 +1001,8 @@ pub(crate) fn overview_with_intro(
         actions.push(OverviewAction::ScanFolder);
     }
 
-    let list = Rect::from_min_max(
-        pos2(summary.right() + 22., top),
-        pos2(x + w, area.bottom().max(top + 80.)),
-    );
+    let list = layout.list;
+    let env = CardEnv { state, pal, opts };
     ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
         ui.spacing_mut().item_spacing.y = 10.;
         ScrollArea::vertical()
@@ -618,10 +1010,7 @@ pub(crate) fn overview_with_intro(
             .show(ui, |ui| {
                 ui.set_width((ui.available_width() - 6.).max(1.));
                 if local.is_empty() && cloud.is_empty() {
-                    ui.label(
-                        egui::RichText::new("No mounted drives. Choose a folder to scan.")
-                            .color(muted),
-                    );
+                    ui.label(egui::RichText::new(strings.ov_no_drives_hint().as_ref()).color(muted));
                 }
                 let count = local.len() + cloud.len();
                 let height = ((list.height() + 10.) / count.max(1) as f32 - 10.).clamp(56., 102.);
@@ -630,23 +1019,22 @@ pub(crate) fn overview_with_intro(
                     render_volume_card(
                         ui,
                         vol,
-                        state,
-                        pal,
+                        &env,
                         height,
                         1. - (1. - k).powi(3),
                         &mut actions,
                     );
                 }
                 if !state.starred_folders.is_empty() {
-                    ui.heading("Starred folders");
+                    ui.heading(strings.ov_starred_heading().as_ref());
                     for path in &state.starred_folders {
-                        render_starred_card(ui, path, pal, &mut actions);
+                        render_starred_card(ui, path, &env, &mut actions);
                     }
                 }
                 if !cloud.is_empty() {
-                    ui.heading("Cloud drives");
+                    ui.heading(strings.ov_cloud_heading().as_ref());
                     for vol in cloud {
-                        render_volume_card(ui, vol, state, pal, height, progress, &mut actions);
+                        render_volume_card(ui, vol, &env, height, progress, &mut actions);
                     }
                 }
             });
@@ -657,12 +1045,13 @@ pub(crate) fn overview_with_intro(
 fn render_volume_card(
     ui: &mut Ui,
     vol: &DiskInfo,
-    state: &AppState,
-    pal: &ThemePalette,
+    env: &CardEnv<'_, '_>,
     h: f32,
     progress: f32,
     actions: &mut Vec<OverviewAction>,
 ) {
+    let (state, pal, opts) = (env.state, env.pal, env.opts);
+    let strings = opts.strings;
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
@@ -677,38 +1066,46 @@ fn render_volume_card(
     p.rect_filled(rect, 12, scale_alpha(accent, active * 0.032));
     let y = rect.center().y;
     let compact = rect.width() < 700.;
+    let known = vol.has_known_capacity();
     let name_x = rect.left() + if compact { 64. } else { 82. };
-    let info_w = (rect.width() * 0.26).clamp(135., 250.);
-    let gauge_x = name_x + info_w;
     let gauge_end = rect.right() - if compact { 141. } else { 155. };
+    let info_w = (rect.width() * 0.26)
+        .clamp(135., 250.)
+        .min((gauge_end - name_x - 60.).max(70.));
+    let gauge_x = name_x + info_w;
     let gauge = Rect::from_min_size(
         pos2(gauge_x, y - 13.),
         vec2((gauge_end - gauge_x).max(1.), 7.),
     );
-    let base = match vol.gauge_level() {
-        GaugeLevel::Green if pal.is_dark => Color32::from_rgb(55, 218, 173),
-        GaugeLevel::Red if pal.is_dark => Color32::from_rgb(255, 99, 123),
-        _ => gauge_color(vol.gauge_level(), pal),
+    let base = if !known {
+        muted
+    } else {
+        match vol.gauge_level() {
+            GaugeLevel::Green if pal.is_dark => Color32::from_rgb(55, 218, 173),
+            GaugeLevel::Red if pal.is_dark => Color32::from_rgb(255, 99, 123),
+            _ => gauge_color(vol.gauge_level(), pal),
+        }
     };
     let drive_center = pos2(
         rect.left() + if compact { 33. } else { 42. },
         y - active * 2.,
     );
     drive_icon(&p, drive_center, base, pal);
-    let path = vol.mount_path.to_string_lossy();
-    let name = if vol.name == path || vol.name.is_empty() {
+    let raw_path = vol.mount_path.to_string_lossy();
+    let path = mask_if_streamer(&raw_path, opts);
+    let name: String = if vol.name == raw_path || vol.name.is_empty() {
         if vol.is_removable {
-            "Removable drive"
+            strings.ov_removable_drive_name().into_owned()
         } else {
-            "Local drive"
+            strings.ov_local_drive_name().into_owned()
         }
     } else {
-        &vol.name
+        volume_display_name(vol, opts)
     };
     let label = if cfg!(windows) && path.ends_with('\\') {
         format!("{} ({})", name, path.trim_end_matches('\\'))
     } else {
-        name.to_owned()
+        name
     };
     let name_rect = line(
         &p,
@@ -719,23 +1116,24 @@ fn render_volume_card(
         fg,
     );
     let show_badge = vol.is_system && name_rect.right() + 58. < gauge_x;
+    let system_badge = strings.ov_system_badge();
     if show_badge {
         let badge = Rect::from_center_size(pos2(name_rect.right() + 31., y - 11.), vec2(49., 19.));
         p.rect_filled(badge, 5, scale_alpha(accent, 0.11));
         p.text(
             badge.center(),
             Align2::CENTER_CENTER,
-            "System",
+            system_badge.as_ref(),
             title(ui, 11.),
             accent,
         );
     }
     let media = match vol.media_type {
-        DriveMediaType::Ssd => "SSD",
-        DriveMediaType::Hdd => "HDD",
-        DriveMediaType::Network => "Network",
-        DriveMediaType::Cloud => "Cloud",
-        DriveMediaType::Unknown => "",
+        DriveMediaType::Ssd => "SSD".to_string(),
+        DriveMediaType::Hdd => "HDD".to_string(),
+        DriveMediaType::Network => strings.ov_media_network().into_owned(),
+        DriveMediaType::Cloud => strings.ov_media_cloud().into_owned(),
+        DriveMediaType::Unknown => String::new(),
     };
     let mount = if cfg!(windows) && path.ends_with('\\') {
         ""
@@ -743,10 +1141,10 @@ fn render_volume_card(
         &path
     };
     let meta = [
-        media,
+        media.as_str(),
         vol.filesystem.as_str(),
         if vol.is_system && !show_badge {
-            "System"
+            system_badge.as_ref()
         } else {
             ""
         },
@@ -764,20 +1162,20 @@ fn render_volume_card(
         FontId::proportional(13.),
         muted,
     );
+    let alt = (state.alt_purgeable_held || ui.input(|i| i.modifiers.alt))
+        && vol.purgeable_bytes > 0
+        && known;
+    let (free_caption, used_caption) = volume_captions(vol, state.size_unit, strings, alt);
     resp.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::Role::Group,
             true,
-            format!(
-                "{label}, {meta}, {} free of {}",
-                format_size(vol.available_bytes, state.size_unit),
-                format_size(vol.total_bytes, state.size_unit)
-            ),
+            format!("{label}, {meta}, {free_caption}"),
         )
     });
-    resp.on_hover_text(format!("{}   {}", vol.name, path));
+    resp.on_hover_text(format!("{}   {}", label, path));
 
-    let ratio = vol.usage_ratio() as f32;
+    let ratio = if known { vol.usage_ratio() as f32 } else { 0. };
     p.rect_filled(gauge, 4, scale_alpha(fg, 0.10));
     let width = gauge.width() * ratio * progress;
     if width > 0.1 {
@@ -804,9 +1202,6 @@ fn render_volume_card(
         p.circle_filled(mid.left_center(), r, from);
         p.circle_filled(mid.right_center(), r, base);
     }
-    let alt = (state.alt_purgeable_held || ui.input(|i| i.modifiers.alt))
-        && vol.purgeable_bytes > 0
-        && vol.total_bytes > 0;
     if alt {
         let purge =
             (gauge.width() * vol.purgeable_bytes as f32 / vol.total_bytes as f32).min(width);
@@ -819,7 +1214,9 @@ fn render_volume_card(
             accent,
         );
     }
-    let pct_color = if pal.is_dark {
+    let pct_color = if !known {
+        muted
+    } else if pal.is_dark {
         base
     } else {
         base.lerp_to_gamma(fg, 0.38)
@@ -827,39 +1224,20 @@ fn render_volume_card(
     let pct = p.text(
         pos2(gauge_end, y + 11.),
         Align2::RIGHT_CENTER,
-        format!("{:.1}%", ratio * 100.),
+        volume_percent_text(vol),
         title(ui, 13.),
         pct_color,
     );
-    let k = hover(
-        ui,
-        ui.make_persistent_id(("gauge", &vol.id)),
-        ui.rect_contains_pointer(gauge.expand(6.)),
-    );
-    let total = format_size(vol.total_bytes, state.size_unit);
-    for (caption, opacity) in [
-        (
-            if alt {
-                format!(
-                    "{} purgeable",
-                    format_size(vol.purgeable_bytes, state.size_unit)
-                )
-            } else {
-                format!(
-                    "{} free of {total}",
-                    format_size(vol.available_bytes, state.size_unit)
-                )
-            },
-            1. - k,
-        ),
-        (
-            format!(
-                "{} used of {total}",
-                format_size(vol.used_bytes, state.size_unit)
-            ),
-            k,
-        ),
-    ] {
+    let k = if known {
+        hover(
+            ui,
+            ui.make_persistent_id(("gauge", &vol.id)),
+            ui.rect_contains_pointer(gauge.expand(6.)),
+        )
+    } else {
+        0.
+    };
+    for (caption, opacity) in [(free_caption, 1. - k), (used_caption, k)] {
         if opacity > 0.001 {
             line(
                 &p,
@@ -881,7 +1259,16 @@ fn render_volume_card(
             is_hdd: vol.media_type == DriveMediaType::Hdd,
         };
         let btn = Rect::from_center_size(pos2(rect.right() - 87., y), vec2(89., 36.));
-        if button(ui, pal, btn, "Scan", Some(Icon::Scan), Kind::Soft).clicked() {
+        if button(
+            ui,
+            pal,
+            btn,
+            strings.ov_scan_button().as_ref(),
+            Some(Icon::Scan),
+            Kind::Soft,
+        )
+        .clicked()
+        {
             actions.push(scan(false));
         }
         let more = button(
@@ -892,13 +1279,13 @@ fn render_volume_card(
             Some(Icon::More),
             Kind::Quiet,
         )
-        .on_hover_text("Drive options");
+        .on_hover_text(strings.ov_drive_options_label().as_ref());
         egui::Popup::menu(&more).show(|ui| {
-            if ui.button("Scan as Administrator").clicked() {
+            if ui.button(strings.ov_scan_as_admin().as_ref()).clicked() {
                 actions.push(scan(true));
                 ui.close();
             }
-            if ui.button("Quick Rescan").clicked() {
+            if ui.button(strings.ov_quick_rescan().as_ref()).clicked() {
                 actions.push(OverviewAction::QuickRescan {
                     path: vol.mount_path.clone(),
                     label: vol.name.clone(),
@@ -906,7 +1293,10 @@ fn render_volume_card(
                 });
                 ui.close();
             }
-            if ui.button("Reveal in File Manager").clicked() {
+            if ui
+                .button(strings.ov_reveal_in_file_manager().as_ref())
+                .clicked()
+            {
                 actions.push(OverviewAction::RevealPath(vol.mount_path.clone()));
                 ui.close();
             }
@@ -950,18 +1340,22 @@ fn drive_icon(p: &Painter, c: Pos2, led: Color32, pal: &ThemePalette) {
     paint_ambient_glow(p, light, 6., scale_alpha(led, 0.28));
     p.circle_filled(light, 1.9, led);
 }
+
 fn render_starred_card(
     ui: &mut Ui,
     path: &std::path::Path,
-    palette: &ThemePalette,
+    env: &CardEnv<'_, '_>,
     actions: &mut Vec<OverviewAction>,
 ) {
+    let (palette, opts) = (env.pal, env.opts);
+    let strings = opts.strings;
     let label = path
         .file_name()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
-        .unwrap_or("Folder")
-        .to_string();
+        .map_or_else(|| strings.ov_folder_fallback_name().into_owned(), str::to_string);
+    let raw_path = path.to_string_lossy();
+    let shown_path = mask_if_streamer(&raw_path, opts);
 
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 70.), Sense::hover());
     let p = ui.painter();
@@ -974,7 +1368,7 @@ fn render_starred_card(
     );
     let x = rect.left() + 62.;
     let y = rect.center().y;
-    let width = rect.width() - 260.;
+    let width = (rect.width() - 260.).max(1.);
     line(
         p,
         pos2(x, y - 11.),
@@ -987,18 +1381,27 @@ fn render_starred_card(
         p,
         pos2(x, y + 11.),
         width,
-        &path.to_string_lossy(),
+        &shown_path,
         FontId::proportional(13.),
         to_color32(palette.text_secondary),
     );
-    resp.on_hover_text(path.to_string_lossy());
+    resp.on_hover_text(&shown_path);
     let ui = &mut ui.new_child(
         egui::UiBuilder::new()
             .id_salt(("star", path))
             .max_rect(rect),
     );
     let scan = Rect::from_center_size(pos2(rect.right() - 140., y), vec2(90., 36.));
-    if button(ui, palette, scan, "Scan", Some(Icon::Scan), Kind::Soft).clicked() {
+    if button(
+        ui,
+        palette,
+        scan,
+        strings.ov_scan_button().as_ref(),
+        Some(Icon::Scan),
+        Kind::Soft,
+    )
+    .clicked()
+    {
         actions.push(OverviewAction::ScanVolume {
             path: path.to_path_buf(),
             label,
@@ -1007,7 +1410,16 @@ fn render_starred_card(
         });
     }
     let unpin = Rect::from_center_size(pos2(rect.right() - 50., y), vec2(80., 36.));
-    if button(ui, palette, unpin, "Unpin", None, Kind::Quiet).clicked() {
+    if button(
+        ui,
+        palette,
+        unpin,
+        strings.ov_unpin_button().as_ref(),
+        None,
+        Kind::Quiet,
+    )
+    .clicked()
+    {
         actions.push(OverviewAction::UnstarFolder(path.to_path_buf()));
     }
 }

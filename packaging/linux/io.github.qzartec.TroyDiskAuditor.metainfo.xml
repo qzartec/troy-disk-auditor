@@ -16,9 +16,11 @@
       usage in an interactive sunburst map with direct vertical owner filtering.
     </p>
     <p>
-      Includes a topology-aware RAM-buffered Backup engine (Copy and parallel SIMD ZIP) with dual-layer
-      read/write progress, smart per-HDD parallel queuing, trace-free cancel rollback, a safe staging
-      Collector with XLSX export, and explicit deletion confirmation with a 10-second cancel countdown.
+      Includes a transactional, topology-aware RAM-buffered Backup engine (Copy and parallel SIMD ZIP)
+      with CRC32/SHA-256 verification, optional backup generations, strict All-or-Nothing Move barriers,
+      two-step verified Restore with Zip Slip and archive-bomb protection, self-healing cooperative
+      retries, startup crash recovery, rotating JSONL diagnostics, a safe staging Collector with XLSX
+      export, FreeDesktop Trash 1.0 integration, and 6 built-in UI languages.
       Provided AS IS under the Apache License 2.0 without warranty or liability of any kind.
     </p>
   </description>
@@ -49,6 +51,12 @@
   <url type="bugtracker">https://github.com/qzartec/troy-disk-auditor/issues</url>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.9.0" date="2026-12-26">
+      <url type="details">https://github.com/qzartec/troy-disk-auditor/releases/tag/v0.9.0-1.fc45</url>
+      <description>
+        <p>Transactional atomic writes with CRC32/SHA-256 verification and optional backup generations, strict All-or-Nothing Move barriers, two-step verified Restore wizard with Zip Slip and archive-bomb pre-flight guards, self-healing cooperative retry engine with SMB reconnection and cloud OAuth2 single-flight refresh, startup CrashRecoveryJanitor and cooperative shutdown, rotating JSONL diagnostics with Retry Failed Items, native FreeDesktop Trash 1.0 support, adaptive soft node cap, in-place Rescan Folder, improved Streamer Mode, 6 UI localizations, and refreshed 0.9.0 screenshots.</p>
+      </description>
+    </release>
     <release version="0.8.0" date="2026-12-25">
       <url type="details">https://github.com/qzartec/troy-disk-auditor/releases/tag/v0.8.0-1.fc45</url>
       <description>

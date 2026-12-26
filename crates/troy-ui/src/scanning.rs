@@ -325,3 +325,5 @@ fn render_scan_card(
         );
     }
 }
+
+

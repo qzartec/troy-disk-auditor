@@ -1,5 +1,45 @@
 # Troy Disk Auditor — Release Notes
 
+## 0.9.0.1
+
+Major reliability, data-integrity, and usability release introducing transactional atomic writes with CRC32/SHA-256 verification, a full two-step verified Restore engine, self-healing cooperative retries across local, SMB, and cloud storage, startup crash recovery with cooperative shutdown, rich JSONL diagnostics, OneDrive/Cloud Filter placeholder scanning, privileged helper IPC, in-place folder rescanning, improved Streamer Mode, and 6 built-in UI languages.
+
+### New Features
+- **Transactional atomic writes & checksum verification**: Backups, settings, and exported reports now use durable `sync_all` flushes with a three-phase atomic swap, CRC32 and SHA-256 integrity verification, read-back verification before source removal on Move operations, and optional multi-generation backup retention.
+- **Strict All-or-Nothing Move barrier & native Recycle Bin**: Move workflows enforce an All-or-Nothing completion barrier before touching source files, and Trash deletions now invoke the native Windows `IFileOperation` Recycle Bin API so deleted items appear reliably in the system Recycle Bin.
+- **Two-step verified Restore engine & wizard**: Added a dedicated Restore engine and two-step Restore wizard supporting both Copy and ZIP backups, with pre-flight validation against Zip Slip path traversal, archive bombs, symlinks, and free-space exhaustion before extracting a single byte.
+- **Self-healing cooperative retry engine**: Transient I/O, lock, network, and cloud errors now recover automatically via cooperative retries (`0 ms` immediate retry escalating to exponential backoff with jitter), automatic SMB share reconnection, `Retry-After` throttling, and single-flight OAuth2 token refresh for cloud storage.
+- **Startup crash recovery & cooperative shutdown**: A startup `CrashRecoveryJanitor` detects and cleans or surfaces leftover temporary staging artifacts from unexpected power loss or crashes, while window close (`CancelClose`) and `Ctrl+C` signals trigger cooperative shutdown confirmation when active backup or deletion tasks are in flight.
+- **OneDrive/Cloud Filter scanning, in-place Rescan & helper IPC**: Added accurate detection of OneDrive and Cloud Filter placeholders with optional explicit hydration during backup, adaptive `soft_node_cap` sizing for large trees, in-place `Rescan Folder` updates without losing navigation state, and a real privileged `troy-disk-helper` IPC transport for elevated scans.
+
+### Diagnostics & Stability
+- **Rich diagnostics & Retry Failed Items**: Surfaced structured `RichError` failure summaries directly in the Task Queue and failure history alongside a rotating JSONL diagnostic log and one-click `Retry Failed Items` for partial transfer failures.
+
+### Interface
+- **6 built-in UI languages & improved Streamer Mode**: Added full UI localization across English, German, Spanish, French, Russian, and Simplified Chinese, enhanced Streamer Mode masking for sensitive paths and labels, and refreshed all product screenshots for `v0.9.0`.
+
+- Synchronized with Fedora `0.9.0-1.fc45` from the same source tree.
+
+## 0.9.0-1.fc45
+
+Major reliability, data-integrity, and usability release introducing transactional atomic writes with CRC32/SHA-256 verification, a full two-step verified Restore engine, self-healing cooperative retries across local, SMB, and cloud storage, startup crash recovery with cooperative shutdown, rich JSONL diagnostics, FreeDesktop Trash 1.0 integration, privileged helper IPC, in-place folder rescanning, improved Streamer Mode, and 6 built-in UI languages.
+
+### New Features
+- **Transactional atomic writes & checksum verification**: Backups, settings, and exported reports now use durable `sync_all` flushes with a three-phase atomic swap, CRC32 and SHA-256 integrity verification, read-back verification before source removal on Move operations, and optional multi-generation backup retention.
+- **Strict All-or-Nothing Move barrier & FreeDesktop Trash 1.0**: Move workflows enforce an All-or-Nothing completion barrier before touching source files, and Trash deletions now write compliant FreeDesktop Trash 1.0 entries (`files/` and `.trashinfo`) so deleted items integrate cleanly with Linux desktop environments.
+- **Two-step verified Restore engine & wizard**: Added a dedicated Restore engine and two-step Restore wizard supporting both Copy and ZIP backups, with pre-flight validation against Zip Slip path traversal, archive bombs, symlinks, and free-space exhaustion before extracting a single byte.
+- **Self-healing cooperative retry engine**: Transient I/O, lock, network, and cloud errors now recover automatically via cooperative retries (`0 ms` immediate retry escalating to exponential backoff with jitter), automatic SMB reconnection, `Retry-After` throttling, and single-flight OAuth2 token refresh for cloud storage.
+- **Startup crash recovery & cooperative shutdown**: A startup `CrashRecoveryJanitor` detects and cleans or surfaces leftover temporary staging artifacts from unexpected power loss or crashes, while window close (`CancelClose`) and `Ctrl+C` signals trigger cooperative shutdown confirmation when active backup or deletion tasks are in flight.
+- **Adaptive soft node cap, in-place Rescan & helper IPC**: Added adaptive `soft_node_cap` sizing for massive directory trees, in-place `Rescan Folder` updates without losing navigation state, and a real privileged `troy-disk-helper` IPC transport for elevated scans.
+
+### Diagnostics & Stability
+- **Rich diagnostics & Retry Failed Items**: Surfaced structured `RichError` failure summaries directly in the Task Queue and failure history alongside a rotating JSONL diagnostic log and one-click `Retry Failed Items` for partial transfer failures.
+
+### Interface & Packaging
+- **6 built-in UI languages, improved Streamer Mode & refreshed screenshots**: Added full UI localization across English, German, Spanish, French, Russian, and Simplified Chinese, enhanced Streamer Mode masking for sensitive paths and labels, and updated all repository and AppStream screenshots for `v0.9.0`.
+
+- Synchronized with Windows `0.9.0.1` from the same source tree.
+
 ## 0.8.0.1
 
 Maintenance and distribution release standardizing a clean, comment-free Rust source tree with automated repository hygiene checks and synchronized cross-platform packages.

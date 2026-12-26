@@ -2,12 +2,17 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+#[cfg(not(windows))]
+use std::time::Duration;
 
 use troy_model::MotionPreset;
 
 use crate::safety::TargetOs;
+use crate::storage_ops::is_cloud_placeholder_metadata;
 
 pub const MAX_TEXT_PREVIEW_BYTES: usize = 16 * 1024;
+#[cfg(not(windows))]
+const CHILD_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileManagerCommandSpec {
@@ -15,14 +20,36 @@ pub struct FileManagerCommandSpec {
     pub args: Vec<String>,
 }
 
+fn is_windows_style_path_bytes(bytes: &[u8]) -> bool {
+    (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\')
+        || (bytes.len() >= 2 && bytes[0] == b'\\' && bytes[1] == b'\\')
+}
+
 #[must_use]
 pub fn percent_encode_file_uri(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
+    let raw_bytes: Vec<u8> = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            path.as_os_str().as_bytes().to_vec()
+        }
+        #[cfg(not(unix))]
+        {
+            path.to_string_lossy().as_bytes().to_vec()
+        }
+    };
+
+    let convert_backslash = is_windows_style_path_bytes(&raw_bytes);
     let mut out = String::from("file://");
-    if !raw.starts_with('/') {
+    if !raw_bytes.starts_with(b"/") && !(convert_backslash && raw_bytes.starts_with(b"\\\\")) {
         out.push('/');
     }
-    for byte in raw.bytes() {
+    for &raw_byte in &raw_bytes {
+        let byte = if convert_backslash && raw_byte == b'\\' {
+            b'/'
+        } else {
+            raw_byte
+        };
         let keep = byte.is_ascii_alphanumeric()
             || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~' | b':');
         if keep {
@@ -38,13 +65,14 @@ pub fn percent_encode_file_uri(path: &Path) -> String {
 #[must_use]
 pub fn build_reveal_command(path: &Path, os: TargetOs) -> FileManagerCommandSpec {
     match os {
-        TargetOs::Windows => FileManagerCommandSpec {
-            program: "explorer.exe".to_string(),
-            args: vec![
-                "/select,".to_string(),
-                path.to_string_lossy().into_owned(),
-            ],
-        },
+        TargetOs::Windows => {
+            let cleaned = troy_model::path_norm::strip_windows_verbatim_prefix(&path.to_string_lossy())
+                .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+            FileManagerCommandSpec {
+                program: "explorer.exe".to_string(),
+                args: vec!["/select,".to_string(), cleaned],
+            }
+        }
         TargetOs::Linux => {
             let uri = percent_encode_file_uri(path);
             FileManagerCommandSpec {
@@ -72,12 +100,130 @@ pub struct OsFileManagerBridge;
 
 impl FileManagerBridge for OsFileManagerBridge {
     fn reveal_in_file_manager(&self, path: &Path) -> Result<(), String> {
-        let spec = build_reveal_command(path, TargetOs::current());
-        Command::new(&spec.program)
-            .args(&spec.args)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("failed to launch {}: {e}", spec.program))
+        #[cfg(windows)]
+        {
+            if reveal_windows_shell_api(path).is_ok() {
+                return Ok(());
+            }
+            let spec = build_reveal_command(path, TargetOs::Windows);
+            Command::new(&spec.program)
+                .args(&spec.args)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("failed to launch {}: {e}", spec.program))
+        }
+        #[cfg(not(windows))]
+        {
+            let spec = build_reveal_command(path, TargetOs::Linux);
+            let mut child = Command::new(&spec.program)
+                .args(&spec.args)
+                .spawn()
+                .map_err(|e| format!("failed to launch {}: {e}", spec.program))?;
+            wait_child_with_timeout(&mut child, CHILD_WAIT_TIMEOUT)
+                .map_err(|e| format!("{} failed: {e}", spec.program))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn reveal_windows_shell_api(path: &Path) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ILCreateFromPathW(psz_path: *const u16) -> *mut c_void;
+        fn ILFree(pidl: *mut c_void);
+        fn SHOpenFolderAndSelectItems(
+            pidl_folder: *const c_void,
+            cidl: u32,
+            apidl: *const *const c_void,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct PidlGuard(*mut c_void);
+    impl Drop for PidlGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { ILFree(self.0) };
+            }
+        }
+    }
+
+    let cleaned = troy_model::path_norm::strip_windows_verbatim_prefix(&path.to_string_lossy())
+        .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+    let wide: Vec<u16> = Path::new(&cleaned)
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let hr_init = unsafe {
+        CoInitializeEx(
+            ptr::null_mut(),
+            COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+        )
+    };
+    let _com = ComGuard(hr_init == 0 || hr_init == 1);
+
+    let pidl = unsafe { ILCreateFromPathW(wide.as_ptr()) };
+    if pidl.is_null() {
+        return Err("ILCreateFromPathW returned null".to_string());
+    }
+    let _pidl_guard = PidlGuard(pidl);
+
+    let hr = unsafe { SHOpenFolderAndSelectItems(pidl, 0, ptr::null(), 0) };
+    if hr >= 0 {
+        Ok(())
+    } else {
+        Err(format!("SHOpenFolderAndSelectItems failed: 0x{:08X}", hr as u32))
+    }
+}
+
+#[cfg(not(windows))]
+fn wait_child_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(format!("exited with status {status}"));
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("timed out waiting for child process".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
     }
 }
 
@@ -220,7 +366,11 @@ pub fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         if seg_len < 2 || i + seg_len > bytes.len() {
             return None;
         }
-        if matches!(marker, 0xC0..=0xC3) && seg_len >= 7 {
+        if matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        ) && seg_len >= 7
+        {
             let h = u32::from(u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]));
             let w = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
             return Some((w, h));
@@ -250,14 +400,34 @@ pub fn detect_image_info(bytes: &[u8]) -> Option<(u32, u32, &'static str)> {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsPreviewProvider;
 
+fn cloud_placeholder_preview(path: &Path, title: String, size_bytes: u64) -> PreviewContent {
+    PreviewContent {
+        path: path.to_path_buf(),
+        title,
+        size_bytes,
+        mime_hint: "application/x-cloud-placeholder".to_string(),
+        kind: PreviewKind::MetadataOnly,
+    }
+}
+
 impl PreviewProvider for OsPreviewProvider {
     fn load_preview(&self, path: &Path) -> Result<PreviewContent, String> {
-        let meta = std::fs::metadata(path)
+        let sym_meta = std::fs::symlink_metadata(path)
             .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
         let title = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
+
+        if is_cloud_placeholder_metadata(&sym_meta) {
+            return Ok(cloud_placeholder_preview(path, title, sym_meta.len()));
+        }
+
+        let meta = if sym_meta.file_type().is_symlink() {
+            std::fs::metadata(path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?
+        } else {
+            sym_meta
+        };
         let size_bytes = meta.len();
 
         if meta.is_dir() {
@@ -266,6 +436,20 @@ impl PreviewProvider for OsPreviewProvider {
                 title,
                 size_bytes: 0,
                 mime_hint: "inode/directory".to_string(),
+                kind: PreviewKind::MetadataOnly,
+            });
+        }
+
+        if is_cloud_placeholder_metadata(&meta) {
+            return Ok(cloud_placeholder_preview(path, title, size_bytes));
+        }
+
+        if !meta.file_type().is_file() {
+            return Ok(PreviewContent {
+                path: path.to_path_buf(),
+                title,
+                size_bytes: 0,
+                mime_hint: "inode/special".to_string(),
                 kind: PreviewKind::MetadataOnly,
             });
         }
@@ -449,16 +633,23 @@ fn os_is_on_battery() -> bool {
 
 #[cfg(not(windows))]
 fn os_prefers_reduced_motion() -> bool {
-    let Ok(out) = Command::new("gsettings")
+    use std::process::Stdio;
+    let Ok(mut child) = Command::new("gsettings")
         .args(["get", "org.gnome.desktop.interface", "enable-animations"])
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
     else {
         return false;
     };
-    if !out.status.success() {
+    if wait_child_with_timeout(&mut child, CHILD_WAIT_TIMEOUT).is_err() {
         return false;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let Some(mut stdout) = child.stdout.take() else {
+        return false;
+    };
+    let mut text = String::new();
+    let _ = stdout.read_to_string(&mut text);
     matches!(parse_gnome_enable_animations(&text), Some(false))
 }
 
@@ -506,6 +697,5 @@ impl MotionPreferencesProvider for MockMotionPreferencesProvider {
         self.on_battery
     }
 }
-
 
 

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use troy_model::{NodeId, ScanProgress};
+use troy_model::{NodeId, RichError, ScanProgress};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UiStateKind {
@@ -88,6 +88,60 @@ pub struct BreadcrumbSegment {
     pub node_id: NodeId,
     pub label: String,
     pub bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationFailureItem {
+    pub path: PathBuf,
+    pub reason: String,
+    pub rich_error: Option<RichError>,
+}
+
+impl OperationFailureItem {
+    #[must_use]
+    pub fn new(
+        path: impl Into<PathBuf>,
+        reason: impl Into<String>,
+        rich_error: Option<RichError>,
+    ) -> Self {
+        Self {
+            path: path.into(),
+            reason: reason.into(),
+            rich_error,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationFailureReport {
+    pub id: u64,
+    pub operation: String,
+    pub succeeded_count: usize,
+    pub freed_bytes: u64,
+    pub failed_items: Vec<OperationFailureItem>,
+    pub summary_error: Option<RichError>,
+}
+
+impl OperationFailureReport {
+    #[must_use]
+    pub fn failed_count(&self) -> usize {
+        self.failed_items.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.failed_items.is_empty() && self.summary_error.is_none()
+    }
+
+    #[must_use]
+    pub fn first_error_summary(&self) -> Option<&str> {
+        if let Some(item) = self.failed_items.first() {
+            return Some(item.reason.as_str());
+        }
+        self.summary_error
+            .as_ref()
+            .map(|e| e.technical_detail.as_str())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

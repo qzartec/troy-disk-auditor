@@ -259,12 +259,51 @@ pub struct MapKey {
     pinned: Option<LegendGroup>,
     active_group: Option<LegendGroup>,
     pointer_over_legend: bool,
+    enlarged: Vec<EnlargedLabel>,
+}
+
+enum EnlargedLabel {
+    Header {
+        at: Pos2,
+        text: String,
+        sync_k: f32,
+        base_size: f32,
+        compact: bool,
+        ink: Color32,
+        right: f32,
+    },
+    Category {
+        at: Pos2,
+        color: Color32,
+        label: String,
+        sync_k: f32,
+        cat_font: f32,
+        dot_r: f32,
+        ink: Color32,
+        right: f32,
+    },
+}
+
+impl EnlargedLabel {
+    fn sync_k(&self) -> f32 {
+        match self {
+            Self::Header { sync_k, .. } | Self::Category { sync_k, .. } => *sync_k,
+        }
+    }
 }
 
 impl MapKey {
     pub fn clear(&mut self) {
         self.symbols.clear();
         self.highlights.clear();
+        self.pointer_over_legend = false;
+        self.enlarged.clear();
+    }
+
+    pub(crate) fn release_pointer(&mut self) {
+        self.pointer_over_legend = false;
+        self.enlarged.clear();
+        self.active_group = self.pinned;
     }
 
     pub(crate) fn active_group(&self) -> Option<LegendGroup> {
@@ -273,6 +312,7 @@ impl MapKey {
 
     pub(crate) fn clear_pinned(&mut self) {
         self.pinned = None;
+        self.active_group = None;
     }
 
     pub(crate) fn pointer_over_legend(&self) -> bool {
@@ -304,14 +344,18 @@ impl MapKey {
         });
     }
 
+    #[allow(dead_code)]
     pub fn paint_symbols(&self, p: &Painter, center: Pos2, state: &AppState) {
+        let lifts: Vec<(usize, f32)> = state.clock.motion.sector_lifts().collect();
+        self.paint_symbols_with_lifts(p, center, &lifts);
+    }
+
+    pub(crate) fn paint_symbols_with_lifts(&self, p: &Painter, center: Pos2, lifts: &[(usize, f32)]) {
         for marker in &self.symbols {
-            let lift = state
-                .clock
-                .motion
-                .sector_lifts()
+            let lift = lifts
+                .iter()
                 .find(|(id, _)| Some(NodeId(*id as u32)) == marker.node)
-                .map_or(0., |(_, px)| px);
+                .map_or(0., |&(_, px)| px);
             let at = center + egui::Vec2::angled(marker.angle) * (marker.radius + lift);
             icon(p, at, marker.glyph, scale_alpha(marker.ink, 0.92));
         }
@@ -357,7 +401,7 @@ impl MapKey {
             })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn paint_legend(
         &mut self,
         ui: &Ui,
@@ -370,8 +414,101 @@ impl MapKey {
         present_categories: [bool; 8],
         strings: &dyn TroyStrings,
     ) {
+        self.paint_legend_deferred(
+            ui,
+            p,
+            area,
+            pal,
+            texture,
+            compact,
+            hovered,
+            present_categories,
+            strings,
+        );
+        self.paint_deferred_labels(ui, p);
+    }
+
+    pub(crate) fn paint_deferred_labels(&mut self, ui: &Ui, p: &Painter) {
+        let mut items = std::mem::take(&mut self.enlarged);
+        items.sort_by(|a, b| a.sync_k().total_cmp(&b.sync_k()));
+        for item in items {
+            match item {
+                EnlargedLabel::Header {
+                    at,
+                    text,
+                    sync_k,
+                    base_size,
+                    compact,
+                    ink,
+                    right,
+                } => {
+                    let text_size = base_size * (1.0 + sync_k);
+                    let text_pos = if compact {
+                        at + vec2(21. + 2.0 * sync_k, 0.)
+                    } else {
+                        at + vec2(21. + 2.0 * sync_k, -2.5 * sync_k)
+                    };
+                    if compact {
+                        p.text(text_pos, Align2::LEFT_CENTER, text, title(ui, text_size), ink);
+                    } else {
+                        let avail_w = (right - text_pos.x - 2.0).max(40.0);
+                        let _ = paint_clamped_text(
+                            p,
+                            text_pos,
+                            &text,
+                            title(ui, text_size),
+                            ink,
+                            avail_w * (1.0 + 1.35 * sync_k),
+                        );
+                    }
+                }
+                EnlargedLabel::Category {
+                    at,
+                    color,
+                    label,
+                    sync_k,
+                    cat_font,
+                    dot_r,
+                    ink,
+                    right,
+                } => {
+                    let scaled_dot_r = dot_r * (1.0 + 0.65 * sync_k);
+                    p.circle_filled(at, scaled_dot_r, color);
+                    let text_size = cat_font * (1.0 + sync_k);
+                    let font = if sync_k > 0.05 {
+                        title(ui, text_size)
+                    } else {
+                        FontId::proportional(text_size)
+                    };
+                    let text_pos = at + vec2(13. + 3.5 * sync_k, 0.);
+                    let base_avail = (right - text_pos.x - 2.0).max(40.0);
+                    let avail_cat_w = base_avail * (1.0 + 1.35 * sync_k);
+                    let _ = paint_clamped_text(p, text_pos, &label, font, ink, avail_cat_w);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_legend_deferred(
+        &mut self,
+        ui: &Ui,
+        p: &Painter,
+        area: Rect,
+        pal: &ThemePalette,
+        texture: &TextureHandle,
+        compact: bool,
+        hovered: HoveredLegendState,
+        present_categories: [bool; 8],
+        strings: &dyn TroyStrings,
+    ) {
+        self.enlarged.clear();
         if let Some(LegendGroup::Type(cat)) = self.pinned {
-            if !present_categories[file_category_index(cat)] {
+            if !present_categories
+                .get(file_category_index(cat))
+                .copied()
+                .unwrap_or(false)
+            {
                 self.pinned = None;
             }
         }
@@ -384,7 +521,6 @@ impl MapKey {
         self.highlights.clear();
         self.pointer_over_legend = false;
         let mut hovered_legend_group: Option<LegendGroup> = None;
-        let primary_clicked = ui.input(|i| i.pointer.primary_clicked());
 
         let sector_weight = |group: LegendGroup| -> f32 {
             match group {
@@ -394,17 +530,24 @@ impl MapKey {
             }
         };
 
-        let mut interact_group = |group: LegendGroup, hit: Rect, color: Color32| -> f32 {
-            let inside = ui.rect_contains_pointer(hit);
+        let mut interact_group =
+            |group: LegendGroup, hit: Rect, color: Color32| -> (f32, egui::Response) {
+            let resp = ui.interact(
+                hit,
+                ui.make_persistent_id(("map-legend-hit", group)),
+                egui::Sense::click(),
+            );
+            let inside = resp.hovered();
             if inside {
                 self.pointer_over_legend = true;
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                if primary_clicked {
-                    if self.pinned == Some(group) {
-                        self.pinned = None;
-                    } else {
-                        self.pinned = Some(group);
-                    }
+            }
+            if resp.clicked() {
+                self.pointer_over_legend = true;
+                if self.pinned == Some(group) {
+                    self.pinned = None;
+                } else {
+                    self.pinned = Some(group);
                 }
             }
             let over_legend = inside && !ui.input(|i| i.pointer.any_down());
@@ -435,13 +578,15 @@ impl MapKey {
                 }
             }
             let target_weight = if is_pinned { 1.0 } else { sector_weight(group) };
-            legend_scale_anim(
+            let sync = legend_scale_anim(
                 ui,
                 ui.make_persistent_id(("map-legend-sync", group)),
                 target_weight,
-            )
+            );
+            (sync, resp)
         };
 
+        let mut deferred_enlarged: Vec<EnlargedLabel> = Vec::new();
         let max_header_hit_w = (area.width() - 4.0).max(96.0);
         let mut label = |at: Pos2, name: &str, subtitle: Option<&str>, group: LegendGroup| {
             let swatch_size = if compact {
@@ -468,7 +613,7 @@ impl MapKey {
                     vec2(hit_w, metrics.header_hit_h),
                 )
             };
-            let sync_k = interact_group(group, hit, tint);
+            let (sync_k, _) = interact_group(group, hit, tint);
             let draw_swatch = Rect::from_center_size(at, swatch_size * (1.0 + 0.14 * sync_k));
             if matches!(group, LegendGroup::Folders) {
                 paint_folder_swatch(p, draw_swatch, texture, tint);
@@ -476,24 +621,36 @@ impl MapKey {
                 p.rect_filled(draw_swatch, 2, tint);
             }
             let base_size = if compact { 13.0 } else { metrics.header_font };
-            let text_size = base_size * (1.0 + sync_k);
             let text_pos = if compact {
                 at + vec2(21. + 2.0 * sync_k, 0.)
             } else {
                 at + vec2(21. + 2.0 * sync_k, -2.5 * sync_k)
             };
-            if compact {
-                p.text(text_pos, Align2::LEFT_CENTER, name, title(ui, text_size), text);
+            if sync_k > 0.01 {
+                deferred_enlarged.push(EnlargedLabel::Header {
+                    at,
+                    text: name.to_owned(),
+                    sync_k,
+                    base_size,
+                    compact,
+                    ink: text,
+                    right: area.right(),
+                });
+            } else if compact {
+                p.text(text_pos, Align2::LEFT_CENTER, name, title(ui, base_size), text);
             } else {
                 let avail_w = (area.right() - text_pos.x - 2.0).max(40.0);
                 let _ = paint_clamped_text(
                     p,
                     text_pos,
                     name,
-                    title(ui, text_size),
+                    title(ui, base_size),
                     text,
-                    avail_w * (1.0 + 1.35 * sync_k),
+                    avail_w,
                 );
+            }
+            if !compact {
+                let avail_w = (area.right() - text_pos.x - 2.0).max(40.0);
                 if let Some(sub) = subtitle {
                     let _ = paint_clamped_text(
                         p,
@@ -539,21 +696,15 @@ impl MapKey {
                 }
                 let color = to_color32(legend_pal.map_file_color(category, 0, 0).to_srgba8());
                 let hit = Rect::from_center_size(at, vec2(23., 24.));
-                let sync_k = interact_group(LegendGroup::Type(category), hit, color);
+                let (sync_k, resp) = interact_group(LegendGroup::Type(category), hit, color);
                 p.circle_filled(at, 5.0 * (1.0 + 0.8 * sync_k), color);
-                ui.interact(
-                    hit,
-                    ui.make_persistent_id(("type-dot", category)),
-                    egui::Sense::hover(),
-                )
-                .on_hover_text(strings.file_category_label(category).as_ref());
+                resp.on_hover_text(strings.file_category_label(category).as_ref());
             }
+            self.enlarged = deferred_enlarged;
             self.active_group = hovered_legend_group.or(self.pinned);
             return;
         }
         let max_cat_hit_w = (area.width() - 8.0).max(96.0);
-        let mut deferred_enlarged: Vec<(Pos2, Color32, std::borrow::Cow<'_, str>, f32)> =
-            Vec::new();
         for (visible_idx, category) in ALL_FILE_CATEGORIES
             .into_iter()
             .filter(|&cat| present_categories[file_category_index(cat)])
@@ -579,9 +730,18 @@ impl MapKey {
                 at - vec2(12., metrics.cat_hit_h * 0.5),
                 vec2(hit_w, metrics.cat_hit_h),
             );
-            let sync_k = interact_group(LegendGroup::Type(category), hit, color);
+            let (sync_k, _) = interact_group(LegendGroup::Type(category), hit, color);
             if sync_k > 0.01 {
-                deferred_enlarged.push((at, color, cat_label, sync_k));
+                deferred_enlarged.push(EnlargedLabel::Category {
+                    at,
+                    color,
+                    label: cat_label.into_owned(),
+                    sync_k,
+                    cat_font: metrics.cat_font,
+                    dot_r: metrics.dot_r,
+                    ink: text,
+                    right: area.right(),
+                });
             } else {
                 p.circle_filled(at, metrics.dot_r, color);
                 let text_pos = at + vec2(13., 0.);
@@ -596,21 +756,7 @@ impl MapKey {
                 );
             }
         }
-        deferred_enlarged.sort_by(|a, b| a.3.total_cmp(&b.3));
-        for (at, color, cat_label, sync_k) in deferred_enlarged {
-            let dot_r = metrics.dot_r * (1.0 + 0.65 * sync_k);
-            p.circle_filled(at, dot_r, color);
-            let text_size = metrics.cat_font * (1.0 + sync_k);
-            let font = if sync_k > 0.05 {
-                title(ui, text_size)
-            } else {
-                FontId::proportional(text_size)
-            };
-            let text_pos = at + vec2(13. + 3.5 * sync_k, 0.);
-            let base_avail = (area.right() - text_pos.x - 2.0).max(40.0);
-            let avail_cat_w = base_avail * (1.0 + 1.35 * sync_k);
-            let _ = paint_clamped_text(p, text_pos, cat_label.as_ref(), font, text, avail_cat_w);
-        }
+        self.enlarged = deferred_enlarged;
         self.active_group = hovered_legend_group.or(self.pinned);
     }
 }

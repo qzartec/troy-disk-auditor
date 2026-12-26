@@ -1,17 +1,30 @@
-use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::{Condvar, Mutex};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
+use troy_model::path_norm::{classify_windows_path_bytes, WindowsPathKind};
 use troy_model::DriveMediaType;
 
+use crate::engine::CancellationToken;
 use crate::traits::DeviceProbe;
 
 pub const NETWORK_DEFAULT_CONCURRENCY: usize = 6;
 pub const NETWORK_MIN_CONCURRENCY: usize = 2;
 pub const NETWORK_MAX_CONCURRENCY: usize = 6;
 pub const NETWORK_STALL_THRESHOLD: Duration = Duration::from_millis(750);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PermitOutcome {
+    Success,
+    Error,
+    Abandoned,
+}
 
 pub struct NetworkThrottleController {
     min_concurrency: usize,
@@ -64,20 +77,17 @@ impl NetworkThrottleController {
 
     #[must_use]
     pub fn current_limit(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .limit
+        lock_unpoisoned(&self.state).limit
     }
 
     pub fn record_stall_or_error(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = lock_unpoisoned(&self.state);
         st.clean_streak = 0;
         st.limit = st.limit.saturating_sub(2).max(self.min_concurrency);
     }
 
     pub fn record_fast_success(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = lock_unpoisoned(&self.state);
         st.clean_streak = st.clean_streak.saturating_add(1);
         if st.clean_streak >= 16 && st.limit < self.max_concurrency {
             st.limit += 1;
@@ -87,7 +97,7 @@ impl NetworkThrottleController {
     }
 
     pub fn acquire(&self, is_stopping: impl Fn() -> bool) -> Option<NetworkPermit<'_>> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = lock_unpoisoned(&self.state);
         while st.in_flight >= st.limit {
             if is_stopping() {
                 return None;
@@ -109,20 +119,31 @@ impl NetworkThrottleController {
         })
     }
 
-    fn release_inner(&self, elapsed: Duration, had_error: bool) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    fn release_inner(&self, elapsed: Duration, outcome: PermitOutcome) {
+        let mut st = lock_unpoisoned(&self.state);
         st.in_flight = st.in_flight.saturating_sub(1);
-        if had_error {
-            st.clean_streak = 0;
-            st.limit = st.limit.saturating_sub(2).max(self.min_concurrency);
-        } else if elapsed >= self.stall_threshold {
-            st.clean_streak = 0;
-            st.limit = st.limit.saturating_sub(1).max(self.min_concurrency);
-        } else {
-            st.clean_streak = st.clean_streak.saturating_add(1);
-            if st.clean_streak >= 16 && st.limit < self.max_concurrency {
-                st.limit += 1;
+        match outcome {
+            PermitOutcome::Error => {
                 st.clean_streak = 0;
+                st.limit = st.limit.saturating_sub(2).max(self.min_concurrency);
+            }
+            PermitOutcome::Abandoned => {
+                st.clean_streak = 0;
+                if elapsed >= self.stall_threshold {
+                    st.limit = st.limit.saturating_sub(1).max(self.min_concurrency);
+                }
+            }
+            PermitOutcome::Success => {
+                if elapsed >= self.stall_threshold {
+                    st.clean_streak = 0;
+                    st.limit = st.limit.saturating_sub(1).max(self.min_concurrency);
+                } else {
+                    st.clean_streak = st.clean_streak.saturating_add(1);
+                    if st.clean_streak >= 16 && st.limit < self.max_concurrency {
+                        st.limit += 1;
+                        st.clean_streak = 0;
+                    }
+                }
             }
         }
         self.cv.notify_all();
@@ -138,7 +159,12 @@ pub struct NetworkPermit<'a> {
 impl NetworkPermit<'_> {
     pub fn finish(mut self, had_error: bool) {
         self.released = true;
-        self.ctrl.release_inner(self.started.elapsed(), had_error);
+        let outcome = if had_error {
+            PermitOutcome::Error
+        } else {
+            PermitOutcome::Success
+        };
+        self.ctrl.release_inner(self.started.elapsed(), outcome);
     }
 }
 
@@ -146,9 +172,59 @@ impl Drop for NetworkPermit<'_> {
     fn drop(&mut self) {
         if !self.released {
             self.released = true;
-            self.ctrl.release_inner(self.started.elapsed(), false);
+            self.ctrl
+                .release_inner(self.started.elapsed(), PermitOutcome::Abandoned);
         }
     }
+}
+
+#[must_use]
+pub fn network_host_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    match classify_windows_path_bytes(&raw) {
+        WindowsPathKind::ExtendedUnc {
+            server_and_share_tail,
+        }
+        | WindowsPathKind::StandardUnc {
+            server_and_share_tail,
+        } => {
+            if let Some(host) = server_and_share_tail
+                .split(['\\', '/'])
+                .find(|seg| !seg.is_empty())
+            {
+                return format!("unc:{}", host.to_ascii_lowercase());
+            }
+        }
+        WindowsPathKind::ExtendedDrive { drive_letter, .. } => {
+            return format!("drive:{}", (drive_letter as char).to_ascii_lowercase());
+        }
+        _ => {}
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return format!("drive:{}", (bytes[0] as char).to_ascii_lowercase());
+    }
+    if let Some(scheme_pos) = raw.find("://") {
+        let tail = &raw[scheme_pos + 3..];
+        let host = tail.split(['/', '\\']).next().unwrap_or(tail);
+        if !host.is_empty() {
+            return format!("uri:{}", host.to_ascii_lowercase());
+        }
+    }
+    raw.to_ascii_lowercase()
+}
+
+pub fn network_throttle_for_path(path: &Path) -> Arc<NetworkThrottleController> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, Arc<NetworkThrottleController>>>> =
+        OnceLock::new();
+    let key = network_host_key(path);
+    let mut map = lock_unpoisoned(REGISTRY.get_or_init(|| Mutex::new(HashMap::new())));
+    if map.len() >= 128 && !map.contains_key(&key) {
+        map.retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    map.entry(key)
+        .or_insert_with(|| Arc::new(NetworkThrottleController::default()))
+        .clone()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,6 +304,24 @@ impl ScanScheduler {
         R: Send,
         F: Fn(ScanTask<T>) -> R + Send + Sync,
     {
+        let never_cancelled = CancellationToken::new();
+        Self::execute_cancellable(tasks, probe, &never_cancelled, f)
+    }
+
+    pub fn execute_cancellable<T, R, F>(
+        tasks: Vec<ScanTask<T>>,
+        probe: &dyn DeviceProbe,
+        cancel: &CancellationToken,
+        f: F,
+    ) -> Vec<(u64, R)>
+    where
+        T: Send,
+        R: Send,
+        F: Fn(ScanTask<T>) -> R + Send + Sync,
+    {
+        if cancel.is_stopping() {
+            return Vec::new();
+        }
         let plan = Self::plan(tasks, probe);
         let hdd_groups: Vec<Vec<ScanTask<T>>> = plan.hdd_queues.into_values().collect();
         let parallel_tasks = plan.parallel_tasks;
@@ -236,9 +330,12 @@ impl ScanScheduler {
             || {
                 parallel_tasks
                     .into_par_iter()
-                    .map(|task| {
+                    .filter_map(|task| {
+                        if cancel.is_stopping() {
+                            return None;
+                        }
                         let id = task.id;
-                        (id, f(task))
+                        Some((id, f(task)))
                     })
                     .collect::<Vec<_>>()
             },
@@ -248,6 +345,9 @@ impl ScanScheduler {
                     .flat_map(|queue| {
                         let mut out = Vec::with_capacity(queue.len());
                         for task in queue {
+                            if cancel.is_stopping() {
+                                break;
+                            }
                             let id = task.id;
                             out.push((id, f(task)));
                         }

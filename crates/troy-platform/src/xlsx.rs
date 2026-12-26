@@ -1,25 +1,46 @@
-use std::fs::File;
-use std::io::BufWriter;
+use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 
 use troy_model::{format_size, format_unix_timestamp, CollectorEntry, SizeUnit};
 
+use crate::atomic_tx::{AtomicCommitOptions, AtomicFileTransaction};
 use crate::zip_writer::{ZipCompressionLevel, ZipStreamWriter};
+
+pub const MAX_EXCEL_CELL_UTF16_UNITS: usize = 32_767;
+pub const MAX_DATA_ROWS_PER_SHEET: usize = 1_048_575;
 
 pub fn export_collector_to_xlsx(
     entries: &[CollectorEntry],
     size_unit: SizeUnit,
     out_path: &Path,
 ) -> Result<(), String> {
-    let tmp_path = out_path.with_extension("xlsx.troy_tmp");
-    let result = (|| -> std::io::Result<()> {
-        let file = File::create(&tmp_path)?;
-        let writer = BufWriter::new(file);
+    export_collector_to_xlsx_with_sheet_limit(entries, size_unit, out_path, MAX_DATA_ROWS_PER_SHEET)
+}
+
+pub fn export_collector_to_xlsx_with_sheet_limit(
+    entries: &[CollectorEntry],
+    size_unit: SizeUnit,
+    out_path: &Path,
+    rows_per_sheet: usize,
+) -> Result<(), String> {
+    let chunk_size = rows_per_sheet.clamp(1, MAX_DATA_ROWS_PER_SHEET);
+    let sheet_count = if entries.is_empty() {
+        1
+    } else {
+        entries.len().div_ceil(chunk_size)
+    };
+
+    let tx = AtomicFileTransaction::create(out_path)
+        .map_err(|e| format!("Failed to create XLSX staging file for {}: {e}", out_path.display()))?;
+
+    let write_res = (|| -> io::Result<AtomicFileTransaction> {
+        let writer = BufWriter::with_capacity(64 * 1024, tx);
         let mut zip = ZipStreamWriter::new(writer);
 
+        let content_types = build_content_types_xml(sheet_count);
         zip.write_bytes(
             "[Content_Types].xml",
-            CONTENT_TYPES_XML.as_bytes(),
+            content_types.as_bytes(),
             ZipCompressionLevel::Medium,
         )?;
         zip.write_bytes(
@@ -27,14 +48,16 @@ pub fn export_collector_to_xlsx(
             RELS_XML.as_bytes(),
             ZipCompressionLevel::Medium,
         )?;
+        let workbook = build_workbook_xml(sheet_count);
         zip.write_bytes(
             "xl/workbook.xml",
-            WORKBOOK_XML.as_bytes(),
+            workbook.as_bytes(),
             ZipCompressionLevel::Medium,
         )?;
+        let workbook_rels = build_workbook_rels_xml(sheet_count);
         zip.write_bytes(
             "xl/_rels/workbook.xml.rels",
-            WORKBOOK_RELS_XML.as_bytes(),
+            workbook_rels.as_bytes(),
             ZipCompressionLevel::Medium,
         )?;
         zip.write_bytes(
@@ -43,67 +66,297 @@ pub fn export_collector_to_xlsx(
             ZipCompressionLevel::Medium,
         )?;
 
-        let sheet_xml = build_sheet_xml(entries, size_unit);
-        zip.write_bytes(
-            "xl/worksheets/sheet1.xml",
-            sheet_xml.as_bytes(),
-            ZipCompressionLevel::Medium,
-        )?;
+        for sheet_idx in 0..sheet_count {
+            let start = sheet_idx * chunk_size;
+            let end = (start + chunk_size).min(entries.len());
+            let slice = if start < entries.len() {
+                &entries[start..end]
+            } else {
+                &[]
+            };
+            let sheet_path = format!("xl/worksheets/sheet{}.xml", sheet_idx + 1);
+            let mut reader = SheetXmlStreamReader::new(slice, size_unit);
+            zip.write_stream(
+                &sheet_path,
+                &mut reader,
+                ZipCompressionLevel::Medium,
+                |_| Ok(()),
+            )?;
+        }
 
-        let mut inner = zip.finish()?;
-        use std::io::Write;
-        inner.flush()?;
-        Ok(())
+        let mut buf_writer = zip.finish()?;
+        buf_writer.flush()?;
+        buf_writer
+            .into_inner()
+            .map_err(|e| e.into_error())
     })();
 
-    match result {
-        Ok(()) => {
-            if out_path.exists() {
-                let _ = std::fs::remove_file(out_path);
-            }
-            std::fs::rename(&tmp_path, out_path).map_err(|e| {
-                let _ = std::fs::remove_file(&tmp_path);
+    match write_res {
+        Ok(tx) => {
+            tx.commit(AtomicCommitOptions::default()).map_err(|e| {
                 format!("Failed to finalize XLSX file {}: {e}", out_path.display())
-            })
+            })?;
+            Ok(())
         }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            Err(format!("Failed to write XLSX file {}: {e}", out_path.display()))
-        }
+        Err(e) => Err(format!(
+            "Failed to write XLSX file {}: {e}",
+            out_path.display()
+        )),
     }
 }
 
-fn xml_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
+#[must_use]
+pub fn ooxml_sanitize_and_escape(input: &str) -> String {
+    let mut sanitized = String::with_capacity(input.len());
+    let mut utf16_units = 0usize;
+
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        let code = ch as u32;
+        let valid_xml_1_0 = matches!(code, 0x09 | 0x0A | 0x0D | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF);
+        if !valid_xml_1_0 {
+            i += 1;
+            continue;
+        }
+
+        if ch == '_'
+            && i + 6 < chars.len()
+            && chars[i + 1] == 'x'
+            && chars[i + 2].is_ascii_hexdigit()
+            && chars[i + 3].is_ascii_hexdigit()
+            && chars[i + 4].is_ascii_hexdigit()
+            && chars[i + 5].is_ascii_hexdigit()
+            && chars[i + 6] == '_'
+        {
+            let replacement = "_x005F_";
+            if utf16_units + replacement.len() > MAX_EXCEL_CELL_UTF16_UNITS {
+                break;
+            }
+            sanitized.push_str(replacement);
+            utf16_units += replacement.len();
+            i += 1;
+            continue;
+        }
+
+        let ch_units = ch.len_utf16();
+        if utf16_units + ch_units > MAX_EXCEL_CELL_UTF16_UNITS {
+            break;
+        }
+        sanitized.push(ch);
+        utf16_units += ch_units;
+        i += 1;
+    }
+
+    let mut out = String::with_capacity(sanitized.len());
+    for ch in sanitized.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            c if (c as u32) < 0x20 && c != '\t' && c != '\n' && c != '\r' => {}
             c => out.push(c),
         }
     }
     out
 }
 
-fn inline_str_cell(col: &str, row: usize, style: u32, text: &str) -> String {
-    format!(
-        "<c r=\"{col}{row}\" t=\"inlineStr\" s=\"{style}\"><is><t>{}</t></is></c>",
-        xml_escape(text)
-    )
+fn needs_xml_space_preserve(s: &str) -> bool {
+    s.starts_with(char::is_whitespace)
+        || s.ends_with(char::is_whitespace)
+        || s.contains('\n')
+        || s.contains('\r')
+        || s.contains('\t')
 }
 
-fn num_cell(col: &str, row: usize, style: u32, val: u64) -> String {
-    format!("<c r=\"{col}{row}\" s=\"{style}\"><v>{val}</v></c>")
+fn push_inline_str_cell(out: &mut String, col: &str, row: usize, style: u32, text: &str) {
+    let escaped = ooxml_sanitize_and_escape(text);
+    if needs_xml_space_preserve(text) {
+        out.push_str(&format!(
+            "<c r=\"{col}{row}\" t=\"inlineStr\" s=\"{style}\"><is><t xml:space=\"preserve\">{escaped}</t></is></c>"
+        ));
+    } else {
+        out.push_str(&format!(
+            "<c r=\"{col}{row}\" t=\"inlineStr\" s=\"{style}\"><is><t>{escaped}</t></is></c>"
+        ));
+    }
 }
 
-fn build_sheet_xml(entries: &[CollectorEntry], size_unit: SizeUnit) -> String {
-    let mut xml = String::with_capacity(1024 + entries.len() * 256);
-    xml.push_str(
+fn push_num_cell(out: &mut String, col: &str, row: usize, style: u32, val: u64) {
+    out.push_str(&format!(
+        "<c r=\"{col}{row}\" s=\"{style}\"><v>{val}</v></c>"
+    ));
+}
+
+enum SheetStreamPhase {
+    Header,
+    Rows(usize),
+    Footer,
+    Done,
+}
+
+struct SheetXmlStreamReader<'a> {
+    entries: &'a [CollectorEntry],
+    size_unit: SizeUnit,
+    phase: SheetStreamPhase,
+    pending: Vec<u8>,
+    offset: usize,
+}
+
+impl<'a> SheetXmlStreamReader<'a> {
+    fn new(entries: &'a [CollectorEntry], size_unit: SizeUnit) -> Self {
+        Self {
+            entries,
+            size_unit,
+            phase: SheetStreamPhase::Header,
+            pending: Vec::with_capacity(4096),
+            offset: 0,
+        }
+    }
+
+    fn refill(&mut self) {
+        self.pending.clear();
+        self.offset = 0;
+
+        let mut chunk = String::with_capacity(4096);
+        match self.phase {
+            SheetStreamPhase::Header => {
+                chunk.push_str(SHEET_XML_HEADER);
+                chunk.push_str("<row r=\"1\">");
+                for (col, title) in [
+                    ("A", "Full Path"),
+                    ("B", "Name"),
+                    ("C", "Type"),
+                    ("D", "Created"),
+                    ("E", "Modified"),
+                    ("F", "Size (Bytes)"),
+                    ("G", "Size"),
+                ] {
+                    push_inline_str_cell(&mut chunk, col, 1, 1, title);
+                }
+                chunk.push_str("</row>\n");
+                self.phase = SheetStreamPhase::Rows(0);
+            }
+            SheetStreamPhase::Rows(mut idx) => {
+                let batch_end = (idx + 64).min(self.entries.len());
+                while idx < batch_end {
+                    let entry = &self.entries[idx];
+                    let row = idx + 2;
+                    let path_str = entry.path.to_string_lossy();
+                    let kind = if entry.is_dir { "Folder" } else { "File" };
+                    let created = format_unix_timestamp(entry.created_unix_secs);
+                    let modified = format_unix_timestamp(entry.modified_unix_secs);
+                    let formatted_size = format_size(entry.allocated_bytes, self.size_unit);
+
+                    chunk.push_str(&format!("<row r=\"{row}\">"));
+                    push_inline_str_cell(&mut chunk, "A", row, 0, &path_str);
+                    push_inline_str_cell(&mut chunk, "B", row, 0, &entry.name);
+                    push_inline_str_cell(&mut chunk, "C", row, 0, kind);
+                    push_inline_str_cell(&mut chunk, "D", row, 0, &created);
+                    push_inline_str_cell(&mut chunk, "E", row, 0, &modified);
+                    push_num_cell(&mut chunk, "F", row, 2, entry.allocated_bytes);
+                    push_inline_str_cell(&mut chunk, "G", row, 0, &formatted_size);
+                    chunk.push_str("</row>\n");
+                    idx += 1;
+                }
+                if idx >= self.entries.len() {
+                    self.phase = SheetStreamPhase::Footer;
+                } else {
+                    self.phase = SheetStreamPhase::Rows(idx);
+                }
+            }
+            SheetStreamPhase::Footer => {
+                let last_row = self.entries.len() + 1;
+                chunk.push_str(&format!(
+                    "</sheetData><autoFilter ref=\"A1:G{last_row}\"/></worksheet>"
+                ));
+                self.phase = SheetStreamPhase::Done;
+            }
+            SheetStreamPhase::Done => return,
+        }
+
+        self.pending = chunk.into_bytes();
+    }
+}
+
+impl Read for SheetXmlStreamReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while self.offset >= self.pending.len() {
+            if matches!(self.phase, SheetStreamPhase::Done) {
+                return Ok(0);
+            }
+            self.refill();
+        }
+        let avail = &self.pending[self.offset..];
+        let take = avail.len().min(buf.len());
+        buf[..take].copy_from_slice(&avail[..take]);
+        self.offset += take;
+        Ok(take)
+    }
+}
+
+fn build_content_types_xml(sheet_count: usize) -> String {
+    let mut xml = String::from(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+"#,
+    );
+    for idx in 1..=sheet_count {
+        xml.push_str(&format!(
+            "  <Override PartName=\"/xl/worksheets/sheet{idx}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>\n"
+        ));
+    }
+    xml.push_str("</Types>");
+    xml
+}
+
+fn build_workbook_xml(sheet_count: usize) -> String {
+    let mut xml = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+"#,
+    );
+    for idx in 1..=sheet_count {
+        let name = if sheet_count == 1 {
+            "Collector".to_string()
+        } else {
+            format!("Collector {idx}")
+        };
+        xml.push_str(&format!(
+            "    <sheet name=\"{name}\" sheetId=\"{idx}\" r:id=\"rId{idx}\"/>\n"
+        ));
+    }
+    xml.push_str("  </sheets>\n</workbook>");
+    xml
+}
+
+fn build_workbook_rels_xml(sheet_count: usize) -> String {
+    let mut xml = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+"#,
+    );
+    for idx in 1..=sheet_count {
+        xml.push_str(&format!(
+            "  <Relationship Id=\"rId{idx}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{idx}.xml\"/>\n"
+        ));
+    }
+    let styles_rid = sheet_count + 1;
+    xml.push_str(&format!(
+        "  <Relationship Id=\"rId{styles_rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>\n"
+    ));
+    xml.push_str("</Relationships>");
+    xml
+}
+
+const SHEET_XML_HEADER: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
 <sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>
 <cols>
@@ -116,74 +369,11 @@ fn build_sheet_xml(entries: &[CollectorEntry], size_unit: SizeUnit) -> String {
   <col min="7" max="7" width="16" customWidth="1"/>
 </cols>
 <sheetData>
-"#,
-    );
-
-    xml.push_str("<row r=\"1\">");
-    for (col, title) in [
-        ("A", "Full Path"),
-        ("B", "Name"),
-        ("C", "Type"),
-        ("D", "Created"),
-        ("E", "Modified"),
-        ("F", "Size (Bytes)"),
-        ("G", "Size"),
-    ] {
-        xml.push_str(&inline_str_cell(col, 1, 1, title));
-    }
-    xml.push_str("</row>\n");
-
-    for (idx, entry) in entries.iter().enumerate() {
-        let row = idx + 2;
-        let path_str = entry.path.to_string_lossy();
-        let kind = if entry.is_dir { "Folder" } else { "File" };
-        let created = format_unix_timestamp(entry.created_unix_secs);
-        let modified = format_unix_timestamp(entry.modified_unix_secs);
-        let formatted_size = format_size(entry.allocated_bytes, size_unit);
-
-        xml.push_str(&format!("<row r=\"{row}\">"));
-        xml.push_str(&inline_str_cell("A", row, 0, &path_str));
-        xml.push_str(&inline_str_cell("B", row, 0, &entry.name));
-        xml.push_str(&inline_str_cell("C", row, 0, kind));
-        xml.push_str(&inline_str_cell("D", row, 0, &created));
-        xml.push_str(&inline_str_cell("E", row, 0, &modified));
-        xml.push_str(&num_cell("F", row, 2, entry.allocated_bytes));
-        xml.push_str(&inline_str_cell("G", row, 0, &formatted_size));
-        xml.push_str("</row>\n");
-    }
-
-    let last_row = entries.len() + 1;
-    xml.push_str(&format!(
-        "</sheetData><autoFilter ref=\"A1:G{last_row}\"/></worksheet>"
-    ));
-    xml
-}
-
-const CONTENT_TYPES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-  <Default Extension="xml" ContentType="application/xml"/>
-  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
-  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
-  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
-</Types>"#;
+"#;
 
 const RELS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
-</Relationships>"#;
-
-const WORKBOOK_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-  <sheets>
-    <sheet name="Collector" sheetId="1" r:id="rId1"/>
-  </sheets>
-</workbook>"#;
-
-const WORKBOOK_RELS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
-  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
 </Relationships>"#;
 
 const STYLES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>

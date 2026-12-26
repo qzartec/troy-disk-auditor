@@ -1,8 +1,18 @@
 use std::sync::Arc;
 
-use troy_model::ThemePalette;
+use troy_model::{RichError, ThemePalette};
 
 use crate::strings::{DefaultEnglishStrings, TroyStrings};
+
+#[must_use]
+pub fn rich_error_message(err: &RichError) -> String {
+    let detail = err.technical_detail.trim();
+    if detail.is_empty() {
+        err.summary_i18n_key.clone()
+    } else {
+        detail.to_string()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HostSourceInfo {
@@ -46,17 +56,42 @@ pub fn mask_path_for_streamer(raw: &str, hidden_token: &str) -> String {
     if raw.trim().is_empty() {
         return String::new();
     }
-    let trimmed = raw.trim_end_matches(['/', '\\']);
-    let leaf = trimmed
-        .rsplit(['/', '\\'])
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("");
-    if leaf.is_empty() || leaf == trimmed {
-        hidden_token.to_string()
-    } else {
-        format!("{hidden_token}/{leaf}")
+    let raw = raw.trim();
+    let (body, min_segments) = split_mask_authority(raw);
+    let segments: Vec<&str> = body
+        .split(['/', '\\'])
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments.len() <= min_segments {
+        return hidden_token.to_string();
     }
+    match segments.last() {
+        Some(leaf) => format!("{hidden_token}/{leaf}"),
+        None => hidden_token.to_string(),
+    }
+}
+
+fn split_mask_authority(raw: &str) -> (&str, usize) {
+    if let Some((scheme, rest)) = raw.split_once("://") {
+        if !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) {
+            return (rest, 1);
+        }
+    }
+    let lower = raw.to_ascii_lowercase();
+    for prefix in [r"\\?\unc\", r"//?/unc/", r"\\.\unc\"] {
+        if lower.starts_with(prefix) {
+            return (&raw[prefix.len()..], 2);
+        }
+    }
+    for prefix in [r"\\?\", r"//?/", r"\\.\"] {
+        if let Some(rest) = raw.strip_prefix(prefix) {
+            return (rest, 1);
+        }
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\").or_else(|| raw.strip_prefix("//")) {
+        return (rest, 2);
+    }
+    (raw, 1)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +116,7 @@ pub enum RemoteBrowseOutcome {
     Loading,
     Entries(Vec<RemoteDirEntry>),
     AuthRequired(String),
+    OAuthPending(String),
     Error(String),
 }
 
@@ -109,6 +145,8 @@ pub trait DestinationPickerProvider: Send + Sync {
         path: &str,
         inline_secret: Option<&str>,
     ) -> Result<Option<u64>, String>;
+
+    fn reopen_oauth_browser(&self, _profile_id: &str) {}
 }
 
 pub struct TroyUiHostConfig {
@@ -117,7 +155,7 @@ pub struct TroyUiHostConfig {
     pub source_info: Option<HostSourceInfo>,
     pub strings: Arc<dyn TroyStrings>,
     pub theme_override: Option<ThemePalette>,
-    pub destination_picker: Option<Box<dyn DestinationPickerProvider>>,
+    pub destination_picker: Option<Arc<dyn DestinationPickerProvider>>,
 }
 
 impl Default for TroyUiHostConfig {

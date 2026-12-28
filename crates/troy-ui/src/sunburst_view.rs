@@ -1,5 +1,7 @@
+mod callout;
+
 use crate::host::mask_path_for_streamer;
-use crate::map_key::{HoveredLegendState, LegendGroup};
+use crate::map_key::{CategoryTotals, LegendGroup, LegendLayout};
 use crate::selection;
 use crate::strings::{DefaultEnglishStrings, TroyStrings};
 use crate::widgets::{icon, line, title, Icon};
@@ -41,6 +43,7 @@ pub enum SunburstAction {
     RescanFolder(NodeId),
 }
 
+const SECONDARY_PLAQUE_MIN_HEIGHT: f32 = 110.0;
 const MIN_ZOOM_SCALE: f32 = 0.5;
 const MAX_ZOOM_SCALE: f32 = 8.0;
 const KB_ZOOM_STEP: f32 = 1.25;
@@ -63,12 +66,30 @@ struct SectorContextMenu {
     root_id: NodeId,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LensAnchor {
-    tree_generation_id: u64,
-    tree_revision: u64,
-    root_id: NodeId,
-    node_id: NodeId,
+#[derive(Clone, Copy, Default)]
+struct SectorFade {
+    start: f64,
+    from: f32,
+    target: f32,
+}
+
+impl SectorFade {
+    fn value(&self, time: f64) -> f32 {
+        let t = ((time - self.start) / 0.12).clamp(0., 1.) as f32;
+        self.from + (self.target - self.from) * (t * t * (3. - 2. * t))
+    }
+
+    fn update(&mut self, time: f64, target: f32, animate: bool) -> f32 {
+        if !animate {
+            self.from = target;
+            self.target = target;
+        } else if self.target != target {
+            self.from = self.value(time);
+            self.start = time;
+            self.target = target;
+        }
+        self.value(time)
+    }
 }
 
 pub struct SunburstRenderer {
@@ -77,30 +98,25 @@ pub struct SunburstRenderer {
     pub streamer_mode: bool,
     sunburst_owns_hover: bool,
     sunburst_hovered_node: Option<NodeId>,
-    lifts_scope: (u64, u64),
-    lift_guard: bool,
-    folder_texture: Option<egui::TextureHandle>,
+    fades: Vec<SectorFade>,
     map_key: crate::map_key::MapKey,
+    callout: callout::Callout,
     base_mesh: Mesh,
     overlay_mesh: Mesh,
     base_mesh_key: Option<GeometryCacheKey>,
     base_mesh_builds: u64,
     overlay_draws: u64,
     sweep: Option<Sweep>,
-    last_focus: Option<NodeId>,
-    lens_anchor: Option<LensAnchor>,
-    last_lifted_key: Option<GeometryCacheKey>,
-    last_lifted_hits: Vec<(usize, SunburstSector, f32)>,
-    folder_shares_scope: (u64, u64, NodeId),
-    folder_shares_cache: std::collections::HashMap<NodeId, [f32; 8]>,
-    present_categories: [bool; 8],
+    totals_scope: (u64, u64, NodeId),
+    folder_totals: std::collections::HashMap<NodeId, CategoryTotals>,
     zoom_scale: f32,
     pan_offset: egui::Vec2,
     panning: bool,
     last_zoom_scope: (u64, NodeId),
     collector_rev: u64,
-    last_legend_scope: (u64, u64, NodeId),
     context_menu: Option<SectorContextMenu>,
+    view_mode: crate::table_view::MapViewMode,
+    table_view: crate::table_view::TableViewState,
 }
 
 impl Default for SunburstRenderer {
@@ -122,31 +138,48 @@ impl SunburstRenderer {
             streamer_mode: false,
             sunburst_owns_hover: false,
             sunburst_hovered_node: None,
-            lifts_scope: (u64::MAX, u64::MAX),
-            lift_guard: false,
-            folder_texture: None,
+            fades: Vec::new(),
             map_key: Default::default(),
+            callout: Default::default(),
             base_mesh: Mesh::default(),
             overlay_mesh: Mesh::default(),
             base_mesh_key: None,
             base_mesh_builds: 0,
             overlay_draws: 0,
             sweep: None,
-            last_focus: None,
-            lens_anchor: None,
-            last_lifted_key: None,
-            last_lifted_hits: Vec::new(),
-            folder_shares_scope: (u64::MAX, u64::MAX, NodeId::ROOT),
-            folder_shares_cache: std::collections::HashMap::new(),
-            present_categories: [false; 8],
+            totals_scope: (u64::MAX, u64::MAX, NodeId::ROOT),
+            folder_totals: std::collections::HashMap::new(),
             zoom_scale: 1.0,
             pan_offset: egui::Vec2::ZERO,
             panning: false,
             last_zoom_scope: (u64::MAX, NodeId::ROOT),
             collector_rev: u64::MAX,
-            last_legend_scope: (u64::MAX, u64::MAX, NodeId::ROOT),
             context_menu: None,
+            view_mode: crate::table_view::MapViewMode::Diagram,
+            table_view: crate::table_view::TableViewState::new(),
         }
+    }
+
+    #[must_use]
+    pub const fn view_mode(&self) -> crate::table_view::MapViewMode {
+        self.view_mode
+    }
+
+    pub fn set_view_mode(&mut self, mode: crate::table_view::MapViewMode) {
+        self.view_mode = mode;
+    }
+
+    #[must_use]
+    pub const fn table_col_widths(&self) -> [Option<f32>; 6] {
+        self.table_view.col_widths()
+    }
+
+    pub fn set_table_col_widths(&mut self, widths: [Option<f32>; 6]) {
+        self.table_view.set_col_widths(widths);
+    }
+
+    pub fn take_table_col_widths_dirty(&mut self) -> bool {
+        self.table_view.take_col_widths_dirty()
     }
 
     #[must_use]
@@ -181,9 +214,9 @@ impl SunburstRenderer {
 
     fn invalidate_layout(&mut self) {
         self.layout_cache.invalidate();
+        self.callout.invalidate_placement();
+        self.fades.clear();
         self.base_mesh_key = None;
-        self.last_lifted_key = None;
-        self.last_lifted_hits.clear();
     }
 
     pub fn reset_zoom(&mut self) {
@@ -191,7 +224,6 @@ impl SunburstRenderer {
             self.zoom_scale = 1.0;
             self.pan_offset = egui::Vec2::ZERO;
             self.panning = false;
-            self.lens_anchor = None;
             self.invalidate_layout();
         }
     }
@@ -227,7 +259,6 @@ impl SunburstRenderer {
             if (self.zoom_scale - 1.0).abs() < 1e-4 && self.pan_offset.length() < 4.0 {
                 self.pan_offset = egui::Vec2::ZERO;
             }
-            self.lens_anchor = None;
             self.invalidate_layout();
         }
     }
@@ -282,6 +313,7 @@ impl SunburstRenderer {
         let Some(tree) = &state.tree else {
             self.reset_zoom();
             self.last_zoom_scope = (u64::MAX, NodeId::ROOT);
+            self.callout = Default::default();
             self.sunburst_owns_hover = false;
             self.sunburst_hovered_node = None;
             self.map_key.release_pointer();
@@ -292,8 +324,6 @@ impl SunburstRenderer {
         let zoom_scope = (tree_gen, state.current_root);
         if self.last_zoom_scope != zoom_scope {
             if self.last_zoom_scope.0 != zoom_scope.0 {
-                self.last_focus = None;
-                self.lens_anchor = None;
                 self.sunburst_owns_hover = false;
                 self.sunburst_hovered_node = None;
                 self.context_menu = None;
@@ -309,23 +339,161 @@ impl SunburstRenderer {
             self.sunburst_hovered_node = None;
         }
 
-        let lift_scope = (tree_gen, state.tree_revision);
-        if self.lifts_scope != lift_scope {
-            self.lifts_scope = lift_scope;
-            self.lift_guard = true;
+        if self.view_mode == crate::table_view::MapViewMode::Table {
+            let full_area = area.union(hover_rect);
+            let table_painter = ui.painter_at(full_area);
+            let show_secondary = full_area.height() >= SECONDARY_PLAQUE_MIN_HEIGHT;
+
+            let scope = (tree_gen, state.tree_revision, state.current_root);
+            if self.totals_scope != scope {
+                if self.totals_scope.0 != tree_gen || self.totals_scope.1 != state.tree_revision {
+                    self.map_key.clear_pinned();
+                }
+                self.folder_totals = compute_folder_totals(
+                    state,
+                    tree,
+                    state.current_root,
+                    self.config.max_rings.saturating_add(2),
+                );
+                self.totals_scope = scope;
+            }
+            let root_totals = self
+                .folder_totals
+                .get(&state.current_root)
+                .copied()
+                .unwrap_or_default();
+
+            let mut legend_area = full_area;
+            let left_col_w = if !compact && full_area.width() >= 520.0 {
+                legend_col_w.max(208.0).min(full_area.width() * 0.30)
+            } else {
+                0.0
+            };
+            if left_col_w > 0.0 {
+                legend_area.max.x = (full_area.left() + left_col_w).min(full_area.right());
+                if let Some(out_owners) = owner_actions.filter(|_| show_secondary) {
+                    if state.owner_indexing || !state.owner_totals.is_empty() {
+                        let panel_w = (left_col_w - 8.0).clamp(140.0, 210.0);
+                        let max_panel_h = (full_area.height() - 310.0).clamp(84.0, 210.0);
+                        let owner_rect = clamp_overlay_rect(
+                            Rect::from_min_size(
+                                full_area.min + vec2(4.0, 4.0),
+                                vec2(panel_w, max_panel_h),
+                            ),
+                            full_area,
+                        );
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .id_salt("troy_owner_filter_panel")
+                                .max_rect(owner_rect),
+                        );
+                        out_owners.extend(crate::backup_ui::show_owner_filter_bar_with_strings(
+                            &mut child, state, palette, strings,
+                        ));
+                        let used = child.min_rect();
+                        legend_area.min.y = (used.max.y + 6.0).min(full_area.max.y);
+                    }
+                }
+                let legend = LegendLayout::new(legend_area, false);
+                self.map_key.interact(ui, &legend, &root_totals, strings);
+                let legend_name = if self.streamer_mode {
+                    display_path(
+                        &tree.full_path(state.current_root).to_string_lossy(),
+                        true,
+                        strings,
+                    )
+                } else {
+                    tree.name(state.current_root).to_owned()
+                };
+                self.map_key.paint_legend(
+                    ui,
+                    &table_painter,
+                    &legend,
+                    palette,
+                    &root_totals,
+                    &legend_name,
+                    state.size_unit,
+                    strings,
+                );
+            }
+
+            let table_area = Rect::from_min_max(
+                pos2(full_area.left() + left_col_w, full_area.top()),
+                full_area.max,
+            );
+            let card_w = 184.0_f32.min((table_area.width() * 0.28).max(136.0));
+            let mut top_right_bottom = table_area.top() + 4.0;
+            let mut top_right_w = 0.0_f32;
+            if show_secondary {
+                if let Some((vol_total, vol_free)) = resolve_volume_capacity(state, tree) {
+                    let vol_rect = clamp_overlay_rect(
+                        Rect::from_min_size(
+                            pos2(table_area.right() - card_w - 4.0, table_area.top() + 4.0),
+                            vec2(card_w, 72.0),
+                        ),
+                        table_area,
+                    );
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt("troy_volume_space_panel")
+                            .max_rect(vol_rect),
+                    );
+                    paint_volume_space_badge(
+                        &mut child,
+                        vol_total,
+                        vol_free,
+                        state.size_unit,
+                        palette,
+                        strings,
+                    );
+                    let used = child.min_rect();
+                    top_right_bottom = used.max.y + 6.0;
+                    top_right_w = card_w + 8.0;
+                }
+                let sw_rect = clamp_overlay_rect(
+                    Rect::from_min_size(
+                        pos2(table_area.right() - card_w - 4.0, top_right_bottom),
+                        vec2(card_w, 32.0),
+                    ),
+                    table_area,
+                );
+                let mut sw_child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("troy_view_mode_switcher")
+                        .max_rect(sw_rect),
+                );
+                let used_sw = crate::table_view::paint_view_mode_switcher(
+                    &mut sw_child,
+                    &mut self.view_mode,
+                    palette,
+                    strings,
+                );
+                top_right_bottom = used_sw.max.y;
+                top_right_w = top_right_w.max(card_w + 8.0);
+            }
+            let top_right_h = (top_right_bottom - table_area.top()).max(40.0);
+            let legend_filter = self.map_key.pinned_group();
+            return self.table_view.show(
+                ui,
+                table_area,
+                state,
+                tree,
+                palette,
+                policy,
+                strings,
+                self.streamer_mode,
+                top_right_w,
+                top_right_h,
+                legend_filter,
+                &self.folder_totals,
+            );
         }
-        let raw_lifts: Vec<(usize, f32)> = state.clock.motion.sector_lifts().collect();
-        if self.lift_guard
-            && raw_lifts
-                .iter()
-                .all(|&(index, _)| Some(NodeId(index as u32)) == state.hovered_node)
-        {
-            self.lift_guard = false;
-        }
-        let lifts = filter_stale_lifts(&raw_lifts, self.lift_guard, state.hovered_node);
 
         let base_center = rect.center();
-        let base_max_radius = (rect.width().min(rect.height()) * 0.5 - 18.).max(16.);
+        let margin = (rect.height() * 0.13).clamp(18., 86.);
+        let base_max_radius = (rect.width() * 0.5 - 18.)
+            .min(rect.height() * 0.5 - margin)
+            .max(16.);
         let is_admin = tree.is_admin || palette.is_admin;
         let motion = &state.clock.motion;
         let zoom = motion.zoom_morph();
@@ -409,7 +577,6 @@ impl SunburstRenderer {
                             base_max_radius * self.zoom_scale,
                             area.size(),
                         );
-                        self.lens_anchor = None;
                         self.invalidate_layout();
                     }
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -440,9 +607,9 @@ impl SunburstRenderer {
         }) {
             self.invalidate_layout();
         }
-        if self.layout_cache.cached_layout().is_none() {
-            self.last_lifted_key = None;
-            self.last_lifted_hits.clear();
+        if self.base_mesh_key != Some(key) || self.layout_cache.cached_layout().is_none() {
+            self.fades.clear();
+            self.base_mesh_key = None;
         }
         let cfg = self.config;
         let layout = self.layout_cache.get_or_compute(key, || {
@@ -456,6 +623,10 @@ impl SunburstRenderer {
                 cfg,
                 state.filtered_bytes.as_deref(),
             );
+            let colors = crate::map_key::canonical_legend_palette(palette);
+            for sector in &mut layout.sectors {
+                apply_map_colors(sector, &colors);
+            }
             let hub = layout.inner_radius;
             let extent = layout
                 .sectors
@@ -472,24 +643,25 @@ impl SunburstRenderer {
             layout
         });
 
-        let folder_texture = self
-            .folder_texture
-            .get_or_insert_with(|| crate::map_key::folder_texture(ui));
-        self.base_mesh.texture_id = folder_texture.id();
-        self.overlay_mesh.texture_id = folder_texture.id();
-        let shares_scope = (tree_gen, state.tree_revision, state.current_root);
-        if self.folder_shares_scope != shares_scope {
-            let (shares, present) = compute_folder_category_shares_and_presence(
+        let scope = (tree_gen, state.tree_revision, state.current_root);
+        if self.totals_scope != scope {
+            self.callout = Default::default();
+            if self.totals_scope.0 != tree_gen || self.totals_scope.1 != state.tree_revision {
+                self.map_key.clear_pinned();
+            }
+            self.folder_totals = compute_folder_totals(
                 state,
                 tree,
                 state.current_root,
-                self.config.max_rings + 2,
+                self.config.max_rings.saturating_add(2),
             );
-            self.folder_shares_cache = shares;
-            self.present_categories = present;
-            self.folder_shares_scope = shares_scope;
-            self.base_mesh_key = None;
+            self.totals_scope = scope;
         }
+        let root_totals = self
+            .folder_totals
+            .get(&state.current_root)
+            .copied()
+            .unwrap_or_default();
         let rev = state.collector.revision();
         if self.collector_rev != rev {
             self.collector_rev = rev;
@@ -521,20 +693,6 @@ impl SunburstRenderer {
                     sec.inner_radius = radius(sec.inner_radius);
                     sec.outer_radius = radius(sec.outer_radius);
                 }
-                let bands_info = sector_radial_bands_and_rim(
-                    sector,
-                    state,
-                    tree,
-                    palette,
-                    &self.folder_shares_cache,
-                );
-                let fill = match &bands_info {
-                    Some((bands, _)) => SectorFill::RadialBands {
-                        bands: bands.as_slice(),
-                        crosshatch: true,
-                    },
-                    None => SectorFill::from_sector(sector),
-                };
                 tessellate_sector(
                     &mut self.base_mesh,
                     center_pos,
@@ -543,7 +701,7 @@ impl SunburstRenderer {
                     growth,
                     growth.min(1.),
                     cfg.sector_gap_px,
-                    fill,
+                    SectorFill::Surface,
                 );
             }
             self.base_mesh_key = (!moving).then_some(key);
@@ -561,16 +719,7 @@ impl SunburstRenderer {
                     .sectors
                     .iter()
                     .find(|s| s.node_id == Some(h_node))
-                    .map_or(palette.accent_primary, |s| {
-                        sector_radial_bands_and_rim(
-                            s,
-                            state,
-                            tree,
-                            palette,
-                            &self.folder_shares_cache,
-                        )
-                        .map_or(s.rim_color, |(_, rim)| rim)
-                    });
+                    .map_or(palette.accent_primary, |s| s.rim_color);
                 Color32::from_rgba_unmultiplied(
                     c.r,
                     c.g,
@@ -595,8 +744,7 @@ impl SunburstRenderer {
 
         let mut legend_area = area;
         if !compact {
-            let max_right = (center_pos.x - max_radius - 6.0).max(area.left() + legend_col_w);
-            legend_area.max.x = max_right.min(area.right());
+            legend_area.max.x = (area.left() + legend_col_w).min(area.right());
         }
         let show_secondary = area.height() >= SECONDARY_PLAQUE_MIN_HEIGHT;
         let mut owner_panel_rect: Option<Rect> = None;
@@ -656,600 +804,119 @@ impl SunburstRenderer {
             }
         }
 
-        let legend_scope = (tree_gen, state.tree_revision, state.current_root);
-        if self.last_legend_scope != legend_scope
-            || ui.input(|i| i.key_pressed(egui::Key::Escape))
-        {
-            self.map_key.clear_pinned();
-            self.last_legend_scope = legend_scope;
+        let mut view_switcher_rect: Option<Rect> = None;
+        if show_secondary {
+            let card_w = 184.0_f32.min((area.width() * 0.28).max(136.0));
+            let left_bound = owner_panel_rect
+                .map_or(area.left() + 4.0, |r| r.right() + 8.0);
+            if area.right() - card_w - 4.0 >= left_bound {
+                let sw_top = volume_panel_rect
+                    .map_or(area.top() + 4.0, |r| r.max.y + 6.0);
+                let sw_rect = clamp_overlay_rect(
+                    Rect::from_min_size(
+                        pos2(area.right() - card_w - 4.0, sw_top),
+                        vec2(card_w, 32.0),
+                    ),
+                    area,
+                );
+                let mut sw_child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("troy_view_mode_switcher")
+                        .max_rect(sw_rect),
+                );
+                let used_sw = crate::table_view::paint_view_mode_switcher(
+                    &mut sw_child,
+                    &mut self.view_mode,
+                    palette,
+                    strings,
+                );
+                view_switcher_rect = Some(used_sw);
+            }
         }
+
+        if layout.sectors.is_empty() {
+            self.map_key.clear_pinned();
+        }
+        let legend = LegendLayout::new(legend_area, compact);
         if !layout.sectors.is_empty() {
-            let prev_lifted = if self.last_lifted_key == Some(key) {
-                self.last_lifted_hits.as_slice()
-            } else {
-                &[]
-            };
-            let folder_shares = &self.folder_shares_cache;
-            let hovered_legend = response
+            self.map_key.interact(ui, &legend, &root_totals, strings);
+        }
+
+        if self.streamer_mode || layout.sectors.is_empty() {
+            self.callout = Default::default();
+        }
+        self.overlay_mesh.clear();
+        let mut active = None;
+        if !moving {
+            let pointed = response
                 .hover_pos()
                 .filter(|pos| {
-                    !owner_panel_rect.is_some_and(|r| r.contains(*pos))
+                    !self.map_key.pointer_over_legend()
+                        && !owner_panel_rect.is_some_and(|r| r.contains(*pos))
                         && !volume_panel_rect.is_some_and(|r| r.contains(*pos))
+                        && !view_switcher_rect.is_some_and(|r| r.contains(*pos))
                 })
-                .and_then(|pos| match hit_test_with_lifted(pos, center_pos, layout, prev_lifted) {
-                    HitResult::Sector(idx) => layout.sectors.get(idx).map(|s| match s.kind {
-                        SectorKind::Folder => HoveredLegendState::for_folder(
-                            s.node_id
-                                .and_then(|id| folder_shares.get(&id).copied())
-                                .unwrap_or([0.0; 8]),
-                        ),
-                        SectorKind::File => HoveredLegendState::for_file(s.file_category),
-                        _ => HoveredLegendState {
-                            kind: Some(s.kind),
-                            category_shares: [0.0; 8],
-                        },
-                    }),
-                    _ => None,
-                })
-                .or_else(|| {
-                    state.hovered_node.and_then(|id| {
-                        let node = tree.node(id).filter(|n| !n.flags.is_removed())?;
-                        if node.flags.is_hidden_space() {
-                            Some(HoveredLegendState {
-                                kind: Some(SectorKind::HiddenSpace),
-                                category_shares: [0.0; 8],
-                            })
-                        } else if node.flags.is_dir() {
-                            let shares = folder_shares.get(&id).copied().unwrap_or_else(|| {
-                                compute_folder_category_shares(state, tree, id, 0)
-                                    .remove(&id)
-                                    .unwrap_or([0.0; 8])
-                            });
-                            Some(HoveredLegendState::for_folder(shares))
-                        } else {
-                            Some(HoveredLegendState::for_file(Some(
-                                troy_model::FileCategory::from_name(tree.name(id)),
-                            )))
-                        }
-                    })
-                })
-                .unwrap_or_default();
-            self.map_key.paint_legend_deferred(
-                ui,
-                &painter,
-                legend_area,
-                palette,
-                folder_texture,
-                compact,
-                hovered_legend,
-                self.present_categories,
-                strings,
-            );
-        }
-
-        self.overlay_mesh.clear();
-        if state.hovered_node.is_some() || motion.hub_crossfade() <= 0.001 || moving {
-            self.last_focus = state.hovered_node;
-        }
-        if moving {
-            self.lens_anchor = None;
-        }
-        let focus = self
-            .last_focus
-            .filter(|&id| tree.node(id).is_some_and(|n| !n.flags.is_removed()));
-        let selected_sector = state.selected_node.and_then(|id| {
-            layout
-                .sectors
-                .iter()
-                .enumerate()
-                .find(|(_, s)| s.node_id == Some(id))
-        });
-        let selected_sector_idx = selected_sector.map(|(idx, _)| idx);
-        let mut lifted_hits: Vec<(usize, SunburstSector, f32)> = Vec::new();
-        let mut rims: Vec<(SunburstSector, f32, Color32)> = Vec::new();
-
-        if !moving
-            && (focus.is_some()
-                || selected_sector_idx.is_some()
-                || !lifts.is_empty()
-                || self.map_key.is_highlighting())
-        {
-            let mut sources: Vec<(usize, &SunburstSector, f32, bool)> = lifts
-                .iter()
-                .filter_map(|&(index, height)| {
-                    let id = NodeId(index as u32);
-                    let (sec_idx, sec) = layout
-                        .sectors
-                        .iter()
-                        .enumerate()
-                        .find(|(_, s)| s.node_id == Some(id))?;
-                    let strength = (height / troy_sunburst::HOVER_LIFT_PX).clamp(0.0, 1.0);
-                    Some((sec_idx, sec, strength, true))
-                })
-                .collect();
-
-            if let Some((sel_idx, sel_sec)) = selected_sector {
-                if !sources.iter().any(|(idx, _, _, _)| *idx == sel_idx) {
-                    let hov_in_sel = state.hovered_node.is_some_and(|hid| {
-                        layout
-                            .sectors
-                            .iter()
-                            .any(|s| s.node_id == Some(hid) && is_descendant_sector(sel_sec, s))
+                .map(|pos| layout.hit_test(Point2::new(pos.x, pos.y)));
+            let fallback = state
+                .hovered_node
+                .filter(|_| !self.sunburst_owns_hover)
+                .or(self.callout.pinned())
+                .or(state.selected_node);
+            active = match pointed {
+                Some(HitResult::Sector(index)) => layout.sectors.get(index),
+                Some(HitResult::CenterHub) => None,
+                _ if self.map_key.is_highlighting() => None,
+                _ => fallback.and_then(|id| layout.sectors.iter().find(|s| s.node_id == Some(id))),
+            };
+            let group = self.map_key.active_group();
+            self.map_key.paint_symbols(&painter, center_pos);
+            if !self.streamer_mode {
+                paint_sector_names(&painter, center_pos, layout, tree, state);
+            }
+            if active.is_some() || group.is_some() || !self.fades.is_empty() {
+                let time = ui.input(|i| i.time);
+                let animate =
+                    state.clock.preset() != MotionPreset::Reduced && ui.style().animation_time > 0.;
+                self.fades
+                    .resize(layout.sectors.len(), SectorFade::default());
+                let mut transitioning = false;
+                let mut dimmed = false;
+                for (sector, fade) in layout.sectors.iter().zip(&mut self.fades) {
+                    let matched = group.is_none_or(|g| {
+                        sector_matches_legend_group(
+                            g,
+                            sector,
+                            state,
+                            tree,
+                            layout,
+                            &self.folder_totals,
+                        )
                     });
-                    let strength = if state.hovered_node.is_some() && !hov_in_sel {
-                        0.65
-                    } else {
-                        1.0
-                    };
-                    sources.push((sel_idx, sel_sec, strength, false));
+                    let target = sector_dim(active, sector, matched);
+                    let dim = fade.update(time, target, animate);
+                    transitioning |= (dim - target).abs() > 0.001;
+                    if dim > 0.001 {
+                        dimmed = true;
+                        tessellate_sector(
+                            &mut self.overlay_mesh,
+                            center_pos,
+                            sector,
+                            0.,
+                            1.,
+                            1.,
+                            cfg.sector_gap_px,
+                            SectorFill::Overlay(scale_alpha(to_color32(palette.canvas), dim)),
+                        );
+                    }
                 }
+                if transitioning {
+                    ui.ctx().request_repaint();
+                } else if !dimmed {
+                    self.fades.clear();
+                }
+                self.overlay_draws += 1;
             }
-
-            let prev_anchor_id = self
-                .lens_anchor
-                .filter(|a| {
-                    a.tree_generation_id == tree_gen
-                        && a.tree_revision == state.tree_revision
-                        && a.root_id == state.current_root
-                })
-                .map(|a| a.node_id);
-            let active_node = state.hovered_node.or(state.selected_node);
-            let active_idx = active_node
-                .and_then(|id| layout.sectors.iter().position(|s| s.node_id == Some(id)));
-            let has_settling_subtree_lift = prev_anchor_id.is_some_and(|aid| {
-                layout
-                    .sectors
-                    .iter()
-                    .enumerate()
-                    .find(|(_, s)| s.node_id == Some(aid))
-                    .is_some_and(|(a_idx, a_sec)| {
-                        sources.iter().any(|&(s_idx, s_sec, strength, _)| {
-                            strength > 0.002
-                                && (s_idx == a_idx || is_descendant_sector(a_sec, s_sec))
-                        })
-                    })
-            });
-            let lens_idx = resolve_lens_anchor(
-                prev_anchor_id,
-                active_node,
-                layout,
-                has_settling_subtree_lift,
-            );
-            let lens_strength = lens_idx
-                .and_then(|p_idx| layout.sectors.get(p_idx).map(|p_sec| (p_idx, p_sec)))
-                .map_or(0.0, |(p_idx, p_sec)| {
-                    sources
-                        .iter()
-                        .filter(|&&(s_idx, s_sec, _, _)| {
-                            s_idx == p_idx || is_descendant_sector(p_sec, s_sec)
-                        })
-                        .map(|&(_, _, s, _)| s)
-                        .sum::<f32>()
-                        .clamp(0.0, 1.0)
-                });
-            self.lens_anchor = lens_idx
-                .filter(|_| lens_strength > 0.002 || active_idx.is_some())
-                .and_then(|p_idx| layout.sectors.get(p_idx).and_then(|s| s.node_id))
-                .map(|node_id| LensAnchor {
-                    tree_generation_id: tree_gen,
-                    tree_revision: state.tree_revision,
-                    root_id: state.current_root,
-                    node_id,
-                });
-            let active_lens_idx = lens_idx.filter(|_| lens_strength > 0.002);
-            let lens_sector = active_lens_idx.and_then(|p_idx| layout.sectors.get(p_idx));
-            let lens_outgoing_anc: Option<(&SunburstSector, f32)> =
-                active_lens_idx.and_then(|p_idx| {
-                    let p_sec = layout.sectors.get(p_idx)?;
-                    let mut best: Option<(&SunburstSector, f32)> = None;
-                    let mut sum = 0.0f32;
-                    for &(s_idx, s_sec, strength, _) in &sources {
-                        if s_idx != p_idx && strength > 0.002 && is_descendant_sector(s_sec, p_sec)
-                        {
-                            sum += strength;
-                            let replace = match best {
-                                None => true,
-                                Some((prev_src, prev_s)) => {
-                                    strength > prev_s + 1e-4
-                                        || ((strength - prev_s).abs() <= 1e-4
-                                            && s_sec.ring > prev_src.ring)
-                                }
-                            };
-                            if replace {
-                                best = Some((s_sec, strength));
-                            }
-                        }
-                    }
-                    best.map(|(s, _)| (s, sum.clamp(0.0, 1.0)))
-                });
-            let effective_lens_strength = lens_outgoing_anc
-                .map_or(lens_strength, |(_, anc_s)| {
-                    (lens_strength + anc_s).clamp(0.0, 1.0)
-                });
-            let lens_anc_blend = lens_outgoing_anc.map_or(0.0, |(_, anc_s)| {
-                anc_s / (lens_strength + anc_s).max(1e-5)
-            });
-
-            let dock_neighbors = state.clock.preset() == MotionPreset::FullMotion;
-            type LiftedSectorEntry = (usize, SunburstSector, f32, f32, u8, f32, f32, f32);
-            let mut lifted: Vec<LiftedSectorEntry> = Vec::new();
-
-            for (sec_idx, sector) in layout.sectors.iter().enumerate() {
-                let mut amount = 0.0f32;
-                let mut lineage = 0.0f32;
-                let mut is_primary = false;
-                let mut best_descendant: Option<(&SunburstSector, f32)> = None;
-                let mut desc_strength_sum = 0.0f32;
-                let mut max_pos_push = 0.0f32;
-                let mut max_neg_push = 0.0f32;
-                let mut neighbor_scale_boost = 0.0f32;
-
-                for &(src_idx, source, strength, drives_spotlight) in &sources {
-                    if src_idx == sec_idx {
-                        amount = amount.max(strength);
-                        is_primary = true;
-                        if drives_spotlight {
-                            lineage += strength;
-                        }
-                    } else {
-                        let is_desc = is_descendant_sector(source, sector);
-                        let is_anc = is_descendant_sector(sector, source);
-                        if drives_spotlight && (is_desc || is_anc) {
-                            lineage += strength;
-                        }
-                        if is_desc {
-                            desc_strength_sum += strength;
-                            let replace = match best_descendant {
-                                None => true,
-                                Some((prev_src, prev_strength)) => {
-                                    strength > prev_strength + 1e-4
-                                        || ((strength - prev_strength).abs() <= 1e-4
-                                            && source.ring > prev_src.ring)
-                                }
-                            };
-                            if replace {
-                                best_descendant = Some((source, strength));
-                            }
-                        }
-                        let skip_neighbor_from_subsector = active_lens_idx.is_some_and(|p_idx| {
-                            src_idx != p_idx
-                                && lens_sector.is_some_and(|l| is_descendant_sector(l, source))
-                        });
-                        if !skip_neighbor_from_subsector
-                            && sector.ring == source.ring
-                            && dock_neighbors
-                        {
-                            let delta = signed_angle_delta(source.mid_angle(), sector.mid_angle());
-                            let distance = delta.abs() * sector.mid_radius();
-                            let bell = dock_bell_influence(distance);
-                            if bell > 0.001 {
-                                amount = amount.max(strength * 0.42 * bell);
-                                let src_extra_half =
-                                    0.5 * dock_extra_angular_span(source, strength);
-                                if src_extra_half > 0.0 && delta.abs() > 1e-5 {
-                                    let push = src_extra_half * 0.65 * bell;
-                                    if delta > 0.0 {
-                                        max_pos_push = max_pos_push.max(push);
-                                    } else {
-                                        max_neg_push = max_neg_push.max(push);
-                                    }
-                                }
-                                neighbor_scale_boost =
-                                    neighbor_scale_boost.max(strength * 0.35 * bell);
-                            }
-                        }
-                    }
-                }
-                if let Some((p_idx, lens_sec)) = active_lens_idx.zip(lens_sector) {
-                    if sec_idx != p_idx && sector.ring == lens_sec.ring && dock_neighbors {
-                        let delta = signed_angle_delta(lens_sec.mid_angle(), sector.mid_angle());
-                        let distance = delta.abs() * sector.mid_radius();
-                        let bell = dock_bell_influence(distance);
-                        if bell > 0.001 {
-                            amount = amount.max(lens_strength * 0.42 * bell);
-                            let src_extra_half =
-                                0.5 * dock_extra_angular_span(lens_sec, lens_strength);
-                            if src_extra_half > 0.0 && delta.abs() > 1e-5 {
-                                let push = src_extra_half * 0.65 * bell;
-                                if delta > 0.0 {
-                                    max_pos_push = max_pos_push.max(push);
-                                } else {
-                                    max_neg_push = max_neg_push.max(push);
-                                }
-                            }
-                            neighbor_scale_boost =
-                                neighbor_scale_boost.max(lens_strength * 0.35 * bell);
-                        }
-                    }
-                }
-                let neighbor_push_rad = max_pos_push - max_neg_push;
-
-                let matches_legend = |group: LegendGroup, sec: &SunburstSector| {
-                    sector_matches_legend_group(
-                        group,
-                        sec,
-                        state,
-                        tree,
-                        layout,
-                        &self.folder_shares_cache,
-                    )
-                };
-                let legend_dim = self.map_key.dim_with(sector, matches_legend);
-                let dim = if focus.is_some() || !lifts.is_empty() {
-                    ((1. - motion.spotlight_dim()) * (1. - lineage.clamp(0., 1.))).max(legend_dim)
-                } else {
-                    legend_dim
-                };
-                if dim > 0.005 {
-                    tessellate_sector(
-                        &mut self.overlay_mesh,
-                        center_pos,
-                        sector,
-                        0.,
-                        1.,
-                        1.,
-                        cfg.sector_gap_px,
-                        SectorFill::Overlay(scale_alpha(to_color32(palette.canvas), dim)),
-                    );
-                } else if self.map_key.is_highlighting() {
-                    if let Some((hl_group, hl_col, hl_k)) =
-                        self.map_key
-                            .active_highlight_match(sector, palette, matches_legend)
-                    {
-                        if matches!(hl_group, LegendGroup::Type(_))
-                            && !matches!(sector.kind, SectorKind::File)
-                        {
-                            tessellate_sector(
-                                &mut self.overlay_mesh,
-                                center_pos,
-                                sector,
-                                0.,
-                                1.,
-                                1.,
-                                cfg.sector_gap_px,
-                                SectorFill::Overlay(scale_alpha(hl_col, 0.22 * hl_k)),
-                            );
-                        }
-                        rims.push((*sector, 0., scale_alpha(hl_col, 0.92 * hl_k)));
-                    }
-                }
-
-                let is_lens_root = active_lens_idx == Some(sec_idx);
-                let in_lens_subtree =
-                    lens_sector.is_some_and(|l| is_descendant_sector(l, sector));
-
-                if is_lens_root {
-                    let (mut mag_sec, mut lift) = dock_magnify_sector(
-                        *sector,
-                        layout.inner_radius,
-                        effective_lens_strength,
-                    );
-                    if let Some((anc_source, _)) = lens_outgoing_anc {
-                        let (desc_sec, desc_lift) = dock_magnify_descendant(
-                            *sector,
-                            anc_source,
-                            layout.inner_radius,
-                            effective_lens_strength,
-                        );
-                        lerp_lifted_sector(
-                            &mut mag_sec,
-                            &mut lift,
-                            &desc_sec,
-                            desc_lift,
-                            lens_anc_blend,
-                        );
-                    }
-                    mag_sec = marked_sector(mag_sec, state, tree);
-                    let is_active = active_idx == Some(sec_idx) || active_idx.is_none();
-                    let tier = if is_active { 2 } else { 1 };
-                    let shadow_mul = if is_active { 1.0 } else { 0.72 };
-                    let rim_alpha = if is_active {
-                        effective_lens_strength
-                    } else {
-                        0.45 * effective_lens_strength
-                    };
-                    lifted.push((
-                        sec_idx,
-                        mag_sec,
-                        lift,
-                        effective_lens_strength,
-                        tier,
-                        shadow_mul,
-                        rim_alpha,
-                        if is_active { 0.0 } else { dim },
-                    ));
-                } else if let Some(lens_sec) = lens_sector.filter(|_| in_lens_subtree) {
-                    let (mut mag_sec, mut lift) = dock_magnify_descendant(
-                        *sector,
-                        lens_sec,
-                        layout.inner_radius,
-                        effective_lens_strength,
-                    );
-                    if let Some((anc_source, _)) = lens_outgoing_anc {
-                        let (anc_desc_sec, anc_desc_lift) = dock_magnify_descendant(
-                            *sector,
-                            anc_source,
-                            layout.inner_radius,
-                            effective_lens_strength,
-                        );
-                        lerp_lifted_sector(
-                            &mut mag_sec,
-                            &mut lift,
-                            &anc_desc_sec,
-                            anc_desc_lift,
-                            lens_anc_blend,
-                        );
-                    }
-                    mag_sec = marked_sector(mag_sec, state, tree);
-                    let is_active = active_idx == Some(sec_idx);
-                    let is_active_desc = active_idx
-                        .and_then(|a_idx| layout.sectors.get(a_idx))
-                        .is_none_or(|a_sec| is_descendant_sector(a_sec, sector));
-                    let (tier, shadow_mul, rim_alpha, dim_on_lifted) = if is_active {
-                        (2, 1.0, effective_lens_strength, 0.0)
-                    } else if is_active_desc {
-                        (1, 0.72, effective_lens_strength, 0.0)
-                    } else {
-                        (1, 0.45, 0.0, dim)
-                    };
-                    lifted.push((
-                        sec_idx,
-                        mag_sec,
-                        lift,
-                        effective_lens_strength,
-                        tier,
-                        shadow_mul,
-                        rim_alpha,
-                        dim_on_lifted,
-                    ));
-                } else if is_primary && amount > 0.002 {
-                    let (mut mag_sec, mut lift) =
-                        dock_magnify_sector(*sector, layout.inner_radius, amount);
-                    if let Some((anc_source, desc_strength)) =
-                        best_descendant.filter(|&(_, s)| s > 0.002)
-                    {
-                        let (desc_sec, desc_lift) = dock_magnify_descendant(
-                            *sector,
-                            anc_source,
-                            layout.inner_radius,
-                            desc_strength,
-                        );
-                        let w = desc_strength / (amount + desc_strength);
-                        lerp_lifted_sector(&mut mag_sec, &mut lift, &desc_sec, desc_lift, w);
-                    }
-                    let effective_amount =
-                        best_descendant.map_or(amount, |(_, s)| amount.max(s));
-                    mag_sec = marked_sector(mag_sec, state, tree);
-                    let tier = if active_idx == Some(sec_idx) { 2 } else { 1 };
-                    lifted.push((
-                        sec_idx,
-                        mag_sec,
-                        lift,
-                        effective_amount,
-                        tier,
-                        if tier == 2 { 1.0 } else { 0.72 },
-                        effective_amount,
-                        0.0,
-                    ));
-                } else if let Some((anc_source, _)) =
-                    best_descendant.filter(|_| desc_strength_sum > 0.002)
-                {
-                    let desc_strength = desc_strength_sum.clamp(0.0, 1.0);
-                    let (mut mag_sec, lift) = dock_magnify_descendant(
-                        *sector,
-                        anc_source,
-                        layout.inner_radius,
-                        desc_strength,
-                    );
-                    mag_sec = marked_sector(mag_sec, state, tree);
-                    lifted.push((
-                        sec_idx,
-                        mag_sec,
-                        lift,
-                        desc_strength,
-                        1,
-                        0.72,
-                        desc_strength,
-                        0.0,
-                    ));
-                } else if amount > 0.002 {
-                    let (mut mag_sec, lift) = dock_magnify_neighbor(
-                        *sector,
-                        layout.inner_radius,
-                        amount,
-                        neighbor_push_rad,
-                        neighbor_scale_boost,
-                    );
-                    mag_sec = marked_sector(mag_sec, state, tree);
-                    lifted.push((sec_idx, mag_sec, lift, amount, 0, 0.0, amount, 0.0));
-                }
-            }
-
-            lifted.sort_by(|a, b| a.4.cmp(&b.4).then_with(|| a.3.total_cmp(&b.3)));
-
-            let shadow_alpha_base = if palette.is_dark { 0.30 } else { 0.16 };
-            lifted_hits.reserve(lifted.len());
-            for (sec_idx, sec, lift, amount, tier, shadow_mul, rim_alpha, dim_on_lifted) in lifted {
-                lifted_hits.push((sec_idx, sec, lift));
-                let Some(resting) = layout.sectors.get(sec_idx) else {
-                    continue;
-                };
-                let is_primary = tier == 2;
-                if shadow_mul > 0.001 {
-                    let mut shadow = sec;
-                    let pad_angle = 1.6 / sec.mid_radius().max(1.0);
-                    shadow.start_angle -= pad_angle;
-                    shadow.end_angle += pad_angle;
-                    shadow.inner_radius = (shadow.inner_radius - 1.2).max(layout.inner_radius);
-                    shadow.outer_radius += 2.2;
-                    tessellate_sector(
-                        &mut self.overlay_mesh,
-                        center_pos,
-                        &shadow,
-                        lift,
-                        1.,
-                        1.,
-                        0.,
-                        SectorFill::Overlay(scale_alpha(
-                            Color32::BLACK,
-                            shadow_alpha_base * shadow_mul * amount,
-                        )),
-                    );
-                }
-                let gap_px = if is_primary || active_lens_idx == Some(sec_idx) {
-                    cfg.sector_gap_px * (1.0 - 0.55 * narrow_sector_factor(resting) * amount)
-                } else {
-                    cfg.sector_gap_px
-                };
-                let bands_info = sector_radial_bands_and_rim(
-                    resting,
-                    state,
-                    tree,
-                    palette,
-                    &self.folder_shares_cache,
-                );
-                let (fill, rim_rgb) = match &bands_info {
-                    Some((bands, rim)) => (
-                        SectorFill::RadialBands {
-                            bands: bands.as_slice(),
-                            crosshatch: true,
-                        },
-                        *rim,
-                    ),
-                    None => (SectorFill::from_sector(resting), sec.rim_color),
-                };
-                tessellate_sector(
-                    &mut self.overlay_mesh,
-                    center_pos,
-                    &sec,
-                    lift,
-                    1.,
-                    amount.sqrt(),
-                    gap_px,
-                    fill,
-                );
-                if dim_on_lifted > 0.005 {
-                    tessellate_sector(
-                        &mut self.overlay_mesh,
-                        center_pos,
-                        &sec,
-                        lift,
-                        1.,
-                        1.,
-                        gap_px,
-                        SectorFill::Overlay(scale_alpha(to_color32(palette.canvas), dim_on_lifted)),
-                    );
-                }
-                if rim_alpha > 0.005 {
-                    rims.push((sec, lift, scale_alpha(to_color32(rim_rgb), rim_alpha)));
-                }
-            }
-            self.overlay_draws += 1;
-        } else {
-            self.lens_anchor = None;
         }
-        self.last_lifted_key = Some(key);
-        self.last_lifted_hits.clone_from(&lifted_hits);
 
         for collapse in state.clock.motion.collapses().iter().flatten() {
             let span = collapse.current_span();
@@ -1269,7 +936,6 @@ impl SunburstRenderer {
                     r_out,
                     color,
                     color,
-                    None,
                 );
             }
         }
@@ -1281,22 +947,18 @@ impl SunburstRenderer {
             painter.circle_filled(Pos2::new(pos.x, pos.y), radius, color);
         }
 
-        let highlight = self.map_key.is_highlighting();
-        if !moving && highlight {
-            self.map_key
-                .paint_symbols_with_lifts(&painter, center_pos, &lifts);
-        }
         if !self.overlay_mesh.is_empty() {
             painter.add(Shape::mesh(self.overlay_mesh.clone()));
         }
-        for (sec, lift, color) in rims {
-            paint_sector_rim(&painter, center_pos, &sec, lift, color);
+        if let Some(sector) = active {
+            paint_active_outline(
+                &painter,
+                center_pos,
+                sector,
+                cfg.sector_gap_px,
+                to_color32(palette.text_primary),
+            );
         }
-        if !moving && !highlight {
-            self.map_key
-                .paint_symbols_with_lifts(&painter, center_pos, &lifts);
-        }
-        self.map_key.paint_deferred_labels(ui, &painter);
 
         let zoomed_or_panned =
             (self.zoom_scale - 1.0).abs() > 1e-3 || self.pan_offset.length() > 0.5;
@@ -1362,12 +1024,13 @@ impl SunburstRenderer {
                 !self.map_key.pointer_over_legend()
                     && !owner_panel_rect.is_some_and(|r| r.contains(*pos))
                     && !volume_panel_rect.is_some_and(|r| r.contains(*pos))
+                    && !view_switcher_rect.is_some_and(|r| r.contains(*pos))
                     && !zoom_badge_rect.is_some_and(|r| r.contains(*pos))
             });
-        let live_hit =
-            pointer_pos.map(|pos| hit_test_with_lifted(pos, center_pos, layout, &lifted_hits));
+        let live_hit = pointer_pos.map(|pos| layout.hit_test(Point2::new(pos.x, pos.y)));
 
         if response.clicked()
+            && matches!(live_hit, Some(HitResult::Outside))
             && !self.map_key.pointer_over_legend()
             && !zoom_badge_rect.is_some_and(|r| {
                 response
@@ -1383,7 +1046,7 @@ impl SunburstRenderer {
             .active_group()
             .filter(|_| !matches!(live_hit, Some(HitResult::Sector(_))))
             .map(|group| {
-                let (bytes, count) = legend_group_summary(state, tree, group);
+                let (bytes, count) = root_totals.summary(group);
                 (group, bytes, count)
             });
 
@@ -1411,10 +1074,79 @@ impl SunburstRenderer {
             state,
             tree,
             palette,
-            focus,
-            active_legend_summary,
-            strings,
+            self.streamer_mode,
         );
+        if !layout.sectors.is_empty() {
+            let id = match live_hit {
+                Some(HitResult::Sector(i)) => layout.sectors.get(i).and_then(|s| s.node_id),
+                Some(HitResult::CenterHub) => Some(state.current_root),
+                _ if self.map_key.is_highlighting() => Some(state.current_root),
+                _ => state
+                    .hovered_node
+                    .filter(|_| !self.sunburst_owns_hover)
+                    .or(self.callout.pinned())
+                    .or(state.selected_node),
+            }
+            .unwrap_or(state.current_root);
+            let (id, totals) = legend_scope_totals(id, state, tree, &self.folder_totals);
+            let hidden = strings.streamer_hidden_label();
+            let name = if self.streamer_mode {
+                hidden.as_ref()
+            } else {
+                tree.name(id)
+            };
+            self.map_key.paint_legend(
+                ui,
+                &painter,
+                &legend,
+                palette,
+                &totals,
+                name,
+                state.size_unit,
+                strings,
+            );
+        }
+
+        let callout_click = if !ui.is_enabled()
+            || self.streamer_mode
+            || moving
+            || self.panning
+            || self.sweep.is_some()
+            || self.context_menu.is_some()
+            || response.dragged()
+            || response.secondary_clicked()
+            || self.map_key.pointer_over_legend()
+            || state.collector.is_countdown_active()
+            || (self.map_key.is_highlighting() && !matches!(live_hit, Some(HitResult::Sector(_))))
+        {
+            self.callout.pause(ui);
+            false
+        } else {
+            let hovered = match live_hit {
+                Some(HitResult::Sector(index)) => layout.sectors.get(index).and_then(|s| s.node_id),
+                _ => state.hovered_node.filter(|_| !self.sunburst_owns_hover),
+            };
+            self.callout.show(
+                ui,
+                &painter,
+                &response,
+                layout,
+                tree,
+                state,
+                palette,
+                strings,
+                hovered,
+                [
+                    Some(legend.bounds()),
+                    owner_panel_rect,
+                    match (volume_panel_rect, view_switcher_rect) {
+                        (Some(a), Some(b)) => Some(a.union(b)),
+                        (a, b) => a.or(b),
+                    },
+                    zoom_badge_rect,
+                ],
+            )
+        };
 
         let primary = egui::PointerButton::Primary;
         let middle = egui::PointerButton::Middle;
@@ -1432,6 +1164,7 @@ impl SunburstRenderer {
             self.map_key.pointer_over_legend()
                 || owner_panel_rect.is_some_and(|r| r.contains(p))
                 || volume_panel_rect.is_some_and(|r| r.contains(p))
+                || view_switcher_rect.is_some_and(|r| r.contains(p))
                 || zoom_badge_rect.is_some_and(|r| r.contains(p))
         });
         if !zooming && !cancel && !state.collector.is_countdown_active() && !origin_over_overlay {
@@ -1439,15 +1172,11 @@ impl SunburstRenderer {
             let start_primary_pan = response.drag_started_by(primary)
                 && (zoomed_or_panned
                     || origin.is_some_and(|o| {
-                        !matches!(
-                            hit_test_with_lifted(o, center_pos, layout, &lifted_hits),
-                            HitResult::Sector(_)
-                        )
+                        !matches!(layout.hit_test(Point2::new(o.x, o.y)), HitResult::Sector(_))
                     }));
             if start_middle_pan || start_primary_pan {
                 self.panning = true;
                 self.sweep = None;
-                self.lens_anchor = None;
                 let delta = response.drag_delta();
                 if delta != egui::Vec2::ZERO {
                     self.pan_offset =
@@ -1470,8 +1199,7 @@ impl SunburstRenderer {
             self.sweep = None;
         } else if response.drag_started_by(primary) && !origin_over_overlay {
             self.sweep = origin.and_then(|origin| {
-                let HitResult::Sector(index) =
-                    hit_test_with_lifted(origin, center_pos, layout, &lifted_hits)
+                let HitResult::Sector(index) = layout.hit_test(Point2::new(origin.x, origin.y))
                 else {
                     return None;
                 };
@@ -1613,22 +1341,7 @@ impl SunburstRenderer {
                                 .clone()
                                 .on_hover_text(busy_tooltip(state, strings).as_ref());
                         }
-                        let hover_target = sec.node_id.or_else(|| {
-                            self.lens_anchor
-                                .filter(|a| {
-                                    a.tree_generation_id == tree_gen
-                                        && a.tree_revision == state.tree_revision
-                                        && a.root_id == state.current_root
-                                })
-                                .and_then(|a| {
-                                    layout
-                                        .sectors
-                                        .iter()
-                                        .find(|s| s.node_id == Some(a.node_id))
-                                        .filter(|anc| is_descendant_sector(anc, sec))
-                                        .map(|_| a.node_id)
-                                })
-                        });
+                        let hover_target = sec.node_id;
                         if response.hovered() {
                             if state.hovered_node != hover_target {
                                 actions.push(SunburstAction::Hover(hover_target));
@@ -1688,7 +1401,7 @@ impl SunburstRenderer {
                                     ));
                                 }
                             }
-                        } else if response.clicked() {
+                        } else if response.clicked() && !callout_click {
                             let sector_in_flight = sec.node_id.is_some_and(|id| {
                                 state.collector.covering_in_flight_node(tree, id).is_some()
                             });
@@ -1990,80 +1703,44 @@ fn marked_sector(mut sector: SunburstSector, state: &AppState, tree: &ScanTree) 
     sector
 }
 
-enum SectorFill<'a> {
-    Surface {
-        crosshatch: bool,
-    },
-    RadialBands {
-        bands: &'a [(f32, Color32)],
-        crosshatch: bool,
-    },
+fn apply_map_colors(sector: &mut SunburstSector, palette: &ThemePalette) {
+    let color = match sector.kind {
+        SectorKind::Folder => crate::map_key::folder_tint(palette.is_dark, sector.ring),
+        SectorKind::File => {
+            let Some(cat) = sector.file_category else {
+                return;
+            };
+            crate::map_key::file_tint(palette, cat)
+        }
+        SectorKind::SmallerObjects { .. } => {
+            if palette.is_dark {
+                troy_model::Rgba8::rgb(87, 99, 111)
+            } else {
+                troy_model::Rgba8::rgb(188, 197, 207)
+            }
+        }
+        SectorKind::HiddenSpace => return,
+    };
+    sector.inner_color = color;
+    sector.outer_color = color;
+    sector.rim_color = if palette.is_dark {
+        troy_model::Rgba8::rgb(
+            color.r.saturating_add(65),
+            color.g.saturating_add(65),
+            color.b.saturating_add(65),
+        )
+    } else {
+        troy_model::Rgba8::rgb(
+            color.r.saturating_sub(55),
+            color.g.saturating_sub(55),
+            color.b.saturating_sub(55),
+        )
+    };
+}
+
+enum SectorFill {
+    Surface,
     Overlay(Color32),
-}
-
-impl SectorFill<'_> {
-    fn from_sector(sector: &SunburstSector) -> Self {
-        Self::Surface {
-            crosshatch: sector.kind == SectorKind::Folder,
-        }
-    }
-}
-
-fn folder_radial_bands(
-    shares: &[f32; 8],
-    ring: u8,
-    palette: &ThemePalette,
-) -> Option<(Vec<(f32, Color32)>, troy_model::Rgba8)> {
-    let mut raw: Vec<(troy_model::FileCategory, f32)> = Vec::new();
-    let mut sum = 0.0f32;
-    for (&cat, &s) in crate::map_key::ALL_FILE_CATEGORIES.iter().zip(shares.iter()) {
-        if s > 1e-4 {
-            raw.push((cat, s));
-            sum += s;
-        }
-    }
-    if sum <= 1e-4 || raw.is_empty() {
-        return None;
-    }
-    let mut bands = Vec::with_capacity(raw.len());
-    let mut last_oklch = None;
-    for (cat, s) in raw {
-        let oklch = palette.map_file_color(cat, ring as usize, 0);
-        last_oklch = Some(oklch);
-        bands.push((s / sum, to_color32(oklch.to_srgba8())));
-    }
-    let outer = last_oklch?;
-    let rim = troy_model::OklchColor::new(
-        (outer.l + 0.13).clamp(0.0, 0.98),
-        (outer.c * 0.90).max(0.04),
-        outer.h,
-        1.0,
-    )
-    .to_srgba8();
-    Some((bands, rim))
-}
-
-fn sector_radial_bands_and_rim(
-    sector: &SunburstSector,
-    state: &AppState,
-    tree: &ScanTree,
-    palette: &ThemePalette,
-    folder_shares: &std::collections::HashMap<NodeId, [f32; 8]>,
-) -> Option<(Vec<(f32, Color32)>, troy_model::Rgba8)> {
-    if sector.kind != SectorKind::Folder
-        || sector.flags.is_restricted()
-        || sector.flags.is_hidden_space()
-    {
-        return None;
-    }
-    let id = sector.node_id?;
-    if state.collector.covering_node(tree, id).is_some()
-        || state.collector.covering_in_flight_node(tree, id).is_some()
-    {
-        return None;
-    }
-    let shares = folder_shares.get(&id)?;
-    folder_radial_bands(shares, sector.ring, palette)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2075,7 +1752,7 @@ fn tessellate_sector(
     radial_scale: f32,
     alpha_mul: f32,
     gap_px: f32,
-    fill: SectorFill<'_>,
+    fill: SectorFill,
 ) {
     let span = sector.angular_span();
     if span <= 1e-4 {
@@ -2093,48 +1770,14 @@ fn tessellate_sector(
         return;
     }
 
-    match fill {
-        SectorFill::Overlay(color) => {
-            tessellate_arc_strip(mesh, center, a0, a1, r_inner, r_outer, color, color, None);
-        }
-        SectorFill::Surface { crosshatch } => {
-            let origin =
-                crosshatch.then(|| center + egui::Vec2::angled(sector.mid_angle()) * lift_px);
-            tessellate_arc_strip(
-                mesh,
-                center,
-                a0,
-                a1,
-                r_inner,
-                r_outer,
-                scale_alpha(to_color32(sector.inner_color), alpha_mul),
-                scale_alpha(to_color32(sector.outer_color), alpha_mul),
-                origin,
-            );
-        }
-        SectorFill::RadialBands { bands, crosshatch } => {
-            let origin =
-                crosshatch.then(|| center + egui::Vec2::angled(sector.mid_angle()) * lift_px);
-            let total_dr = r_outer - r_inner;
-            let mut r_cur = r_inner;
-            for (idx, &(share, color)) in bands.iter().enumerate() {
-                let is_first = idx == 0;
-                let is_last = idx + 1 == bands.len();
-                let r_next = if is_last {
-                    r_outer
-                } else {
-                    (r_cur + total_dr * share).min(r_outer)
-                };
-                if r_next > r_cur + 1e-4 {
-                    let c = scale_alpha(color, alpha_mul);
-                    tessellate_arc_strip_aa(
-                        mesh, center, a0, a1, r_cur, r_next, c, c, origin, is_first, is_last,
-                    );
-                }
-                r_cur = r_next;
-            }
-        }
-    }
+    let (inside, outside) = match fill {
+        SectorFill::Overlay(color) => (color, color),
+        SectorFill::Surface => (
+            scale_alpha(to_color32(sector.inner_color), alpha_mul),
+            scale_alpha(to_color32(sector.outer_color), alpha_mul),
+        ),
+    };
+    tessellate_arc_strip(mesh, center, a0, a1, r_inner, r_outer, inside, outside);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2147,36 +1790,6 @@ fn tessellate_arc_strip(
     outer_r: f32,
     inner_color: Color32,
     outer_color: Color32,
-    hatch_origin: Option<Pos2>,
-) {
-    tessellate_arc_strip_aa(
-        mesh,
-        center,
-        start_angle,
-        end_angle,
-        inner_r,
-        outer_r,
-        inner_color,
-        outer_color,
-        hatch_origin,
-        true,
-        true,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn tessellate_arc_strip_aa(
-    mesh: &mut Mesh,
-    center: Pos2,
-    start_angle: f32,
-    end_angle: f32,
-    inner_r: f32,
-    outer_r: f32,
-    inner_color: Color32,
-    outer_color: Color32,
-    hatch_origin: Option<Pos2>,
-    aa_inner: bool,
-    aa_outer: bool,
 ) {
     let span = (end_angle - start_angle).max(0.0);
     if span <= 1e-5 || outer_r <= inner_r {
@@ -2186,10 +1799,7 @@ fn tessellate_arc_strip_aa(
     let segs = ((span / TAU) * 180.0).ceil().clamp(2.0, 180.0) as usize;
     let base_idx = mesh.vertices.len() as u32;
     let aa_r = 0.55_f32.min((outer_r - inner_r) * 0.45);
-    let aa_in = if aa_inner { aa_r } else { 0.0 };
-    let aa_out = if aa_outer { aa_r } else { 0.0 };
     let da = (0.55_f32 / ((inner_r + outer_r) * 0.5)).min(span * 0.24);
-    let tile = crate::map_key::FOLDER_HATCH_TILE_PX;
     mesh.vertices.reserve((segs + 3) * 4);
     for i in 0..=segs + 2 {
         let edge = i == 0 || i == segs + 2;
@@ -2202,28 +1812,15 @@ fn tessellate_arc_strip_aa(
         };
         let dir = egui::Vec2::angled(angle);
         let rows = [
-            if aa_inner {
-                (inner_r - aa_in, Color32::TRANSPARENT)
-            } else {
-                (inner_r, inner_color)
-            },
-            (inner_r + aa_in, inner_color),
-            (outer_r - aa_out, outer_color),
-            if aa_outer {
-                (outer_r + aa_out, Color32::TRANSPARENT)
-            } else {
-                (outer_r, outer_color)
-            },
+            (inner_r - aa_r, Color32::TRANSPARENT),
+            (inner_r + aa_r, inner_color),
+            (outer_r - aa_r, outer_color),
+            (outer_r + aa_r, Color32::TRANSPARENT),
         ];
         for (radius, color) in rows {
-            let pos = center + dir * radius;
-            let uv = match hatch_origin {
-                Some(origin) => Pos2::new((pos.x - origin.x) / tile, (pos.y - origin.y) / tile),
-                None => Pos2::ZERO,
-            };
             mesh.vertices.push(Vertex {
-                pos,
-                uv,
+                pos: center + dir * radius,
+                uv: egui::epaint::WHITE_UV,
                 color: if edge { Color32::TRANSPARENT } else { color },
             });
         }
@@ -2265,9 +1862,7 @@ fn paint_center_hub(
     state: &AppState,
     tree: &ScanTree,
     pal: &ThemePalette,
-    focus: Option<NodeId>,
-    legend_summary: Option<(LegendGroup, u64, u64)>,
-    strings: &dyn TroyStrings,
+    streamer_mode: bool,
 ) {
     let r = (inner_radius - 5.).max(16.);
     let accent = to_color32(pal.accent_primary);
@@ -2284,178 +1879,47 @@ fn paint_center_hub(
             },
         ),
     );
-    let bytes = |id| state.effective_node_bytes(id);
-    if let Some((group, group_bytes, _count)) = legend_summary {
-        let group_color = legend_group_color(group, pal);
-        let fg = to_color32(pal.text_primary);
-        let root_bytes = bytes(state.current_root);
-        let size = format_size(group_bytes, state.size_unit);
-        let width = r * 1.64;
-        let mut font = title(ui, (r * 0.32).clamp(11., 27.));
-        let measured = p
-            .layout_no_wrap(size.clone(), font.clone(), fg)
-            .size()
-            .x
-            .max(1.0);
-        font.size *= (width / measured).min(1.);
+    let root = state.current_root;
+    let bytes = state.effective_node_bytes(root);
+    let fg = to_color32(pal.text_primary);
+    let show_name = r >= 60. && !streamer_mode;
+    let dy = (r * 0.39).min(34.);
+    if show_name {
+        let font = FontId::proportional((r * 0.17).clamp(11., 15.));
+        let ink = to_color32(pal.text_secondary);
+        let name = fit_middle_path(p, tree.name(root), &font, ink, r * 1.48);
         p.text(
-            center - vec2(0., if r >= 38. { 2. } else { 0. }),
+            center - vec2(0., dy),
             Align2::CENTER_CENTER,
-            size,
+            name,
             font,
-            fg,
+            ink,
         );
-        if r >= 52. {
-            let label = legend_group_label(group, strings);
-            let mut lfont = FontId::proportional((r * 0.17).clamp(10., 12.5));
-            let lm = p.layout_no_wrap(label.clone(), lfont.clone(), group_color).size().x;
-            lfont.size *= ((r * 1.48) / lm.max(1.0)).min(1.);
-            p.text(
-                center - vec2(0., (r * 0.36).min(28.)),
-                Align2::CENTER_CENTER,
-                label,
-                lfont,
-                group_color,
-            );
-        }
-        if r >= 38. {
-            let dy = (r * 0.30).min(24.);
-            p.text(
-                center + vec2(0., dy),
-                Align2::CENTER_CENTER,
-                format_percent(group_bytes, root_bytes),
-                title(ui, (r * 0.2).clamp(10., 14.)),
-                group_color,
-            );
-        }
-        return;
     }
-    let k = if focus.is_some() {
-        state.clock.motion.hub_crossfade().clamp(0., 1.)
-    } else {
-        0.
-    };
-    let filtering = state.is_owner_filter_active();
-    let base_id = state
-        .selected_node
-        .filter(|&id| {
-            tree.node(id).is_some_and(|n| !n.flags.is_removed())
-                && (!filtering || bytes(id) > 0)
-        })
-        .unwrap_or(state.current_root);
-    let focus_id = focus
-        .filter(|&id| tree.node(id).is_some_and(|n| !n.flags.is_removed()))
-        .filter(|&id| !filtering || bytes(id) > 0)
-        .unwrap_or(state.current_root);
-    for (id, alpha) in [(base_id, 1. - k), (focus_id, k)] {
-        if alpha < 0.001 {
-            continue;
-        }
-        let fg = scale_alpha(to_color32(pal.text_primary), alpha);
-
-        let size = format_size(bytes(id), state.size_unit);
-        let width = r * 1.64;
-        let mut font = title(ui, (r * 0.32).clamp(11., 27.));
-        let measured = p
-            .layout_no_wrap(size.clone(), font.clone(), fg)
-            .size()
-            .x
-            .max(1.0);
-        font.size *= (width / measured).min(1.);
-        p.text(
-            center - vec2(0., if r >= 38. { 8. } else { 0. }),
-            Align2::CENTER_CENTER,
-            size,
-            font,
-            fg,
-        );
-        if r < 38. {
-            continue;
-        }
-        let dy = (r * 0.27).min(22.);
-        let parent = if id == state.current_root {
-            NodeId::ROOT
-        } else {
-            state.current_root
-        };
+    let size = format_size(bytes, state.size_unit);
+    let mut font = title(ui, (r * 0.32).clamp(11., 27.));
+    let measured = p
+        .layout_no_wrap(size.clone(), font.clone(), fg)
+        .size()
+        .x
+        .max(1.);
+    font.size *= (r * 1.64 / measured).min(1.);
+    p.text(
+        center - vec2(0., if r >= 38. && !show_name { 8. } else { 0. }),
+        Align2::CENTER_CENTER,
+        size,
+        font,
+        fg,
+    );
+    if r >= 38. {
         p.text(
             center + vec2(0., dy),
             Align2::CENTER_CENTER,
-            format_percent(bytes(id), bytes(parent)),
+            format_percent(bytes, state.effective_node_bytes(NodeId::ROOT)),
             title(ui, (r * 0.2).clamp(10., 14.)),
-            scale_alpha(accent, alpha),
+            accent,
         );
     }
-}
-
-const DOCK_MIN_ARC_PX: f32 = 14.0;
-const DOCK_FULL_MAG_ARC_PX: f32 = 40.0;
-const DOCK_TAPER_END_ARC_PX: f32 = 96.0;
-const DOCK_ANGULAR_SCALE: f32 = 2.0;
-const DOCK_NARROW_RADIAL_BOOST_PX: f32 = 9.0;
-const DOCK_NARROW_INNER_PULL_PX: f32 = 2.5;
-const DOCK_NEIGHBOR_RADIUS_PX: f32 = 72.0;
-
-fn narrow_sector_factor(sector: &SunburstSector) -> f32 {
-    let arc_px = sector.angular_span() * sector.mid_radius().max(1.0);
-    if arc_px <= DOCK_FULL_MAG_ARC_PX {
-        1.0
-    } else if arc_px >= DOCK_TAPER_END_ARC_PX {
-        0.0
-    } else {
-        let t = (arc_px - DOCK_FULL_MAG_ARC_PX) / (DOCK_TAPER_END_ARC_PX - DOCK_FULL_MAG_ARC_PX);
-        1.0 - t * t * (3.0 - 2.0 * t)
-    }
-}
-
-fn dock_extra_angular_span(sector: &SunburstSector, strength: f32) -> f32 {
-    let span = sector.angular_span();
-    if span <= 1e-5 || strength <= 0.0 {
-        return 0.0;
-    }
-    let narrow = narrow_sector_factor(sector);
-    if narrow <= 1e-4 {
-        return 0.0;
-    }
-    let mid_r = sector.mid_radius().max(1.0);
-    let arc_px = span * mid_r;
-    let scale = 1.0 + (DOCK_ANGULAR_SCALE - 1.0) * narrow;
-    let scaled_arc = arc_px * scale;
-    let floor_arc = DOCK_MIN_ARC_PX.min(arc_px * 3.0);
-    let target_arc = scaled_arc.max(floor_arc);
-    let target_span = (target_arc / mid_r).min(TAU * 0.25);
-    (target_span - span).max(0.0) * strength.clamp(0.0, 1.0)
-}
-
-fn signed_angle_delta(from: f32, to: f32) -> f32 {
-    (to - from + std::f32::consts::PI).rem_euclid(TAU) - std::f32::consts::PI
-}
-
-fn dock_bell_influence(distance_px: f32) -> f32 {
-    if distance_px >= DOCK_NEIGHBOR_RADIUS_PX {
-        return 0.0;
-    }
-    let u = (1.0 - distance_px.max(0.0) / DOCK_NEIGHBOR_RADIUS_PX).clamp(0.0, 1.0);
-    0.5 - 0.5 * (u * std::f32::consts::PI).cos()
-}
-
-fn dock_magnify_sector(
-    mut sector: SunburstSector,
-    hub_inner_radius: f32,
-    strength: f32,
-) -> (SunburstSector, f32) {
-    let s = strength.clamp(0.0, 1.0);
-    let narrow = narrow_sector_factor(&sector);
-    let extra_half = 0.5 * dock_extra_angular_span(&sector, s);
-    sector.start_angle -= extra_half;
-    sector.end_angle += extra_half;
-
-    let lift = s * troy_sunburst::HOVER_LIFT_PX;
-    let inner_pull = DOCK_NARROW_INNER_PULL_PX * narrow * s;
-    let min_inner = (hub_inner_radius - lift + 1.0).max(1.0);
-    sector.inner_radius = (sector.inner_radius - inner_pull).max(min_inner);
-    sector.outer_radius += (3.0 + DOCK_NARROW_RADIAL_BOOST_PX * narrow) * s;
-    (sector, lift)
 }
 
 fn is_descendant_sector(ancestor: &SunburstSector, candidate: &SunburstSector) -> bool {
@@ -2466,129 +1930,114 @@ fn is_descendant_sector(ancestor: &SunburstSector, candidate: &SunburstSector) -
     mid > ancestor.start_angle && mid < ancestor.end_angle
 }
 
-fn resolve_lens_anchor(
-    prev_anchor: Option<NodeId>,
-    active_node: Option<NodeId>,
-    layout: &SunburstLayout,
-    has_settling_subtree_lift: bool,
-) -> Option<usize> {
-    let prev_idx = prev_anchor
-        .and_then(|id| layout.sectors.iter().position(|s| s.node_id == Some(id)));
-    let active_idx = active_node
-        .and_then(|id| layout.sectors.iter().position(|s| s.node_id == Some(id)));
-
-    match (prev_idx, active_idx) {
-        (Some(p_idx), Some(a_idx)) => {
-            if p_idx == a_idx {
-                return Some(p_idx);
-            }
-            let (Some(prev_sec), Some(active_sec)) =
-                (layout.sectors.get(p_idx), layout.sectors.get(a_idx))
-            else {
-                return Some(a_idx);
-            };
-            if is_descendant_sector(prev_sec, active_sec)
-                && dock_extra_angular_span(prev_sec, 1.0) > 1e-4
-            {
-                Some(p_idx)
-            } else {
-                Some(a_idx)
-            }
+fn sector_dim(
+    active: Option<&SunburstSector>,
+    sector: &SunburstSector,
+    matches_group: bool,
+) -> f32 {
+    if !matches_group {
+        return 0.85;
+    }
+    if let Some(focus) = active {
+        if focus != sector
+            && !is_descendant_sector(focus, sector)
+            && !is_descendant_sector(sector, focus)
+        {
+            return 0.70;
         }
-        (None, Some(a_idx)) => Some(a_idx),
-        (Some(p_idx), None) => has_settling_subtree_lift.then_some(p_idx),
-        (None, None) => None,
     }
+    0.
 }
 
-fn lerp_lifted_sector(
-    sec: &mut SunburstSector,
-    lift: &mut f32,
-    target: &SunburstSector,
-    target_lift: f32,
-    t: f32,
+fn paint_active_outline(
+    p: &Painter,
+    center: Pos2,
+    sector: &SunburstSector,
+    gap: f32,
+    color: Color32,
 ) {
-    let t = t.clamp(0.0, 1.0);
-    sec.start_angle += (target.start_angle - sec.start_angle) * t;
-    sec.end_angle += (target.end_angle - sec.end_angle) * t;
-    sec.inner_radius += (target.inner_radius - sec.inner_radius) * t;
-    sec.outer_radius += (target.outer_radius - sec.outer_radius) * t;
-    *lift += (target_lift - *lift) * t;
+    let inner = sector.inner_radius + gap * 0.5;
+    let outer = sector.outer_radius - gap * 0.5;
+    let pad = (gap * 0.5 / sector.mid_radius().max(1.)).min(sector.angular_span() * 0.25);
+    let span = sector.angular_span() - pad * 2.;
+    if outer <= inner || span <= 0. {
+        return;
+    }
+    let steps = (span * outer / 5.).ceil().clamp(2., 512.) as usize;
+    let point = |i: usize, r: f32| {
+        center + egui::Vec2::angled(sector.start_angle + pad + span * i as f32 / steps as f32) * r
+    };
+    let points = (0..=steps)
+        .map(|i| point(i, outer))
+        .chain((0..=steps).rev().map(|i| point(i, inner)))
+        .collect();
+    p.add(Shape::closed_line(points, Stroke::new(2., color)));
 }
 
-fn dock_magnify_descendant(
-    mut sector: SunburstSector,
-    source: &SunburstSector,
-    hub_inner_radius: f32,
-    strength: f32,
-) -> (SunburstSector, f32) {
-    let s = strength.clamp(0.0, 1.0);
-    let (mag_source, source_lift) = dock_magnify_sector(*source, hub_inner_radius, s);
-    let src_span = source.angular_span();
-    if src_span > 1e-5 {
-        let mag_span = mag_source.angular_span();
-        let u0 = ((sector.start_angle - source.start_angle) / src_span).clamp(0.0, 1.0);
-        let u1 = ((sector.end_angle - source.start_angle) / src_span).clamp(0.0, 1.0);
-        sector.start_angle = mag_source.start_angle + u0 * mag_span;
-        sector.end_angle = mag_source.start_angle + u1 * mag_span;
-    }
-    let radial_push = (mag_source.outer_radius - source.outer_radius).max(0.0);
-    let lift = source_lift + radial_push;
-    (sector, lift)
-}
-
-fn dock_magnify_neighbor(
-    mut sector: SunburstSector,
-    hub_inner_radius: f32,
-    strength: f32,
-    push_rad: f32,
-    scale_boost: f32,
-) -> (SunburstSector, f32) {
-    let s = strength.clamp(0.0, 1.0);
-    let narrow = narrow_sector_factor(&sector);
-    let extra_half = 0.5 * sector.angular_span() * narrow * scale_boost.clamp(0.0, 0.5);
-    sector.start_angle += push_rad - extra_half;
-    sector.end_angle += push_rad + extra_half;
-
-    let lift = s * troy_sunburst::HOVER_LIFT_PX;
-    let min_inner = (hub_inner_radius - lift + 1.0).max(1.0);
-    sector.inner_radius = sector.inner_radius.max(min_inner);
-    sector.outer_radius += (3.0 + 4.0 * narrow) * s;
-    (sector, lift)
-}
-
-fn point_in_lifted_sector(pos: Pos2, center: Pos2, sector: &SunburstSector, lift_px: f32) -> bool {
-    let d = pos - center;
-    let r = d.length();
-    let r_in = sector.inner_radius + lift_px;
-    let r_out = sector.outer_radius + lift_px + 0.25;
-    if r < r_in || r > r_out {
-        return false;
-    }
-    let span = sector.angular_span();
-    if span <= 0.0 {
-        return false;
-    }
-    if span >= TAU - 1e-4 {
-        return true;
-    }
-    let theta = d.y.atan2(d.x);
-    let delta = (theta - sector.start_angle).rem_euclid(TAU);
-    delta <= span + 1e-4
-}
-
-fn hit_test_with_lifted(
-    pos: Pos2,
+fn paint_sector_names(
+    p: &Painter,
     center: Pos2,
     layout: &SunburstLayout,
-    lifted_hits: &[(usize, SunburstSector, f32)],
-) -> HitResult {
-    for &(sec_idx, ref sec, lift) in lifted_hits.iter().rev() {
-        if layout.sectors.get(sec_idx).is_some() && point_in_lifted_sector(pos, center, sec, lift) {
-            return HitResult::Sector(sec_idx);
+    tree: &ScanTree,
+    state: &AppState,
+) {
+    for sector in &layout.sectors {
+        if let Some(shape) = sector_label(p, center, sector, tree, state) {
+            p.add(Shape::Text(shape));
         }
     }
-    layout.hit_test(Point2::new(pos.x, pos.y))
+}
+
+fn sector_label(
+    p: &Painter,
+    center: Pos2,
+    sector: &SunburstSector,
+    tree: &ScanTree,
+    state: &AppState,
+) -> Option<egui::epaint::TextShape> {
+    let id = sector.node_id?;
+    if !matches!(sector.kind, SectorKind::Folder | SectorKind::File)
+        || sector.flags.is_restricted()
+        || sector.outer_radius - sector.inner_radius < 26.
+        || sector.mid_radius() * sector.angular_span() < 46.
+    {
+        return None;
+    }
+    let name = tree.name(id);
+    if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+        return None;
+    }
+    let dir = egui::Vec2::angled(sector.mid_angle());
+    let at = center + dir * sector.mid_radius();
+    if !p.clip_rect().contains(at) {
+        return None;
+    }
+    let marked = marked_sector(*sector, state, tree);
+    let ink = if marked.outer_color.relative_luminance() > 0.18 {
+        Color32::from_rgb(8, 16, 27)
+    } else {
+        Color32::WHITE
+    };
+    let font = FontId::proportional(if sector.ring == 0 { 14. } else { 12. });
+    let text = p.layout_no_wrap(name.to_owned(), font, ink);
+    let half = text.size() * 0.5 + vec2(5., 3.);
+    let near = sector.mid_radius() - half.y;
+    if near < sector.inner_radius
+        || half.x.atan2(near) * 2. > sector.angular_span()
+        || (sector.mid_radius() + half.y).hypot(half.x) > sector.outer_radius
+    {
+        return None;
+    }
+    let angle = if dir.y > 0. {
+        sector.mid_angle() - FRAC_PI_2
+    } else {
+        sector.mid_angle() + FRAC_PI_2
+    };
+    let pos = at - text.size() * 0.5;
+    let shape = egui::epaint::TextShape::new(pos, text, ink)
+        .with_angle_and_anchor(angle, Align2::CENTER_CENTER);
+    let bounds = shape.visual_bounding_rect();
+    p.clip_rect().contains_rect(bounds).then_some(shape)
 }
 
 #[derive(Clone)]
@@ -2621,20 +2070,6 @@ fn busy_tooltip(state: &AppState, strings: &dyn TroyStrings) -> std::borrow::Cow
         strings.tooltip_busy_in_task()
     }
 }
-
-fn filter_stale_lifts(
-    lifts: &[(usize, f32)],
-    guard: bool,
-    hovered: Option<NodeId>,
-) -> Vec<(usize, f32)> {
-    lifts
-        .iter()
-        .copied()
-        .filter(|&(index, _)| !guard || Some(NodeId(index as u32)) == hovered)
-        .collect()
-}
-
-const SECONDARY_PLAQUE_MIN_HEIGHT: f32 = 110.0;
 
 fn clamp_overlay_rect(rect: Rect, bounds: Rect) -> Rect {
     let margin = 4.0_f32;
@@ -2729,7 +2164,10 @@ fn readout_for_node(
         to_color32(pal.accent_primary)
     } else {
         let cat = troy_model::FileCategory::from_name(tree.name(id));
-        to_color32(pal.map_file_color(cat, 0, 0).to_srgba8())
+        to_color32(crate::map_key::file_tint(
+            &crate::map_key::canonical_legend_palette(pal),
+            cat,
+        ))
     };
     let accent = if staged.is_some() {
         crate::theme::staged_color(pal)
@@ -3138,7 +2576,7 @@ fn sector_matches_legend_group(
     state: &AppState,
     tree: &ScanTree,
     layout: &SunburstLayout,
-    folder_shares: &std::collections::HashMap<NodeId, [f32; 8]>,
+    folder_totals: &std::collections::HashMap<NodeId, CategoryTotals>,
 ) -> bool {
     match group {
         LegendGroup::Folders => match sector.kind {
@@ -3149,7 +2587,7 @@ fn sector_matches_legend_group(
                 layout,
                 sector.ring,
                 parent_id,
-                folder_shares,
+                folder_totals,
                 LegendGroup::Folders,
             ),
             _ => false,
@@ -3162,7 +2600,7 @@ fn sector_matches_legend_group(
                 layout,
                 sector.ring,
                 parent_id,
-                folder_shares,
+                folder_totals,
                 LegendGroup::Files,
             ),
             _ => false,
@@ -3173,15 +2611,15 @@ fn sector_matches_legend_group(
                 SectorKind::File => sector.file_category == Some(category),
                 SectorKind::Folder => sector
                     .node_id
-                    .and_then(|id| folder_shares.get(&id))
-                    .is_some_and(|shares| shares.get(cat_idx).is_some_and(|v| *v > 0.0)),
+                    .and_then(|id| folder_totals.get(&id))
+                    .is_some_and(|totals| totals.counts[cat_idx] != 0),
                 SectorKind::SmallerObjects { parent_id, .. } => smaller_group_has_match(
                     state,
                     tree,
                     layout,
                     sector.ring,
                     parent_id,
-                    folder_shares,
+                    folder_totals,
                     LegendGroup::Type(category),
                 ),
                 SectorKind::HiddenSpace => false,
@@ -3196,7 +2634,7 @@ fn smaller_group_has_match(
     layout: &SunburstLayout,
     ring: u8,
     parent_id: NodeId,
-    folder_shares: &std::collections::HashMap<NodeId, [f32; 8]>,
+    folder_totals: &std::collections::HashMap<NodeId, CategoryTotals>,
     group: LegendGroup,
 ) -> bool {
     let filtering = state.is_owner_filter_active();
@@ -3224,9 +2662,9 @@ fn smaller_group_has_match(
             LegendGroup::Type(cat) => {
                 let cat_idx = crate::map_key::file_category_index(cat);
                 if node.flags.is_dir() {
-                    folder_shares
+                    folder_totals
                         .get(&cid)
-                        .is_some_and(|shares| shares.get(cat_idx).is_some_and(|v| *v > 0.0))
+                        .is_some_and(|totals| totals.counts[cat_idx] != 0)
                 } else {
                     node.flags.is_file()
                         && !node.flags.is_hardlink_secondary()
@@ -3237,215 +2675,109 @@ fn smaller_group_has_match(
     })
 }
 
-pub(crate) fn compute_folder_category_shares_and_presence(
+fn compute_folder_totals(
     state: &AppState,
     tree: &ScanTree,
     root_id: NodeId,
     max_cache_depth: u8,
-) -> (std::collections::HashMap<NodeId, [f32; 8]>, [bool; 8]) {
+) -> std::collections::HashMap<NodeId, CategoryTotals> {
     let filtering = state.is_owner_filter_active();
     let mut out = std::collections::HashMap::new();
-    let mut present = [false; 8];
-
-    struct DirAccum {
-        id: NodeId,
-        parent_idx: Option<usize>,
-        depth: u16,
-        bytes: [u64; 8],
-        counts: [u32; 8],
-    }
-
-    let mut dirs: Vec<DirAccum> = Vec::new();
-    let mut stack: Vec<(NodeId, Option<usize>, u16)> = vec![(root_id, None, 0)];
-
-    while let Some((dir_id, parent_idx, depth)) = stack.pop() {
-        let Some(dir_node) = tree.node(dir_id) else {
-            continue;
-        };
-        if dir_node.flags.is_removed() || dir_node.flags.is_hidden_space() {
-            continue;
-        }
-        if filtering && state.effective_node_bytes(dir_id) == 0 && dir_id != root_id {
-            continue;
-        }
-        let my_idx = dirs.len();
-        dirs.push(DirAccum {
-            id: dir_id,
-            parent_idx,
-            depth,
-            bytes: [0; 8],
-            counts: [0; 8],
-        });
-
-        for child_id in tree.children(dir_id) {
-            let Some(child) = tree.node(child_id) else {
-                continue;
-            };
-            if child.flags.is_removed() || child.flags.is_hidden_space() {
+    let mut stack = vec![(root_id, tree.children(root_id), CategoryTotals::default())];
+    while let Some((_, children, totals)) = stack.last_mut() {
+        if let Some(id) = children.next() {
+            let Some(node) = tree.node(id) else { continue };
+            let bytes = state.effective_node_bytes(id);
+            if node.flags.is_removed() || node.flags.is_hidden_space() || (filtering && bytes == 0)
+            {
                 continue;
             }
-            if child.flags.is_dir() {
-                if !filtering || state.effective_node_bytes(child_id) > 0 {
-                    stack.push((child_id, Some(my_idx), depth.saturating_add(1)));
-                }
-            } else if child.flags.is_file() && !child.flags.is_hardlink_secondary() {
-                let eff = state.effective_node_bytes(child_id);
-                if filtering && eff == 0 {
-                    continue;
-                }
-                let cat = troy_model::FileCategory::from_name(tree.name(child_id));
-                let c_idx = crate::map_key::file_category_index(cat);
-                if let Some(acc) = dirs.get_mut(my_idx) {
-                    if let Some(slot) = acc.bytes.get_mut(c_idx) {
-                        *slot = slot.saturating_add(eff);
-                    }
-                    if let Some(slot) = acc.counts.get_mut(c_idx) {
-                        *slot = slot.saturating_add(1);
-                    }
+            if node.flags.is_dir() {
+                totals.folder_bytes = totals.folder_bytes.saturating_add(bytes);
+                stack.push((id, tree.children(id), CategoryTotals::default()));
+            } else if node.flags.is_file() && !node.flags.is_hardlink_secondary() {
+                let count = if node.flags.is_aggregated_tail() {
+                    u64::from(node.file_count.max(1))
+                } else {
+                    1
+                };
+                totals.add_file(
+                    troy_model::FileCategory::from_name(tree.name(id)),
+                    bytes,
+                    count,
+                );
+            }
+        } else if let Some((id, _, done)) = stack.pop() {
+            if stack.len() <= usize::from(max_cache_depth) {
+                out.insert(id, done);
+            }
+            if let Some((_, _, parent)) = stack.last_mut() {
+                parent.folders = parent
+                    .folders
+                    .saturating_add(done.folders)
+                    .saturating_add(1);
+                for i in 0..8 {
+                    parent.bytes[i] = parent.bytes[i].saturating_add(done.bytes[i]);
+                    parent.counts[i] = parent.counts[i].saturating_add(done.counts[i]);
                 }
             }
         }
     }
+    out
+}
 
-    while let Some(acc) = dirs.pop() {
-        let DirAccum {
-            id,
-            parent_idx,
-            depth,
-            bytes,
-            counts,
-        } = acc;
-        match parent_idx {
-            Some(p_idx) => {
-                if let Some(parent) = dirs.get_mut(p_idx) {
-                    for (dst, src) in parent.bytes.iter_mut().zip(bytes) {
-                        *dst = dst.saturating_add(src);
-                    }
-                    for (dst, src) in parent.counts.iter_mut().zip(counts) {
-                        *dst = dst.saturating_add(src);
-                    }
-                }
-            }
-            None => {
-                for (flag, n) in present.iter_mut().zip(counts) {
-                    *flag = n > 0;
-                }
-            }
-        }
-        if depth <= u16::from(max_cache_depth) {
-            let total_bytes: u64 = bytes.iter().copied().fold(0u64, u64::saturating_add);
-            let mut shares = [0.0f32; 8];
-            if total_bytes > 0 {
-                let denom = total_bytes as f64;
-                for (share, b) in shares.iter_mut().zip(bytes) {
-                    *share = (b as f64 / denom) as f32;
-                }
+fn legend_scope_totals(
+    id: NodeId,
+    state: &AppState,
+    tree: &ScanTree,
+    folders: &std::collections::HashMap<NodeId, CategoryTotals>,
+) -> (NodeId, CategoryTotals) {
+    if let Some(&totals) = folders.get(&id) {
+        return (id, totals);
+    }
+    if let Some(node) = tree.node(id) {
+        let bytes = state.effective_node_bytes(id);
+        if node.flags.is_file()
+            && !node.flags.is_removed()
+            && !node.flags.is_hidden_space()
+            && !node.flags.is_hardlink_secondary()
+            && (!state.is_owner_filter_active() || bytes > 0)
+            && node
+                .parent
+                .is_some_and(|parent| folders.contains_key(&parent))
+        {
+            let count = if node.flags.is_aggregated_tail() {
+                u64::from(node.file_count.max(1))
             } else {
-                let total_counts: u64 = counts.iter().map(|&n| u64::from(n)).sum();
-                if total_counts > 0 {
-                    let denom = total_counts as f64;
-                    for (share, n) in shares.iter_mut().zip(counts) {
-                        *share = (f64::from(n) / denom) as f32;
-                    }
-                }
-            }
-            out.insert(id, shares);
+                1
+            };
+            let mut totals = CategoryTotals::default();
+            totals.add_file(
+                troy_model::FileCategory::from_name(tree.name(id)),
+                bytes,
+                count,
+            );
+            return (id, totals);
         }
     }
-
-    (out, present)
-}
-
-pub(crate) fn compute_folder_category_shares(
-    state: &AppState,
-    tree: &ScanTree,
-    root_id: NodeId,
-    max_cache_depth: u8,
-) -> std::collections::HashMap<NodeId, [f32; 8]> {
-    compute_folder_category_shares_and_presence(state, tree, root_id, max_cache_depth).0
+    (
+        state.current_root,
+        folders
+            .get(&state.current_root)
+            .copied()
+            .unwrap_or_default(),
+    )
 }
 
 
 
-pub(crate) fn legend_group_summary(
-    state: &AppState,
-    tree: &ScanTree,
-    group: LegendGroup,
-) -> (u64, u64) {
-    let filtering = state.is_owner_filter_active();
-    match group {
-        LegendGroup::Folders => {
-            let mut total_bytes = 0u64;
-            let mut folder_count = 0u64;
-            let mut stack: Vec<(NodeId, bool)> = tree
-                .children(state.current_root)
-                .map(|c| (c, true))
-                .collect();
-            while let Some((id, is_direct)) = stack.pop() {
-                let Some(node) = tree.node(id) else {
-                    continue;
-                };
-                if node.flags.is_removed() || node.flags.is_hidden_space() || !node.flags.is_dir() {
-                    continue;
-                }
-                let eff = state.effective_node_bytes(id);
-                if filtering && eff == 0 {
-                    continue;
-                }
-                folder_count += 1;
-                if is_direct {
-                    total_bytes = total_bytes.saturating_add(eff);
-                }
-                for child in tree.children(id) {
-                    stack.push((child, false));
-                }
-            }
-            (total_bytes, folder_count)
-        }
-        LegendGroup::Files | LegendGroup::Type(_) => {
-            let mut total_bytes = 0u64;
-            let mut file_count = 0u64;
-            let mut stack: Vec<NodeId> = tree.children(state.current_root).collect();
-            while let Some(id) = stack.pop() {
-                let Some(node) = tree.node(id) else {
-                    continue;
-                };
-                if node.flags.is_removed() || node.flags.is_hidden_space() {
-                    continue;
-                }
-                if node.flags.is_dir() {
-                    if !filtering || state.effective_node_bytes(id) > 0 {
-                        for child in tree.children(id) {
-                            stack.push(child);
-                        }
-                    }
-                    continue;
-                }
-                if !node.flags.is_file() || node.flags.is_hardlink_secondary() {
-                    continue;
-                }
-                if let LegendGroup::Type(cat) = group {
-                    if troy_model::FileCategory::from_name(tree.name(id)) != cat {
-                        continue;
-                    }
-                }
-                let eff = state.effective_node_bytes(id);
-                if filtering && eff == 0 {
-                    continue;
-                }
-                total_bytes = total_bytes.saturating_add(eff);
-                file_count += 1;
-            }
-            (total_bytes, file_count)
-        }
-    }
-}
+
 
 fn legend_group_color(group: LegendGroup, pal: &ThemePalette) -> Color32 {
     let legend_pal = crate::map_key::canonical_legend_palette(pal);
     match group {
         LegendGroup::Folders | LegendGroup::Files => to_color32(legend_pal.accent_primary),
-        LegendGroup::Type(cat) => to_color32(legend_pal.map_file_color(cat, 0, 0).to_srgba8()),
+        LegendGroup::Type(cat) => to_color32(crate::map_key::file_tint(&legend_pal, cat)),
     }
 }
 
@@ -3453,7 +2785,7 @@ fn legend_group_label(group: LegendGroup, strings: &dyn TroyStrings) -> String {
     match group {
         LegendGroup::Folders => strings.legend_folders().into_owned(),
         LegendGroup::Files => strings.legend_files().into_owned(),
-        LegendGroup::Type(cat) => strings.file_category_label(cat).into_owned(),
+        LegendGroup::Type(cat) => strings.legend_category_label(cat).into_owned(),
     }
 }
 

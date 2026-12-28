@@ -12,7 +12,9 @@ fn rw_write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 
 use troy_model::DriveMediaType;
 
-use crate::traits::{DeviceProbe, DirEntryMeta, FileIdentity, FsBackend, ScanError, VolumeStats};
+use crate::traits::{
+    DeviceProbe, DirEntryMeta, FileIdentity, FsBackend, SameFsMatcher, ScanError, VolumeStats,
+};
 
 #[derive(Debug, Default)]
 struct MockFsState {
@@ -21,10 +23,23 @@ struct MockFsState {
     volume_stats: HashMap<PathBuf, VolumeStats>,
     default_volume_stats: VolumeStats,
     virtual_paths: HashSet<PathBuf>,
+    same_fs_paths: HashSet<PathBuf>,
+    same_fs_devs: HashSet<u64>,
     errors: HashMap<PathBuf, ScanError>,
     root_errors: HashMap<PathBuf, ScanError>,
     default_dev_id: Option<u64>,
     read_dir_calls: HashMap<PathBuf, usize>,
+}
+
+struct MockSameFsMatcher {
+    allowed_paths: HashSet<PathBuf>,
+    allowed_devs: HashSet<u64>,
+}
+
+impl SameFsMatcher for MockSameFsMatcher {
+    fn is_same_fs_dir(&self, child_path: &Path, entry_dev: u64) -> bool {
+        self.allowed_paths.contains(child_path) || self.allowed_devs.contains(&entry_dev)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -169,6 +184,14 @@ impl MockFs {
         rw_write(&self.state).virtual_paths.insert(path.into());
     }
 
+    pub fn mark_same_fs_path(&self, path: impl Into<PathBuf>) {
+        rw_write(&self.state).same_fs_paths.insert(path.into());
+    }
+
+    pub fn mark_same_fs_dev(&self, dev_id: u64) {
+        rw_write(&self.state).same_fs_devs.insert(dev_id);
+    }
+
     pub fn inject_error(&self, path: impl Into<PathBuf>, error: ScanError) {
         rw_write(&self.state).errors.insert(path.into(), error);
     }
@@ -251,6 +274,21 @@ impl FsBackend for MockFs {
     fn is_virtual_fs_path(&self, path: &Path) -> bool {
         let st = rw_read(&self.state);
         st.virtual_paths.iter().any(|vp| path.starts_with(vp))
+    }
+
+    fn same_fs_matcher(
+        &self,
+        _root_path: &Path,
+        _root_dev_id: Option<u64>,
+    ) -> Option<Box<dyn SameFsMatcher>> {
+        let st = rw_read(&self.state);
+        if st.same_fs_paths.is_empty() && st.same_fs_devs.is_empty() {
+            return None;
+        }
+        Some(Box::new(MockSameFsMatcher {
+            allowed_paths: st.same_fs_paths.clone(),
+            allowed_devs: st.same_fs_devs.clone(),
+        }))
     }
 }
 

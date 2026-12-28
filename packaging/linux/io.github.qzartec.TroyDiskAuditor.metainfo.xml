@@ -51,6 +51,18 @@
   <url type="bugtracker">https://github.com/qzartec/troy-disk-auditor/issues</url>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.12.0" date="2026-12-28">
+      <url type="details">https://github.com/qzartec/troy-disk-auditor/releases/tag/v0.12.0-1.fc45</url>
+      <description>
+        <p>Added an interactive hierarchical Table View alongside the Sunburst Diagram with live search, multi-column sorting, persisted resizable columns, multi-selection and marquee drag selection, plus live search and column sorting in the Collector drawer.</p>
+      </description>
+    </release>
+    <release version="0.11.0" date="2026-12-27">
+      <url type="details">https://github.com/qzartec/troy-disk-auditor/releases/tag/v0.11.0-1.fc45</url>
+      <description>
+        <p>Redesigned high-contrast sunburst category colors, interactive legend card with exact category sizes, dimmed absent rows, and active frames, always-visible callout bubbles with non-overlapping leader lines and soft backdrop shading, Btrfs same-filesystem subvolume traversal, and exact aggregated-tail file counts.</p>
+      </description>
+    </release>
     <release version="0.9.0" date="2026-12-26">
       <url type="details">https://github.com/qzartec/troy-disk-auditor/releases/tag/v0.9.0-1.fc45</url>
       <description>

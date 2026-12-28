@@ -1,5 +1,60 @@
 # Troy Disk Auditor — Release Notes
 
+## 0.12.0.1
+
+Interactive hierarchical Table View and Collector search & sorting release adding a switchable Diagram / Table exploration mode with persisted column widths, multi-selection, marquee drag selection, context menus, and live search and multi-column sorting in the Collector drawer.
+
+### New Features
+- **Interactive hierarchical Table View**: Switch seamlessly between the Sunburst Diagram and a full hierarchical Table View (`Name`, `Type`, `Size`, `Created`, `Modified`, `Owner`) with up to 5 expandable tree depth levels, live search filtering, ascending/descending column sorting, resizable columns saved automatically to `preferences.json`, and lazy on-demand timestamp caching.
+- **Multi-selection, marquee drag & context menu in Table View**: Select multiple rows via click, `Ctrl+Click`, `Shift+Click`, or drag-box marquee selection, stage or unstage selections directly in the Collector, and access quick actions (Open, Quick Preview, Reveal in File Manager, Rescan Folder) from the right-click context menu while staying synchronized with category and owner filters.
+- **Collector search & multi-column sorting**: Filter staged items live by path or name and sort the expanded Collector table by `Full Path`, `Created`, `Modified`, or `Size` in either direction.
+
+- Synchronized with Fedora `0.12.0-1.fc45` from the same source tree.
+
+## 0.12.0-1.fc45
+
+Interactive hierarchical Table View and Collector search & sorting release adding a switchable Diagram / Table exploration mode with persisted column widths, multi-selection, marquee drag selection, context menus, and live search and multi-column sorting in the Collector drawer.
+
+### New Features
+- **Interactive hierarchical Table View**: Switch seamlessly between the Sunburst Diagram and a full hierarchical Table View (`Name`, `Type`, `Size`, `Created`, `Modified`, `Owner`) with up to 5 expandable tree depth levels, live search filtering, ascending/descending column sorting, resizable columns saved automatically to `preferences.json`, and lazy on-demand timestamp caching.
+- **Multi-selection, marquee drag & context menu in Table View**: Select multiple rows via click, `Ctrl+Click`, `Shift+Click`, or drag-box marquee selection, stage or unstage selections directly in the Collector, and access quick actions (Open, Quick Preview, Reveal in File Manager, Rescan Folder) from the right-click context menu while staying synchronized with category and owner filters.
+- **Collector search & multi-column sorting**: Filter staged items live by path or name and sort the expanded Collector table by `Full Path`, `Created`, `Modified`, or `Size` in either direction.
+
+- Synchronized with Windows `0.12.0.1` from the same source tree.
+
+## 0.11.0.1
+
+Sunburst readability, callout, and scanner accuracy release introducing a high-contrast 8-category color palette, a redesigned interactive legend card with exact category totals and active framing, always-visible full callout bubbles with radial-edge avoidance and soft backdrop shading, Btrfs same-filesystem subvolume traversal awareness, and exact file-count aggregation for capped sunburst categories.
+
+### Sunburst Visualization, Legend & Callouts
+- **High-contrast file category palette**: Redesigned the 8 sunburst file-category colors across both Dark and Light themes for strong perceptual separation (vivid red for Video, bright gold for Archive, emerald green for Image, bright cyan for Code, deep royal blue for Document, electric violet for Audio, hot magenta for App/library, and warm bronze-brown for Other) so no two categories blend together on screen.
+- **Interactive legend card & active framing**: Displays exact byte totals and a proportional share bar for all categories, dims both color dots and labels for absent categories, and highlights active or pinned rows with crisp colored frames.
+- **Always-visible full callout bubbles**: Sector callouts now appear even when an inline sector label is present, always include the full name, category, size, and share, route leader lines strictly clear of radial sector edges, and fall back to an on-top overlay with soft multi-layer backdrop shading whenever no empty margin space is available.
+
+### Scanner & Accuracy
+- **Accurate aggregated-tail file counts in sunburst totals**: Category and filtered file-count readouts in the sunburst map now sum the underlying `file_count` of aggregated tail nodes instead of counting each aggregated group as a single file, keeping file totals exact on large directory trees capped by `soft_node_cap`.
+- **Same-filesystem matcher architecture**: Added a pluggable `SameFsMatcher` interface in the scanner engine to support filesystem-specific subvolume boundary resolution during both full scans and in-place folder rescans while keeping one-filesystem containment strict.
+
+- Synchronized with Fedora `0.11.0-1.fc45` from the same source tree.
+
+## 0.11.0-1.fc45
+
+Sunburst readability, callout, and Linux scanner accuracy release introducing a high-contrast 8-category color palette, a redesigned interactive legend card with exact category totals and active framing, always-visible full callout bubbles with radial-edge avoidance and soft backdrop shading, Btrfs same-filesystem subvolume traversal awareness, and exact file-count aggregation for capped sunburst categories.
+
+### Sunburst Visualization, Legend & Callouts
+- **High-contrast file category palette**: Redesigned the 8 sunburst file-category colors across both Dark and Light themes for strong perceptual separation (vivid red for Video, bright gold for Archive, emerald green for Image, bright cyan for Code, deep royal blue for Document, electric violet for Audio, hot magenta for App/library, and warm bronze-brown for Other) so no two categories blend together on screen.
+- **Interactive legend card & active framing**: Displays exact byte totals and a proportional share bar for all categories, dims both color dots and labels for absent categories, and highlights active or pinned rows with crisp colored frames.
+- **Always-visible full callout bubbles**: Sector callouts now appear even when an inline sector label is present, always include the full name, category, size, and share, route leader lines strictly clear of radial sector edges, and fall back to an on-top overlay with soft multi-layer backdrop shading whenever no empty margin space is available.
+
+### Scanner & Linux Filesystem Support
+- **Btrfs subvolume same-filesystem traversal**: Added `BtrfsSameFsPlan` and `SameFsMatcher` in the Unix scanner backend so scanning a Btrfs root volume (such as Fedora `/` with `/home` or `/var/log` mounted as separate Btrfs subvolumes on the same backing filesystem) traverses disjoint same-filesystem subvolumes automatically under `stay_on_one_fs` while blocking bind-mount loops, overlapping mounts, and foreign filesystems.
+- **Dynamic Btrfs `f_fsid` subvolume detection**: Nested Btrfs subvolumes mounted or created without separate `/proc/self/mountinfo` entries are matched dynamically via `statfs` magic (`BTRFS_SUPER_MAGIC`) and `statvfs` filesystem ID parity.
+
+### Visualization Accuracy
+- **Accurate aggregated-tail file counts in sunburst totals**: Category and filtered file-count readouts in the sunburst map now sum the underlying `file_count` of aggregated tail nodes instead of counting each aggregated group as a single file, keeping file totals exact on large directory trees capped by `soft_node_cap`.
+
+- Synchronized with Windows `0.11.0.1` from the same source tree.
+
 ## 0.9.0.1
 
 Major reliability, data-integrity, and usability release introducing transactional atomic writes with CRC32/SHA-256 verification, a full two-step verified Restore engine, self-healing cooperative retries across local, SMB, and cloud storage, startup crash recovery with cooperative shutdown, rich JSONL diagnostics, OneDrive/Cloud Filter placeholder scanning, privileged helper IPC, in-place folder rescanning, improved Streamer Mode, and 6 built-in UI languages.

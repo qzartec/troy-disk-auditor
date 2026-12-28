@@ -15,7 +15,7 @@ use troy_model::{
 use crate::scheduler::{network_throttle_for_path, NetworkThrottleController, ScanScheduler};
 use crate::traits::{
     CompactDirEntry, DeviceProbe, DirListingBatch, DirReadOptions, FileIdentity, FsBackend,
-    MetadataOrder, ScanError, VolumeStats,
+    MetadataOrder, SameFsMatcher, ScanError, VolumeStats,
 };
 
 #[derive(Default)]
@@ -600,8 +600,8 @@ impl<'a> SubtreeAccumulator<'a> {
 #[inline]
 fn should_skip_dir_descent(
     entry: &CompactDirEntry,
-    root_dev_id: Option<u64>,
-    opts: &ScanOptions,
+    ctx: &TraversalContext<'_>,
+    child_path: impl FnOnce() -> PathBuf,
 ) -> bool {
     if !entry.is_dir
         || entry.is_symlink
@@ -612,10 +612,13 @@ fn should_skip_dir_descent(
     {
         return true;
     }
-    if opts.stay_on_one_fs {
-        if let (Some(root_dev), Some(entry_dev)) = (root_dev_id, entry.dev_id) {
+    if ctx.opts.stay_on_one_fs {
+        if let (Some(root_dev), Some(entry_dev)) = (ctx.root_dev_id, entry.dev_id) {
             if root_dev != entry_dev {
-                return true;
+                return !ctx
+                    .same_fs_matcher
+                    .as_deref()
+                    .is_some_and(|m| m.is_same_fs_dir(&child_path(), entry_dev));
             }
         }
     }
@@ -625,6 +628,7 @@ fn should_skip_dir_descent(
 struct TraversalContext<'a> {
     root_path: &'a Path,
     root_dev_id: Option<u64>,
+    same_fs_matcher: Option<Box<dyn SameFsMatcher>>,
     read_options: DirReadOptions,
     media_type: DriveMediaType,
     backend: &'a dyn FsBackend,
@@ -842,7 +846,12 @@ fn ingest_dir_listing(
                         }
                     }
                     DescentHandler::Sequential(queue) => {
-                        if !should_skip_dir_descent(entry, ctx.root_dev_id, ctx.opts) {
+                        let skip = should_skip_dir_descent(entry, ctx, || {
+                            lazy_child_path
+                                .get_or_insert_with(|| batch.child_path(parent_path, idx_u32, entry))
+                                .clone()
+                        });
+                        if !skip {
                             let child_path = lazy_child_path
                                 .take()
                                 .unwrap_or_else(|| batch.child_path(parent_path, idx_u32, entry));
@@ -900,7 +909,12 @@ fn ingest_dir_listing(
                     }
                 }
                 DescentHandler::Sequential(queue) => {
-                    if !should_skip_dir_descent(entry, ctx.root_dev_id, ctx.opts) {
+                    let skip = should_skip_dir_descent(entry, ctx, || {
+                        lazy_child_path
+                            .get_or_insert_with(|| batch.child_path(parent_path, idx_u32, entry))
+                            .clone()
+                    });
+                    if !skip {
                         let child_path = lazy_child_path
                             .take()
                             .unwrap_or_else(|| batch.child_path(parent_path, idx_u32, entry));
@@ -1035,10 +1049,16 @@ fn scan_dir_worker<'scope>(
 
             if let Ok(batch) = &listing {
                 for (idx, entry) in batch.entries.iter().enumerate() {
-                    if should_skip_dir_descent(entry, ctx.root_dev_id, ctx.opts) {
+                    let mut lazy_child_path: Option<PathBuf> = None;
+                    if should_skip_dir_descent(entry, ctx, || {
+                        lazy_child_path
+                            .get_or_insert_with(|| batch.child_path(&parent_path, idx as u32, entry))
+                            .clone()
+                    }) {
                         continue;
                     }
-                    let child_path = batch.child_path(&parent_path, idx as u32, entry);
+                    let child_path = lazy_child_path
+                        .unwrap_or_else(|| batch.child_path(&parent_path, idx as u32, entry));
                     if has_vfs && ctx.backend.is_virtual_fs_path(&child_path) {
                         continue;
                     }
@@ -1315,9 +1335,16 @@ pub fn scan(
         read_options.is_network = true;
     }
 
+    let same_fs_matcher = if opts.stay_on_one_fs {
+        backend.same_fs_matcher(root, root_meta.dev_id)
+    } else {
+        None
+    };
+
     let ctx = TraversalContext {
         root_path: root,
         root_dev_id: root_meta.dev_id,
+        same_fs_matcher,
         read_options,
         media_type,
         backend,
@@ -1432,9 +1459,16 @@ pub fn rescan_node_with_options(
         node.flags.remove(NodeFlags::IO_ERROR);
     }
 
+    let same_fs_matcher = if opts.stay_on_one_fs {
+        backend.same_fs_matcher(&target_path, root_meta.dev_id)
+    } else {
+        None
+    };
+
     let ctx = TraversalContext {
         root_path: &target_path,
         root_dev_id: root_meta.dev_id,
+        same_fs_matcher,
         read_options,
         media_type,
         backend,

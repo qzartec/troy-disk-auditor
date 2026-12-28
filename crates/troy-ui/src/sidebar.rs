@@ -223,7 +223,7 @@ pub(crate) fn show_sidebar_with_policy_and_strings(
                 saved.filter(|_| !cancel && (down || released))
             });
             let clip = ui.clip_rect();
-            let pos = pos.map(|p| pos2(p.x, p.y.clamp(clip.top(), clip.bottom())));
+            let pos = pos.map(|p| pos2(p.x, p.y.clamp(clip.top(), clip.bottom().max(clip.top()))));
             if let Some((from, pos)) = start.zip(pos) {
                 let Some(first) = items.iter().position(|item| item.node_id == Some(from)) else {
                     return;

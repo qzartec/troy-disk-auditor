@@ -11,6 +11,7 @@ mod selection;
 pub mod sidebar;
 pub mod strings;
 pub mod sunburst_view;
+pub mod table_view;
 pub mod theme;
 mod widgets;
 
@@ -60,6 +61,7 @@ pub use scanning::{show_scanning, show_scanning_with_config, ScanningAction};
 pub use sidebar::{show_sidebar, SidebarAction};
 pub use strings::{DefaultEnglishStrings, LocalizedStrings, TroyStrings, UiLanguage};
 pub use sunburst_view::{SunburstAction, SunburstRenderer};
+pub use table_view::{MapViewMode, TableRow, TableSortColumn, TableViewState};
 pub use theme::{
     apply_theme, gauge_color, paint_ambient_glow, paint_card_frame, resolve_palette, scale_alpha,
     theme_hash, to_color32,

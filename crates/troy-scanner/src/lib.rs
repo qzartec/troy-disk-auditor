@@ -22,7 +22,7 @@ pub use scheduler::{
 };
 pub use traits::{
     CompactDirEntry, DeviceProbe, DirEntryMeta, DirListingBatch, FileIdentity, FsBackend,
-    ScanError, VolumeStats,
+    SameFsMatcher, ScanError, VolumeStats,
 };
 
 #[cfg(windows)]

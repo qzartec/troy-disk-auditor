@@ -25,7 +25,7 @@
 
       troy-disk-auditor = pkgs.rustPlatform.buildRustPackage {
         pname = "troy-disk-auditor";
-        version = "0.9.0";
+        version = "0.12.0";
 
         src = lib.cleanSource ./.;
 

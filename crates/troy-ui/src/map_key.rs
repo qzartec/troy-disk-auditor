@@ -1,40 +1,11 @@
 use crate::strings::TroyStrings;
 use crate::theme::{scale_alpha, to_color32};
-use crate::widgets::{hover, icon, title, Icon};
-use egui::{vec2, Align2, Color32, FontId, Painter, Pos2, Rect, Shape, TextureHandle, Ui};
-use troy_model::{FileCategory, NodeId, ThemePalette};
-use troy_state::AppState;
+use crate::widgets::{icon, title, Icon};
+use egui::{vec2, Align2, Color32, FontId, Painter, Pos2, Rect, Ui};
+use troy_model::{format_size, FileCategory, Rgba8, SizeUnit, ThemePalette};
 use troy_sunburst::{SectorKind, SunburstSector};
 
-const FOLDER_HATCH_TEX_RES: usize = 32;
-pub const FOLDER_HATCH_TILE_PX: f32 = 8.0;
-
-pub fn folder_texture(ui: &Ui) -> TextureHandle {
-    let mut tile =
-        egui::ColorImage::filled([FOLDER_HATCH_TEX_RES, FOLDER_HATCH_TEX_RES], Color32::WHITE);
-    let diag_scale = FOLDER_HATCH_TILE_PX * std::f32::consts::FRAC_1_SQRT_2;
-    for y in 0..FOLDER_HATCH_TEX_RES {
-        let v = (y as f32 + 0.5) / FOLDER_HATCH_TEX_RES as f32;
-        for x in 0..FOLDER_HATCH_TEX_RES {
-            let u = (x as f32 + 0.5) / FOLDER_HATCH_TEX_RES as f32;
-            let d1 = ((u + v).rem_euclid(1.0) - 0.5).abs() * diag_scale;
-            let d2 = ((u - v).rem_euclid(1.0) - 0.5).abs() * diag_scale;
-            let dist_px = d1.min(d2);
-            let t = ((dist_px - 0.35) / 0.50).clamp(0.0, 1.0);
-            let smooth = t * t * (3.0 - 2.0 * t);
-            let gray = (240.0 + 15.0 * smooth).round().clamp(240.0, 255.0) as u8;
-            tile[(x, y)] = Color32::from_gray(gray);
-        }
-    }
-    ui.ctx().load_texture(
-        "folder-crosshatch",
-        tile,
-        egui::TextureOptions::LINEAR_REPEAT,
-    )
-}
-
 struct Symbol {
-    node: Option<NodeId>,
     glyph: Icon,
     ink: Color32,
     angle: f32,
@@ -73,31 +44,54 @@ pub(crate) const fn file_category_index(category: FileCategory) -> usize {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub(crate) struct HoveredLegendState {
-    pub kind: Option<SectorKind>,
-    pub category_shares: [f32; 8],
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CategoryTotals {
+    pub bytes: [u64; 8],
+    pub counts: [u64; 8],
+    pub folders: u64,
+    pub folder_bytes: u64,
 }
 
-impl HoveredLegendState {
-    #[must_use]
-    pub(crate) fn for_file(category: Option<FileCategory>) -> Self {
-        let mut shares = [0.0f32; 8];
-        if let Some(cat) = category {
-            shares[file_category_index(cat)] = 1.0;
-        }
-        Self {
-            kind: Some(SectorKind::File),
-            category_shares: shares,
-        }
+impl CategoryTotals {
+    pub fn add_file(&mut self, category: FileCategory, bytes: u64, count: u64) {
+        let i = file_category_index(category);
+        self.bytes[i] = self.bytes[i].saturating_add(bytes);
+        self.counts[i] = self.counts[i].saturating_add(count);
     }
 
-    #[must_use]
-    pub(crate) const fn for_folder(category_shares: [f32; 8]) -> Self {
-        Self {
-            kind: Some(SectorKind::Folder),
-            category_shares,
+    pub fn summary(&self, group: LegendGroup) -> (u64, u64) {
+        match group {
+            LegendGroup::Folders => (self.folder_bytes, self.folders),
+            LegendGroup::Files => (
+                self.bytes.into_iter().fold(0, u64::saturating_add),
+                self.counts.into_iter().fold(0, u64::saturating_add),
+            ),
+            LegendGroup::Type(cat) => {
+                let i = file_category_index(cat);
+                (self.bytes[i], self.counts[i])
+            }
         }
+    }
+}
+
+pub(crate) fn file_tint(pal: &ThemePalette, category: FileCategory) -> Rgba8 {
+    if pal.is_dark {
+        const COLORS: [u32; 8] = [
+            0xff797e, 0x61d498, 0xae9aff, 0xf7c155, 0x71b7ff, 0x2bd5d0, 0xe68ec9, 0xa1aaba,
+        ];
+        Rgba8::from_hex(COLORS[file_category_index(category)])
+    } else {
+        pal.map_file_color(category, 0, 0).to_srgba8()
+    }
+}
+
+pub(crate) fn folder_tint(dark: bool, ring: u8) -> Rgba8 {
+    let step = ring.min(5);
+    if dark {
+        let tones = [0x304862, 0x425e79, 0x526c86, 0x607b92, 0x738ca5, 0x829bb4];
+        Rgba8::from_hex(tones[usize::from(step)])
+    } else {
+        Rgba8::rgb(145 + 12 * step, 170 + 10 * step, 195 + 8 * step)
     }
 }
 
@@ -110,108 +104,105 @@ pub(crate) fn canonical_legend_palette(pal: &ThemePalette) -> ThemePalette {
     }
 }
 
-#[must_use]
-pub(crate) fn legend_swatch_tint(is_dark: bool) -> Color32 {
-    if is_dark {
-        Color32::from_rgb(116, 201, 255)
-    } else {
-        Color32::from_rgb(144, 207, 255)
-    }
-}
-
-#[must_use]
 pub(crate) fn vertical_legend_width(ui: &Ui, strings: &dyn TroyStrings) -> f32 {
-    let p = ui.painter();
-    let header_font = title(ui, 13.0);
-    let sub_font = FontId::proportional(12.0);
-    let cat_font = FontId::proportional(12.0);
-
-    let mut max_right = 132.0_f32;
-    for label in [strings.legend_folders(), strings.legend_files()] {
-        let w = p
-            .layout_no_wrap(label.into_owned(), header_font.clone(), Color32::WHITE)
+    let width = |s: &str| {
+        ui.painter()
+            .layout_no_wrap(s.to_owned(), FontId::proportional(13.), Color32::WHITE)
             .size()
-            .x;
-        max_right = max_right.max(41.0 + w + 8.0);
-    }
-    for sub in [strings.legend_by_branch(), strings.legend_by_extension()] {
-        let w = p
-            .layout_no_wrap(sub.into_owned(), sub_font.clone(), Color32::WHITE)
-            .size()
-            .x;
-        max_right = max_right.max(41.0 + w + 8.0);
-    }
-    for category in ALL_FILE_CATEGORIES {
-        let w = p
-            .layout_no_wrap(
-                strings.file_category_label(category).into_owned(),
-                cat_font.clone(),
-                Color32::WHITE,
-            )
-            .size()
-            .x;
-        max_right = max_right.max(33.0 + w + 8.0);
-    }
-    max_right.clamp(132.0, 196.0)
+            .x
+    };
+    let widest = ALL_FILE_CATEGORIES
+        .into_iter()
+        .map(|c| width(&strings.legend_category_label(c)))
+        .fold(0.0, f32::max);
+    (widest + width("999.9 GiB") + 52.).clamp(208., 260.)
 }
 
-#[derive(Debug, Clone, Copy)]
-struct VerticalLegendMetrics {
-    top_pad: f32,
-    swatch_size: egui::Vec2,
-    subtitle_dy: f32,
-    files_gap: f32,
-    cat_start: f32,
-    cat_step: f32,
-    header_font: f32,
-    sub_font: f32,
-    cat_font: f32,
-    dot_r: f32,
-    header_hit_top: f32,
-    header_hit_h: f32,
-    cat_hit_h: f32,
+pub(crate) struct LegendLayout {
+    bounds: Rect,
+    compact: bool,
+    header: f32,
+    row: f32,
+    footer: f32,
 }
 
-impl VerticalLegendMetrics {
-    const FULL_HEIGHT_PX: f32 = 304.0;
-    const MIN_HEIGHT_PX: f32 = 192.0;
-
-    fn for_height(avail_h: f32) -> Self {
-        let t = ((avail_h - Self::MIN_HEIGHT_PX) / (Self::FULL_HEIGHT_PX - Self::MIN_HEIGHT_PX))
-            .clamp(0.0, 1.0);
-        let lerp = |a: f32, b: f32| a + (b - a) * t;
+impl LegendLayout {
+    pub fn new(area: Rect, compact: bool) -> Self {
+        let compact = compact || area.height() < 224.;
+        let height = area.height().min(if compact { 28. } else { 436. }).max(0.);
+        let width = area.width().max(0.);
+        let offset = if compact {
+            0.
+        } else {
+            (area.height() - height).max(0.) * 0.5
+        };
+        let bounds = Rect::from_min_size(area.min + vec2(0., offset), vec2(width, height));
+        let header = if compact {
+            0.
+        } else {
+            (height * 0.24).min(84.).min((height - 184.).max(42.))
+        };
+        let footer = if compact {
+            height
+        } else {
+            (height * 0.13)
+                .min(44.)
+                .min((height - header - 160.).max(22.))
+        };
         Self {
-            top_pad: lerp(13.0, 25.0),
-            swatch_size: vec2(lerp(22.0, 26.0), lerp(18.0, 22.0)),
-            subtitle_dy: lerp(14.0, 18.0),
-            files_gap: lerp(38.0, 58.0),
-            cat_start: lerp(30.0, 49.0),
-            cat_step: lerp(14.8, 23.0),
-            header_font: lerp(12.0, 13.0),
-            sub_font: lerp(10.5, 12.0),
-            cat_font: lerp(11.0, 12.0),
-            dot_r: lerp(3.8, 4.5),
-            header_hit_top: lerp(11.0, 14.0),
-            header_hit_h: lerp(32.0, 45.0),
-            cat_hit_h: lerp(14.5, 22.0),
+            bounds,
+            compact,
+            header,
+            footer,
+            row: (height - header - footer) / 8.,
+        }
+    }
+
+    pub(crate) fn bounds(&self) -> Rect {
+        self.bounds
+    }
+
+    fn hit(&self, group: LegendGroup) -> Rect {
+        let b = self.bounds;
+        if self.compact {
+            let index = match group {
+                LegendGroup::Folders => 0,
+                LegendGroup::Files => 1,
+                LegendGroup::Type(cat) => 2 + file_category_index(cat),
+            };
+            let w = b.width() / 10.;
+            return Rect::from_min_size(b.min + vec2(index as f32 * w, 0.), vec2(w, b.height()));
+        }
+        match group {
+            LegendGroup::Type(cat) => Rect::from_min_size(
+                b.min + vec2(4., self.header + self.row * file_category_index(cat) as f32),
+                vec2((b.width() - 8.).max(0.), self.row),
+            ),
+            LegendGroup::Folders | LegendGroup::Files => {
+                let x = if group == LegendGroup::Folders {
+                    b.left()
+                } else {
+                    b.center().x
+                };
+                Rect::from_min_size(
+                    egui::pos2(x, b.bottom() - self.footer),
+                    vec2(b.width() * 0.5, self.footer),
+                )
+            }
         }
     }
 }
 
-fn paint_clamped_text(
+fn layout_clamped_galley(
     p: &Painter,
-    pos: Pos2,
     text: &str,
     font: FontId,
     color: Color32,
     max_width: f32,
-) -> f32 {
+) -> std::sync::Arc<egui::Galley> {
     let full = p.layout_no_wrap(text.to_owned(), font.clone(), color);
-    let full_w = full.size().x;
-    if max_width <= 0.0 || full_w <= max_width {
-        let rect = Align2::LEFT_CENTER.anchor_size(pos, full.size());
-        p.galley(rect.min, full, color);
-        return full_w;
+    if max_width <= 0.0 || full.size().x <= max_width {
+        return full;
     }
 
     let chars: Vec<char> = text.chars().collect();
@@ -233,85 +224,56 @@ fn paint_clamped_text(
             hi = mid - 1;
         }
     }
-    let galley = p.layout_no_wrap(best, font, color);
+    p.layout_no_wrap(best, font, color)
+}
+
+fn paint_clamped_text(
+    p: &Painter,
+    pos: Pos2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> f32 {
+    let galley = layout_clamped_galley(p, text, font, color, max_width);
     let drawn_w = galley.size().x;
     let rect = Align2::LEFT_CENTER.anchor_size(pos, galley.size());
     p.galley(rect.min, galley, color);
     drawn_w
 }
 
-fn legend_scale_anim(ui: &Ui, id: egui::Id, target: f32) -> f32 {
-    let target = target.clamp(0.0, 1.0);
-    let base = ui.style().animation_time;
-    if base <= 0.0 {
-        return target;
-    }
-    let duration = (base * 1.4).clamp(0.08, 0.24);
-    ui.ctx()
-        .animate_value_with_time(id, target, duration)
-        .clamp(0.0, 1.0)
-}
-
 #[derive(Default)]
 pub struct MapKey {
     symbols: Vec<Symbol>,
-    highlights: Vec<(LegendGroup, f32)>,
     pinned: Option<LegendGroup>,
+    dismissed: Option<LegendGroup>,
     active_group: Option<LegendGroup>,
     pointer_over_legend: bool,
-    enlarged: Vec<EnlargedLabel>,
-}
-
-enum EnlargedLabel {
-    Header {
-        at: Pos2,
-        text: String,
-        sync_k: f32,
-        base_size: f32,
-        compact: bool,
-        ink: Color32,
-        right: f32,
-    },
-    Category {
-        at: Pos2,
-        color: Color32,
-        label: String,
-        sync_k: f32,
-        cat_font: f32,
-        dot_r: f32,
-        ink: Color32,
-        right: f32,
-    },
-}
-
-impl EnlargedLabel {
-    fn sync_k(&self) -> f32 {
-        match self {
-            Self::Header { sync_k, .. } | Self::Category { sync_k, .. } => *sync_k,
-        }
-    }
 }
 
 impl MapKey {
     pub fn clear(&mut self) {
         self.symbols.clear();
-        self.highlights.clear();
         self.pointer_over_legend = false;
-        self.enlarged.clear();
+        self.active_group = None;
     }
 
     pub(crate) fn release_pointer(&mut self) {
         self.pointer_over_legend = false;
-        self.enlarged.clear();
-        self.active_group = self.pinned;
+        self.active_group = None;
     }
 
     pub(crate) fn active_group(&self) -> Option<LegendGroup> {
         self.active_group
     }
 
+    pub(crate) fn pinned_group(&self) -> Option<LegendGroup> {
+        self.pinned
+    }
+
     pub(crate) fn clear_pinned(&mut self) {
         self.pinned = None;
+        self.dismissed = None;
         self.active_group = None;
     }
 
@@ -336,7 +298,6 @@ impl MapKey {
             Color32::WHITE
         };
         self.symbols.push(Symbol {
-            node: sector.node_id,
             glyph,
             ink,
             angle: sector.mid_angle(),
@@ -344,451 +305,252 @@ impl MapKey {
         });
     }
 
-    #[allow(dead_code)]
-    pub fn paint_symbols(&self, p: &Painter, center: Pos2, state: &AppState) {
-        let lifts: Vec<(usize, f32)> = state.clock.motion.sector_lifts().collect();
-        self.paint_symbols_with_lifts(p, center, &lifts);
-    }
-
-    pub(crate) fn paint_symbols_with_lifts(&self, p: &Painter, center: Pos2, lifts: &[(usize, f32)]) {
+    pub(crate) fn paint_symbols(&self, p: &Painter, center: Pos2) {
         for marker in &self.symbols {
-            let lift = lifts
-                .iter()
-                .find(|(id, _)| Some(NodeId(*id as u32)) == marker.node)
-                .map_or(0., |&(_, px)| px);
-            let at = center + egui::Vec2::angled(marker.angle) * (marker.radius + lift);
+            let at = center + egui::Vec2::angled(marker.angle) * marker.radius;
             icon(p, at, marker.glyph, scale_alpha(marker.ink, 0.92));
         }
     }
 
     pub fn is_highlighting(&self) -> bool {
-        !self.highlights.is_empty()
+        self.active_group.is_some()
     }
 
-    pub(crate) fn dim_with(
-        &self,
-        sector: &SunburstSector,
-        matches_fn: impl Fn(LegendGroup, &SunburstSector) -> bool,
-    ) -> f32 {
-        self.highlights
-            .iter()
-            .filter(|(group, _)| !matches_fn(*group, sector))
-            .map(|(_, amount)| 0.69 * amount)
-            .fold(0., f32::max)
+    fn groups() -> impl Iterator<Item = LegendGroup> {
+        [LegendGroup::Folders, LegendGroup::Files]
+            .into_iter()
+            .chain(ALL_FILE_CATEGORIES.into_iter().map(LegendGroup::Type))
     }
 
-    pub(crate) fn active_highlight_match(
-        &self,
-        sector: &SunburstSector,
-        pal: &ThemePalette,
-        matches_fn: impl Fn(LegendGroup, &SunburstSector) -> bool,
-    ) -> Option<(LegendGroup, Color32, f32)> {
-        let legend_pal = canonical_legend_palette(pal);
-        self.highlights
-            .iter()
-            .filter(|(group, amount)| *amount > 0.01 && matches_fn(*group, sector))
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|&(group, amount)| {
-                let col = match group {
-                    LegendGroup::Folders | LegendGroup::Files => {
-                        legend_swatch_tint(legend_pal.is_dark)
-                    }
-                    LegendGroup::Type(cat) => {
-                        to_color32(legend_pal.map_file_color(cat, 0, 0).to_srgba8())
-                    }
-                };
-                (group, col, amount)
-            })
-    }
-
-    #[allow(dead_code, clippy::too_many_arguments)]
-    pub fn paint_legend(
+    pub(crate) fn interact(
         &mut self,
         ui: &Ui,
-        p: &Painter,
-        area: Rect,
-        pal: &ThemePalette,
-        texture: &TextureHandle,
-        compact: bool,
-        hovered: HoveredLegendState,
-        present_categories: [bool; 8],
+        layout: &LegendLayout,
+        root: &CategoryTotals,
         strings: &dyn TroyStrings,
     ) {
-        self.paint_legend_deferred(
-            ui,
-            p,
-            area,
-            pal,
-            texture,
-            compact,
-            hovered,
-            present_categories,
-            strings,
-        );
-        self.paint_deferred_labels(ui, p);
-    }
-
-    pub(crate) fn paint_deferred_labels(&mut self, ui: &Ui, p: &Painter) {
-        let mut items = std::mem::take(&mut self.enlarged);
-        items.sort_by(|a, b| a.sync_k().total_cmp(&b.sync_k()));
-        for item in items {
-            match item {
-                EnlargedLabel::Header {
-                    at,
-                    text,
-                    sync_k,
-                    base_size,
-                    compact,
-                    ink,
-                    right,
-                } => {
-                    let text_size = base_size * (1.0 + sync_k);
-                    let text_pos = if compact {
-                        at + vec2(21. + 2.0 * sync_k, 0.)
-                    } else {
-                        at + vec2(21. + 2.0 * sync_k, -2.5 * sync_k)
-                    };
-                    if compact {
-                        p.text(text_pos, Align2::LEFT_CENTER, text, title(ui, text_size), ink);
-                    } else {
-                        let avail_w = (right - text_pos.x - 2.0).max(40.0);
-                        let _ = paint_clamped_text(
-                            p,
-                            text_pos,
-                            &text,
-                            title(ui, text_size),
-                            ink,
-                            avail_w * (1.0 + 1.35 * sync_k),
-                        );
-                    }
+        self.pointer_over_legend = ui.rect_contains_pointer(layout.bounds);
+        let mut hovered = None;
+        let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        for group in Self::groups() {
+            if matches!(group, LegendGroup::Type(_)) && root.summary(group).1 == 0 {
+                if self.pinned == Some(group) {
+                    self.pinned = None;
                 }
-                EnlargedLabel::Category {
-                    at,
-                    color,
-                    label,
-                    sync_k,
-                    cat_font,
-                    dot_r,
-                    ink,
-                    right,
-                } => {
-                    let scaled_dot_r = dot_r * (1.0 + 0.65 * sync_k);
-                    p.circle_filled(at, scaled_dot_r, color);
-                    let text_size = cat_font * (1.0 + sync_k);
-                    let font = if sync_k > 0.05 {
-                        title(ui, text_size)
-                    } else {
-                        FontId::proportional(text_size)
-                    };
-                    let text_pos = at + vec2(13. + 3.5 * sync_k, 0.);
-                    let base_avail = (right - text_pos.x - 2.0).max(40.0);
-                    let avail_cat_w = base_avail * (1.0 + 1.35 * sync_k);
-                    let _ = paint_clamped_text(p, text_pos, &label, font, ink, avail_cat_w);
-                }
+                continue;
             }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn paint_legend_deferred(
-        &mut self,
-        ui: &Ui,
-        p: &Painter,
-        area: Rect,
-        pal: &ThemePalette,
-        texture: &TextureHandle,
-        compact: bool,
-        hovered: HoveredLegendState,
-        present_categories: [bool; 8],
-        strings: &dyn TroyStrings,
-    ) {
-        self.enlarged.clear();
-        if let Some(LegendGroup::Type(cat)) = self.pinned {
-            if !present_categories
-                .get(file_category_index(cat))
-                .copied()
-                .unwrap_or(false)
-            {
-                self.pinned = None;
-            }
-        }
-        let legend_pal = canonical_legend_palette(pal);
-        let text = to_color32(legend_pal.text_primary);
-        let muted = to_color32(legend_pal.text_secondary);
-        let tint = legend_swatch_tint(legend_pal.is_dark);
-        let metrics = VerticalLegendMetrics::for_height(area.height());
-        let origin = area.min + vec2(20., if compact { 13. } else { metrics.top_pad });
-        self.highlights.clear();
-        self.pointer_over_legend = false;
-        let mut hovered_legend_group: Option<LegendGroup> = None;
-
-        let sector_weight = |group: LegendGroup| -> f32 {
-            match group {
-                LegendGroup::Folders => f32::from(hovered.kind == Some(SectorKind::Folder)),
-                LegendGroup::Files => f32::from(hovered.kind == Some(SectorKind::File)),
-                LegendGroup::Type(c) => hovered.category_shares[file_category_index(c)].clamp(0.0, 1.0),
-            }
-        };
-
-        let mut interact_group =
-            |group: LegendGroup, hit: Rect, color: Color32| -> (f32, egui::Response) {
-            let resp = ui.interact(
-                hit,
+            let response = ui.interact(
+                layout.hit(group),
                 ui.make_persistent_id(("map-legend-hit", group)),
                 egui::Sense::click(),
             );
-            let inside = resp.hovered();
-            if inside {
+            if response.hovered() {
                 self.pointer_over_legend = true;
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                hovered = Some(group);
             }
-            if resp.clicked() {
+            if response.clicked() {
                 self.pointer_over_legend = true;
-                if self.pinned == Some(group) {
-                    self.pinned = None;
-                } else {
-                    self.pinned = Some(group);
-                }
+                self.pinned = (self.pinned != Some(group)).then_some(group);
+                self.dismissed = self.pinned.is_none().then_some(group);
             }
-            let over_legend = inside && !ui.input(|i| i.pointer.any_down());
-            if over_legend {
-                hovered_legend_group = Some(group);
+            if response.hovered() && (layout.compact || layout.bounds.width() < 204.) {
+                let label = match group {
+                    LegendGroup::Folders => strings.legend_folders(),
+                    LegendGroup::Files => strings.legend_files(),
+                    LegendGroup::Type(c) => strings.legend_category_label(c),
+                };
+                response.on_hover_text(label.as_ref());
             }
-            let is_pinned = self.pinned == Some(group);
-            let legend_k = hover(
-                ui,
-                ui.make_persistent_id(("map-legend", group)),
-                over_legend || is_pinned,
-            );
-            let eff_k = if is_pinned { 1.0 } else { legend_k };
-            if eff_k > 0.001 {
-                self.highlights.push((group, eff_k));
-                p.rect_filled(
-                    hit,
-                    6,
-                    scale_alpha(color, if is_pinned { 0.24 } else { 0.16 * eff_k }),
-                );
-                if is_pinned {
-                    p.rect_stroke(
-                        hit,
-                        6,
-                        egui::Stroke::new(1.0, scale_alpha(color, 0.78)),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-            }
-            let target_weight = if is_pinned { 1.0 } else { sector_weight(group) };
-            let sync = legend_scale_anim(
-                ui,
-                ui.make_persistent_id(("map-legend-sync", group)),
-                target_weight,
-            );
-            (sync, resp)
-        };
+        }
+        if escape {
+            self.pinned = None;
+            self.dismissed = hovered;
+        }
+        if self.dismissed != hovered {
+            self.dismissed = None;
+        }
+        self.active_group = hovered
+            .filter(|g| Some(*g) != self.dismissed)
+            .or(self.pinned);
+    }
 
-        let mut deferred_enlarged: Vec<EnlargedLabel> = Vec::new();
-        let max_header_hit_w = (area.width() - 4.0).max(96.0);
-        let mut label = |at: Pos2, name: &str, subtitle: Option<&str>, group: LegendGroup| {
-            let swatch_size = if compact {
-                vec2(26., 22.)
-            } else {
-                metrics.swatch_size
-            };
-            let hit = if compact {
-                Rect::from_min_size(at - vec2(18., 14.), vec2(96., 28.))
-            } else {
-                let name_w = p
-                    .layout_no_wrap(name.to_owned(), title(ui, metrics.header_font), text)
-                    .size()
-                    .x;
-                let sub_w = subtitle.map_or(0.0, |sub| {
-                    p.layout_no_wrap(sub.to_owned(), FontId::proportional(metrics.sub_font), muted)
-                        .size()
-                        .x
-                });
-                let hit_w = (39.0 + name_w.max(sub_w) + 8.0)
-                    .clamp(126.0_f32.min(max_header_hit_w), max_header_hit_w);
-                Rect::from_min_size(
-                    at - vec2(18., metrics.header_hit_top),
-                    vec2(hit_w, metrics.header_hit_h),
-                )
-            };
-            let (sync_k, _) = interact_group(group, hit, tint);
-            let draw_swatch = Rect::from_center_size(at, swatch_size * (1.0 + 0.14 * sync_k));
-            if matches!(group, LegendGroup::Folders) {
-                paint_folder_swatch(p, draw_swatch, texture, tint);
-            } else {
-                p.rect_filled(draw_swatch, 2, tint);
-            }
-            let base_size = if compact { 13.0 } else { metrics.header_font };
-            let text_pos = if compact {
-                at + vec2(21. + 2.0 * sync_k, 0.)
-            } else {
-                at + vec2(21. + 2.0 * sync_k, -2.5 * sync_k)
-            };
-            if sync_k > 0.01 {
-                deferred_enlarged.push(EnlargedLabel::Header {
-                    at,
-                    text: name.to_owned(),
-                    sync_k,
-                    base_size,
-                    compact,
-                    ink: text,
-                    right: area.right(),
-                });
-            } else if compact {
-                p.text(text_pos, Align2::LEFT_CENTER, name, title(ui, base_size), text);
-            } else {
-                let avail_w = (area.right() - text_pos.x - 2.0).max(40.0);
-                let _ = paint_clamped_text(
-                    p,
-                    text_pos,
-                    name,
-                    title(ui, base_size),
-                    text,
-                    avail_w,
-                );
-            }
-            if !compact {
-                let avail_w = (area.right() - text_pos.x - 2.0).max(40.0);
-                if let Some(sub) = subtitle {
-                    let _ = paint_clamped_text(
-                        p,
-                        at + vec2(21., metrics.subtitle_dy + 5.0 * sync_k),
-                        sub,
-                        FontId::proportional(metrics.sub_font),
-                        muted,
-                        avail_w,
-                    );
-                }
-            }
-        };
-
-        let folders_sub = strings.legend_by_branch();
-        let files_sub = strings.legend_by_extension();
-        label(
-            origin,
-            strings.legend_folders().as_ref(),
-            (!compact).then_some(folders_sub.as_ref()),
-            LegendGroup::Folders,
-        );
-        let files = origin
-            + if compact {
-                vec2(100., 0.)
-            } else {
-                vec2(0., metrics.files_gap)
-            };
-        label(
-            files,
-            strings.legend_files().as_ref(),
-            (!compact).then_some(files_sub.as_ref()),
-            LegendGroup::Files,
-        );
-        if compact {
-            for (visible_idx, category) in ALL_FILE_CATEGORIES
-                .into_iter()
-                .filter(|&cat| present_categories[file_category_index(cat)])
-                .enumerate()
-            {
-                let at = files + vec2(98. + visible_idx as f32 * 24., 0.);
-                if at.x + 12. > area.right() {
-                    break;
-                }
-                let color = to_color32(legend_pal.map_file_color(category, 0, 0).to_srgba8());
-                let hit = Rect::from_center_size(at, vec2(23., 24.));
-                let (sync_k, resp) = interact_group(LegendGroup::Type(category), hit, color);
-                p.circle_filled(at, 5.0 * (1.0 + 0.8 * sync_k), color);
-                resp.on_hover_text(strings.file_category_label(category).as_ref());
-            }
-            self.enlarged = deferred_enlarged;
-            self.active_group = hovered_legend_group.or(self.pinned);
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_legend(
+        &self,
+        ui: &Ui,
+        painter: &Painter,
+        layout: &LegendLayout,
+        palette: &ThemePalette,
+        totals: &CategoryTotals,
+        scope: &str,
+        unit: SizeUnit,
+        strings: &dyn TroyStrings,
+    ) {
+        let b = layout.bounds;
+        if b.width() < 12. || b.height() < 10. {
             return;
         }
-        let max_cat_hit_w = (area.width() - 8.0).max(96.0);
-        for (visible_idx, category) in ALL_FILE_CATEGORIES
-            .into_iter()
-            .filter(|&cat| present_categories[file_category_index(cat)])
-            .enumerate()
-        {
-            let at = files + vec2(0., metrics.cat_start + visible_idx as f32 * metrics.cat_step);
-            if at.y + metrics.cat_hit_h * 0.45 > area.bottom() + 1.0 {
-                break;
+        let p = &painter.with_clip_rect(b.intersect(painter.clip_rect()));
+        let pal = canonical_legend_palette(palette);
+        let fg = to_color32(pal.text_primary);
+        let accent = to_color32(pal.accent_primary);
+        let color = |cat| to_color32(file_tint(&pal, cat));
+        let small = layout.row < 23. || b.width() < 170.;
+        let font = FontId::proportional(if small { 11. } else { 13. });
+        p.rect_filled(b, 10, to_color32(pal.surface));
+        p.rect_stroke(
+            b,
+            10,
+            egui::Stroke::new(1., to_color32(pal.specular_rim)),
+            egui::StrokeKind::Inside,
+        );
+        let pair = |rect: Rect, name: &str, value: &str, face: FontId, ink: Color32| {
+            let v = p.layout_no_wrap(value.to_owned(), font.clone(), ink);
+            let w = rect.width() - v.size().x - 5.;
+            if w >= 10. {
+                paint_clamped_text(p, rect.left_center(), name, face, ink, w);
             }
-            let color = to_color32(legend_pal.map_file_color(category, 0, 0).to_srgba8());
-            let cat_label = strings.file_category_label(category);
-            let resting_w = p
-                .layout_no_wrap(
-                    cat_label.as_ref().to_owned(),
-                    FontId::proportional(metrics.cat_font),
-                    text,
-                )
-                .size()
-                .x;
-            let hit_w = (25.0 + resting_w + 8.0)
-                .clamp(132.0_f32.min(max_cat_hit_w), max_cat_hit_w);
-            let hit = Rect::from_min_size(
-                at - vec2(12., metrics.cat_hit_h * 0.5),
-                vec2(hit_w, metrics.cat_hit_h),
-            );
-            let (sync_k, _) = interact_group(LegendGroup::Type(category), hit, color);
-            if sync_k > 0.01 {
-                deferred_enlarged.push(EnlargedLabel::Category {
-                    at,
-                    color,
-                    label: cat_label.into_owned(),
-                    sync_k,
-                    cat_font: metrics.cat_font,
-                    dot_r: metrics.dot_r,
-                    ink: text,
-                    right: area.right(),
-                });
-            } else {
-                p.circle_filled(at, metrics.dot_r, color);
-                let text_pos = at + vec2(13., 0.);
-                let avail_cat_w = (area.right() - text_pos.x - 2.0).max(40.0);
-                let _ = paint_clamped_text(
-                    p,
-                    text_pos,
-                    cat_label.as_ref(),
-                    FontId::proportional(metrics.cat_font),
-                    text,
-                    avail_cat_w,
+            if v.size().x <= rect.width() {
+                p.galley(
+                    Align2::RIGHT_CENTER
+                        .anchor_size(rect.right_center(), v.size())
+                        .min,
+                    v,
+                    ink,
                 );
             }
+        };
+        if !layout.compact {
+            let (total, count) = totals.summary(LegendGroup::Files);
+            let w = b.width() - 22.;
+            let top = b.min + vec2(11., 2.);
+            let h = (layout.header - 12.) * 0.5;
+            let row = Rect::from_min_size(top, vec2(w, h));
+            let count_label = strings.sb_legend_group_count(false, count);
+            let count_text = if b.width() >= 200. && count_label.chars().count() < 15 {
+                count_label
+            } else {
+                troy_model::format_count(count)
+            };
+            pair(
+                row,
+                &strings.legend_file_types(),
+                &count_text,
+                title(ui, if small { 12. } else { 14. }),
+                fg,
+            );
+            pair(
+                row.translate(vec2(0., h)),
+                scope,
+                &format_size(total, unit),
+                font.clone(),
+                fg,
+            );
+            let y = b.top() + layout.header - 8.;
+            let mut left = top.x;
+            for cat in ALL_FILE_CATEGORIES {
+                let bytes = totals.bytes[file_category_index(cat)];
+                if bytes > 0 {
+                    let right = left + w * (bytes as f64 / total as f64) as f32;
+                    p.rect_filled(
+                        Rect::from_min_max(
+                            egui::pos2(left, y),
+                            egui::pos2(right, y + if small { 4. } else { 7. }),
+                        ),
+                        0,
+                        color(cat),
+                    );
+                    left = right;
+                }
+            }
+            p.hline(
+                b.x_range(),
+                b.bottom() - layout.footer,
+                egui::Stroke::new(1., to_color32(pal.divider)),
+            );
         }
-        self.enlarged = deferred_enlarged;
-        self.active_group = hovered_legend_group.or(self.pinned);
+        for group in Self::groups() {
+            let hit = layout.hit(group);
+            let active = self.active_group == Some(group) || self.pinned == Some(group);
+            if active {
+                let frame = match group {
+                    LegendGroup::Type(cat) => color(cat),
+                    _ => accent,
+                };
+                p.rect_filled(hit.shrink(1.), 5, scale_alpha(accent, 0.15));
+                p.rect_stroke(
+                    hit,
+                    5,
+                    egui::Stroke::new(3., frame),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let dot = if layout.compact {
+                hit.center()
+            } else {
+                hit.left_center() + vec2(11., 0.)
+            };
+            let line = Rect::from_min_max(hit.min + vec2(22., 0.), hit.max - vec2(7., 0.));
+            match group {
+                LegendGroup::Type(cat) => {
+                    let (bytes, count) = totals.summary(group);
+                    let opacity = if count == 0 { 0.3 } else { 1. };
+                    p.circle_filled(
+                        dot,
+                        if small { 3.7 } else { 4.6 },
+                        scale_alpha(color(cat), opacity),
+                    );
+                    if !layout.compact {
+                        let value = if count == 0 {
+                            String::from("—")
+                        } else {
+                            format_size(bytes, unit)
+                        };
+                        pair(
+                            line,
+                            &strings.legend_category_label(cat),
+                            &value,
+                            font.clone(),
+                            scale_alpha(fg, opacity),
+                        );
+                    }
+                }
+                LegendGroup::Files | LegendGroup::Folders => {
+                    let label = if group == LegendGroup::Folders {
+                        p.rect_filled(
+                            Rect::from_center_size(dot, vec2(13., 10.)),
+                            2,
+                            to_color32(folder_tint(pal.is_dark, 1)),
+                        );
+                        strings.legend_folders()
+                    } else {
+                        for (i, cat) in ALL_FILE_CATEGORIES[..3].iter().enumerate() {
+                            p.rect_filled(
+                                Rect::from_center_size(
+                                    dot + vec2((i as f32 - 1.) * 4., 0.),
+                                    vec2(4., 10.),
+                                ),
+                                0,
+                                color(*cat),
+                            );
+                        }
+                        strings.legend_files()
+                    };
+                    if !layout.compact {
+                        paint_clamped_text(
+                            p,
+                            line.left_center(),
+                            &label,
+                            font.clone(),
+                            fg,
+                            line.width(),
+                        );
+                    }
+                }
+            }
+        }
     }
-}
-
-fn paint_folder_swatch(p: &Painter, swatch: Rect, texture: &TextureHandle, tint: Color32) {
-    let mut mesh = egui::epaint::Mesh::with_texture(texture.id());
-    let u1 = swatch.width() / FOLDER_HATCH_TILE_PX;
-    let v1 = swatch.height() / FOLDER_HATCH_TILE_PX;
-    mesh.vertices.extend_from_slice(&[
-        egui::epaint::Vertex {
-            pos: swatch.left_top(),
-            uv: Pos2::new(0.0, 0.0),
-            color: tint,
-        },
-        egui::epaint::Vertex {
-            pos: swatch.right_top(),
-            uv: Pos2::new(u1, 0.0),
-            color: tint,
-        },
-        egui::epaint::Vertex {
-            pos: swatch.left_bottom(),
-            uv: Pos2::new(0.0, v1),
-            color: tint,
-        },
-        egui::epaint::Vertex {
-            pos: swatch.right_bottom(),
-            uv: Pos2::new(u1, v1),
-            color: tint,
-        },
-    ]);
-    mesh.indices.extend_from_slice(&[0, 1, 2, 2, 1, 3]);
-    p.add(Shape::mesh(mesh));
 }
 
 

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use troy_model::path_norm::strip_windows_verbatim_prefix;
 use troy_model::{
@@ -710,6 +711,7 @@ impl CollectorState {
             absorbed = self.entries.len() != before;
         }
 
+        let (created_unix_secs, modified_unix_secs) = read_entry_timestamps(&path);
         let entry = CollectorEntry {
             node_id: Some(node_id),
             path,
@@ -718,8 +720,8 @@ impl CollectorState {
             logical_bytes: node.logical_bytes,
             is_dir: node.flags.is_dir(),
             flags: node.flags,
-            created_unix_secs: None,
-            modified_unix_secs: None,
+            created_unix_secs,
+            modified_unix_secs,
         };
 
         self.last_rejected_reason = None;
@@ -963,6 +965,23 @@ pub(crate) fn resolve_node_in_tree(tree: &ScanTree, path: &Path) -> Option<NodeI
         id = child;
     }
     Some(id)
+}
+
+fn system_time_to_unix_secs(time: SystemTime) -> Option<i64> {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).ok(),
+        Err(err) => i64::try_from(err.duration().as_secs()).ok().map(|s| -s),
+    }
+}
+
+fn read_entry_timestamps(path: &Path) -> (Option<i64>, Option<i64>) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return (None, None);
+    };
+    (
+        meta.created().ok().and_then(system_time_to_unix_secs),
+        meta.modified().ok().and_then(system_time_to_unix_secs),
+    )
 }
 
 

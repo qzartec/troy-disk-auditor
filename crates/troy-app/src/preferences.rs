@@ -35,6 +35,8 @@ struct UserPreferences {
     motion_preset: Option<MotionPreset>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     soft_node_cap: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    table_col_widths: Option<[Option<u16>; 6]>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
@@ -49,6 +51,7 @@ impl Default for UserPreferences {
             size_unit: None,
             motion_preset: None,
             soft_node_cap: None,
+            table_col_widths: None,
             extra: BTreeMap::new(),
         }
     }
@@ -62,6 +65,7 @@ pub struct PreferencesSnapshot {
     pub size_unit: Option<SizeUnit>,
     pub motion_preset: Option<MotionPreset>,
     pub soft_node_cap: Option<usize>,
+    pub table_col_widths: Option<[Option<f32>; 6]>,
 }
 
 impl PreferencesSnapshot {
@@ -76,6 +80,9 @@ impl PreferencesSnapshot {
                 .soft_node_cap
                 .and_then(|cap| usize::try_from(cap).ok())
                 .filter(|cap| *cap > 0),
+            table_col_widths: prefs
+                .table_col_widths
+                .map(|arr| arr.map(|w| w.map(f32::from))),
         }
     }
 }
@@ -485,6 +492,19 @@ impl PreferencesStore {
         if let Some(value) = rounded {
             self.update(|p| p.task_queue_pos = value);
         }
+    }
+
+    pub fn set_table_col_widths(&self, widths: [Option<f32>; 6]) {
+        let converted: [Option<u16>; 6] = widths.map(|w| {
+            w.filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v.round().clamp(40.0, 2000.0) as u16)
+        });
+        let value = if converted.iter().any(Option::is_some) {
+            Some(converted)
+        } else {
+            None
+        };
+        self.update(|p| p.table_col_widths = value);
     }
 
     pub fn set_size_unit(&self, unit: SizeUnit) {

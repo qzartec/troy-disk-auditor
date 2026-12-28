@@ -36,6 +36,7 @@ use troy_ui::{ShutdownChoice, TroyUiApp, UiServices};
 use crate::cli::{exit_code, usage_text, version_text, AppConfig, CliAction, CliFailure};
 use crate::preferences::{PreferencesRecoveryWarning, PreferencesStore};
 
+pub const APP_ID: &str = "troy-disk-auditor";
 pub const WINDOW_TITLE: &str = concat!("Troy Disk Auditor v", env!("TROY_RELEASE_VERSION"));
 
 const RESTORE_TASK_ID_BASE: u64 = 1_000_000_000;
@@ -792,6 +793,7 @@ where
 pub fn build_native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: ViewportBuilder::default()
+            .with_app_id(APP_ID)
             .with_title(WINDOW_TITLE)
             .with_icon(troy_ui::theme::window_icon())
             .with_inner_size([1280.0, 800.0])
@@ -1419,6 +1421,9 @@ impl AppRuntime {
         };
         ui.last_backup_dir = snapshot.last_backup_dir.clone();
         ui.task_queue_pos = snapshot.task_queue_pos;
+        if let Some(widths) = snapshot.table_col_widths {
+            ui.sunburst.set_table_col_widths(widths);
+        }
 
         let (scan_tx, scan_rx) = unbounded();
         let (request_tx, requests) = unbounded();
@@ -1439,6 +1444,9 @@ impl AppRuntime {
         }));
         let pos_prefs = Arc::clone(&parts.prefs);
         ui.on_task_queue_pos_change = Some(Box::new(move |pos| pos_prefs.set_task_queue_pos(pos)));
+        let col_prefs = Arc::clone(&parts.prefs);
+        ui.on_table_col_widths_change =
+            Some(Box::new(move |widths| col_prefs.set_table_col_widths(widths)));
         ui.pick_folder = Some(Box::new(pick_folder_dialog));
         ui.pick_save_xlsx = Some(Box::new(pick_save_xlsx_dialog));
         let connect_smb = Arc::clone(&smb);

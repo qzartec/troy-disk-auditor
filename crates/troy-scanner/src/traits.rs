@@ -324,6 +324,10 @@ pub enum MetadataOrder {
     Inode,
 }
 
+pub trait SameFsMatcher: Send + Sync {
+    fn is_same_fs_dir(&self, child_path: &Path, entry_dev: u64) -> bool;
+}
+
 pub trait FsBackend: Send + Sync {
     fn read_dir(&self, path: &Path) -> Result<Vec<DirEntryMeta>, ScanError>;
 
@@ -376,6 +380,14 @@ pub trait FsBackend: Send + Sync {
 
     fn may_have_virtual_children(&self, _dir: &Path) -> bool {
         self.has_virtual_fs_paths()
+    }
+
+    fn same_fs_matcher(
+        &self,
+        _root_path: &Path,
+        _root_dev_id: Option<u64>,
+    ) -> Option<Box<dyn SameFsMatcher>> {
+        None
     }
 }
 

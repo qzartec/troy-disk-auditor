@@ -298,25 +298,26 @@ impl FileCategory {
 
     const fn hue(self) -> f32 {
         match self {
-            Self::Image => 152.0,
-            Self::Video => 22.0,
-            Self::Audio => 278.0,
-            Self::Document => 248.0,
-            Self::Archive => 86.0,
-            Self::Code => 198.0,
-            Self::Application => 235.0,
-            Self::Other => 255.0,
+            Self::Image => 144.0,
+            Self::Video => 24.0,
+            Self::Audio => 306.0,
+            Self::Document => 260.0,
+            Self::Archive => 102.0,
+            Self::Code => 196.0,
+            Self::Application => 350.0,
+            Self::Other => 76.0,
         }
     }
 
     const fn chroma(self) -> f32 {
         match self {
-            Self::Video => 0.165,
-            Self::Image | Self::Audio | Self::Archive => 0.145,
-            Self::Document => 0.140,
-            Self::Code => 0.135,
-            Self::Application => 0.045,
-            Self::Other => 0.022,
+            Self::Audio => 0.255,
+            Self::Document | Self::Application => 0.245,
+            Self::Video => 0.240,
+            Self::Image => 0.235,
+            Self::Archive => 0.215,
+            Self::Code => 0.180,
+            Self::Other => 0.135,
         }
     }
 }
@@ -367,10 +368,14 @@ impl ThemePalette {
         let base = file_color(depth, self.is_dark);
         let variation = [0.0, -0.075, 0.050, -0.040][index % 4];
         let l_bias = match category {
-            FileCategory::Other => if self.is_dark { -0.14 } else { -0.04 },
-            FileCategory::Application => if self.is_dark { -0.08 } else { -0.02 },
-            FileCategory::Video => if self.is_dark { -0.05 } else { -0.04 },
-            _ => 0.0,
+            FileCategory::Video => if self.is_dark { -0.17 } else { -0.13 },
+            FileCategory::Archive => if self.is_dark { 0.11 } else { 0.14 },
+            FileCategory::Image => -0.02,
+            FileCategory::Code => if self.is_dark { 0.06 } else { 0.04 },
+            FileCategory::Document => if self.is_dark { -0.19 } else { -0.15 },
+            FileCategory::Audio => if self.is_dark { -0.15 } else { -0.12 },
+            FileCategory::Application => 0.0,
+            FileCategory::Other => if self.is_dark { -0.21 } else { -0.19 },
         };
         OklchColor::new(
             base.l + l_bias + variation,

@@ -58,6 +58,7 @@ pub type ScanRequestCallback = Box<dyn FnMut(PathBuf, String, bool, bool)>;
 pub type PickSaveXlsxCallback = Box<dyn FnMut(&str) -> Option<PathBuf>>;
 pub type BackupDirChangeCallback = Box<dyn FnMut(Option<&Path>)>;
 pub type TaskQueuePosChangeCallback = Box<dyn FnMut(Option<[f32; 2]>)>;
+pub type TableColWidthsChangeCallback = Box<dyn FnMut([Option<f32>; 6])>;
 pub type StopAndShowPartialCallback = Box<dyn FnMut(u64)>;
 pub type RemoteBackupConfirmCallback = Box<
     dyn FnMut(troy_platform::BackupRequest, RemoteDestinationSelection) -> Result<u64, RichError>,
@@ -107,6 +108,7 @@ pub struct TroyUiApp {
     pub on_backup_dir_change: Option<BackupDirChangeCallback>,
     pub task_queue_pos: Option<[f32; 2]>,
     pub on_task_queue_pos_change: Option<TaskQueuePosChangeCallback>,
+    pub on_table_col_widths_change: Option<TableColWidthsChangeCallback>,
     pub backup_dialog: Option<BackupDialogState>,
     pub network_folder_dialog: Option<NetworkFolderDialogState>,
     pub last_network_folder: Option<String>,
@@ -165,6 +167,7 @@ impl TroyUiApp {
             on_backup_dir_change: None,
             task_queue_pos: None,
             on_task_queue_pos_change: None,
+            on_table_col_widths_change: None,
             backup_dialog: None,
             network_folder_dialog: None,
             last_network_folder: None,
@@ -402,6 +405,33 @@ impl TroyUiApp {
                 self.handle_shortcut(action);
             }
         }
+        if !modal_active
+            && !self.state.collector.is_countdown_active()
+            && self.state.tree.is_some()
+        {
+            let (mouse_back, mouse_forward) = ctx.input(|i| {
+                (
+                    i.pointer.button_pressed(egui::PointerButton::Extra1),
+                    i.pointer.button_pressed(egui::PointerButton::Extra2),
+                )
+            });
+            if mouse_back {
+                if !self.state.go_back() {
+                    let _ = self.state.step_up();
+                }
+            } else if mouse_forward && !self.state.go_forward() {
+                let target_dir = self.state.selected_node.filter(|&id| {
+                    self.state
+                        .tree
+                        .as_ref()
+                        .and_then(|t| t.node(id))
+                        .is_some_and(|n| n.flags.is_dir() && !n.flags.is_removed())
+                });
+                if let Some(dir_id) = target_dir {
+                    self.state.drill_down(dir_id, None);
+                }
+            }
+        }
 
         if let Some(theme) = ctx.system_theme() {
             self.system_dark = theme == egui::Theme::Dark;
@@ -572,6 +602,11 @@ impl TroyUiApp {
                         Some(&mut owner_actions),
                         self.host_config.strings.as_ref(),
                     ));
+                    if self.sunburst.take_table_col_widths_dirty() {
+                        if let Some(cb) = &mut self.on_table_col_widths_change {
+                            cb(self.sunburst.table_col_widths());
+                        }
+                    }
                 } else if !self.state.active_scans.is_empty() {
                     scanning_actions.extend(show_scanning_with_config(
                         ui,

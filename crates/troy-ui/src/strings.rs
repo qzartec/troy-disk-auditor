@@ -368,6 +368,12 @@ pub trait TroyStrings: Send + Sync {
             _ => Cow::Borrowed(category.label()),
         }
     }
+    fn legend_file_types(&self) -> Cow<'static, str> {
+        Cow::Borrowed("File types")
+    }
+    fn legend_category_label(&self, category: FileCategory) -> Cow<'static, str> {
+        self.file_category_label(category)
+    }
     fn legend_folders(&self) -> Cow<'static, str> {
         Cow::Borrowed("Folders")
     }
@@ -425,6 +431,45 @@ pub trait TroyStrings: Send + Sync {
     fn reset_zoom_action(&self) -> Cow<'static, str> {
         Cow::Borrowed("Reset Zoom")
     }
+    fn view_mode_diagram(&self) -> Cow<'static, str> {
+        Cow::Borrowed("Diagram")
+    }
+    fn view_mode_table(&self) -> Cow<'static, str> {
+        Cow::Borrowed("Table")
+    }
+    fn table_search_hint(&self) -> Cow<'static, str> {
+        Cow::Borrowed("Search by name…")
+    }
+    fn table_col_name(&self) -> Cow<'static, str> {
+        Cow::Borrowed("Name")
+    }
+    fn table_col_type(&self) -> Cow<'static, str> {
+        Cow::Borrowed("Type")
+    }
+    fn table_col_size(&self) -> Cow<'static, str> {
+        Cow::Borrowed("Size")
+    }
+    fn table_col_created(&self) -> Cow<'static, str> {
+        Cow::Borrowed("Date Created")
+    }
+    fn table_col_modified(&self) -> Cow<'static, str> {
+        Cow::Borrowed("Date Modified")
+    }
+    fn table_col_owner(&self) -> Cow<'static, str> {
+        Cow::Borrowed("Owner")
+    }
+    fn table_type_folder(&self) -> Cow<'static, str> {
+        Cow::Borrowed("Folder")
+    }
+    fn table_deeper_levels_hint(&self, count: usize) -> String {
+        format!("…  ({count} more inside — click to open)")
+    }
+    fn table_no_matches(&self) -> Cow<'static, str> {
+        Cow::Borrowed("No matching files or folders")
+    }
+    fn table_selected_count(&self, count: usize) -> String {
+        format!("{count} selected")
+    }
 
     fn collector_title(&self) -> Cow<'static, str> {
         Cow::Borrowed("Collector")
@@ -448,7 +493,7 @@ pub trait TroyStrings: Send + Sync {
         Cow::Borrowed("Copy or archive selected items to another folder")
     }
     fn expand_button(&self) -> Cow<'static, str> {
-        Cow::Borrowed("Expand")
+        Cow::Borrowed("Expand collector")
     }
     fn hide_button(&self) -> Cow<'static, str> {
         Cow::Borrowed("Hide")
@@ -458,6 +503,13 @@ pub trait TroyStrings: Send + Sync {
     }
     fn clear_button(&self) -> Cow<'static, str> {
         Cow::Borrowed("Clear")
+    }
+    fn confirm_clear_collector_title(&self) -> Cow<'static, str> {
+        Cow::Borrowed("Clear Collector")
+    }
+    fn confirm_clear_collector_prompt(&self, count: usize) -> String {
+        let word = if count == 1 { "item" } else { "items" };
+        format!("Are you sure you want to clear {count} {word} from the Collector?")
     }
     fn export_xlsx_button(&self) -> Cow<'static, str> {
         Cow::Borrowed("Export XLSX")
@@ -1325,6 +1377,125 @@ impl LocalizedStrings {
 }
 
 impl TroyStrings for LocalizedStrings {
+    fn readout_badge_folder(&self) -> Cow<'static, str> {
+        self.pick(["FOLDER", "ПАПКА", "ORDNER", "CARPETA", "DOSSIER", "文件夹"])
+    }
+    fn legend_file_types(&self) -> Cow<'static, str> {
+        self.pick([
+            "File types",
+            "Типы файлов",
+            "Dateitypen",
+            "Tipos de archivo",
+            "Types de fichiers",
+            "文件类型",
+        ])
+    }
+    fn legend_folders(&self) -> Cow<'static, str> {
+        self.pick([
+            "Folders",
+            "Папки",
+            "Ordner",
+            "Carpetas",
+            "Dossiers",
+            "文件夹",
+        ])
+    }
+    fn legend_files(&self) -> Cow<'static, str> {
+        self.pick(["Files", "Файлы", "Dateien", "Archivos", "Fichiers", "文件"])
+    }
+    fn legend_category_label(&self, category: FileCategory) -> Cow<'static, str> {
+        self.pick(match category {
+            FileCategory::Video => ["Video", "Видео", "Videos", "Vídeos", "Vidéos", "视频"],
+            FileCategory::Image => [
+                "Image",
+                "Изображения",
+                "Bilder",
+                "Imágenes",
+                "Images",
+                "图片",
+            ],
+            FileCategory::Audio => ["Audio", "Аудио", "Audio", "Audio", "Audio", "音频"],
+            FileCategory::Archive => [
+                "Archives / images",
+                "Архивы и образы",
+                "Archive / Abbilder",
+                "Archivos e imágenes de disco",
+                "Archives et images disque",
+                "压缩包与磁盘映像",
+            ],
+            FileCategory::Document => [
+                "Documents",
+                "Документы",
+                "Dokumente",
+                "Documentos",
+                "Documents",
+                "文档",
+            ],
+            FileCategory::Code => [
+                "Code / config",
+                "Код и настройки",
+                "Code / Konfiguration",
+                "Código y ajustes",
+                "Code et configuration",
+                "代码与配置",
+            ],
+            FileCategory::Application => [
+                "Apps / libraries",
+                "Программы и библиотеки",
+                "Programme / Bibliotheken",
+                "Programas y bibliotecas",
+                "Applications et bibliothèques",
+                "程序与库",
+            ],
+            FileCategory::Other => [
+                "Other files",
+                "Прочие",
+                "Sonstige",
+                "Otros",
+                "Autres",
+                "其他文件",
+            ],
+        })
+    }
+    fn sb_legend_group_count(&self, is_folder: bool, count: u64) -> String {
+        let n = troy_model::format_count(count);
+        match self.language {
+            UiLanguage::En => DefaultEnglishStrings.sb_legend_group_count(is_folder, count),
+            UiLanguage::Ru => {
+                let forms = if is_folder {
+                    ["папка", "папки", "папок"]
+                } else {
+                    ["файл", "файла", "файлов"]
+                };
+                let index = match (count % 100, count % 10) {
+                    (11..=14, _) => 2,
+                    (_, 1) => 0,
+                    (_, 2..=4) => 1,
+                    _ => 2,
+                };
+                format!("{n} {}", forms[index])
+            }
+            UiLanguage::De => match (is_folder, count) {
+                (true, _) => format!("{n} Ordner"),
+                (false, 1) => format!("{n} Datei"),
+                _ => format!("{n} Dateien"),
+            },
+            UiLanguage::Es => match (is_folder, count) {
+                (true, 1) => format!("{n} carpeta"),
+                (true, _) => format!("{n} carpetas"),
+                (false, 1) => format!("{n} archivo"),
+                _ => format!("{n} archivos"),
+            },
+            UiLanguage::Fr => match (is_folder, count) {
+                (true, 0..=1) => format!("{n} dossier"),
+                (true, _) => format!("{n} dossiers"),
+                (false, 0..=1) => format!("{n} fichier"),
+                _ => format!("{n} fichiers"),
+            },
+            UiLanguage::Zh if is_folder => format!("{n} 个文件夹"),
+            UiLanguage::Zh => format!("{n} 个文件"),
+        }
+    }
     fn overview_button(&self) -> Cow<'static, str> {
         self.pick(["‹ Overview", "‹ Обзор", "‹ Übersicht", "‹ Resumen", "‹ Aperçu", "‹ 概览"])
     }
@@ -1790,6 +1961,142 @@ impl TroyStrings for LocalizedStrings {
     }
     fn status_failed(&self) -> Cow<'static, str> {
         self.pick(["Failed", "Ошибка", "Fehlgeschlagen", "Fallido", "Échec", "失败"])
+    }
+    fn expand_button(&self) -> Cow<'static, str> {
+        self.pick([
+            "Expand collector",
+            "Развернуть коллектор",
+            "Sammler erweitern",
+            "Expandir colector",
+            "Développer le collecteur",
+            "展开收集器",
+        ])
+    }
+    fn confirm_clear_collector_title(&self) -> Cow<'static, str> {
+        self.pick([
+            "Clear Collector",
+            "Очистить коллектор",
+            "Sammler leeren",
+            "Vaciar colector",
+            "Vider le collecteur",
+            "清空收集器",
+        ])
+    }
+    fn confirm_clear_collector_prompt(&self, count: usize) -> String {
+        match self.language {
+            UiLanguage::En => {
+                let word = if count == 1 { "item" } else { "items" };
+                format!("Are you sure you want to clear {count} {word} from the Collector?")
+            }
+            UiLanguage::Ru => {
+                format!("Вы точно хотите очистить коллектор ({count} эл.)?")
+            }
+            UiLanguage::De => {
+                format!("Möchten Sie den Sammler wirklich leeren ({count} Elemente)?")
+            }
+            UiLanguage::Es => {
+                format!("¿Seguro que desea vaciar el colector ({count} elementos)?")
+            }
+            UiLanguage::Fr => {
+                format!("Voulez-vous vraiment vider le collecteur ({count} éléments) ?")
+            }
+            UiLanguage::Zh => format!("确定要清空收集器中的 {count} 项吗？"),
+        }
+    }
+    fn view_mode_diagram(&self) -> Cow<'static, str> {
+        self.pick([
+            "Diagram",
+            "Диаграмма",
+            "Diagramm",
+            "Diagrama",
+            "Diagramme",
+            "图表",
+        ])
+    }
+    fn view_mode_table(&self) -> Cow<'static, str> {
+        self.pick(["Table", "Таблица", "Tabelle", "Tabla", "Tableau", "表格"])
+    }
+    fn table_search_hint(&self) -> Cow<'static, str> {
+        self.pick([
+            "Search by name…",
+            "Поиск по имени…",
+            "Nach Namen suchen…",
+            "Buscar por nombre…",
+            "Rechercher par nom…",
+            "按名称搜索…",
+        ])
+    }
+    fn table_col_name(&self) -> Cow<'static, str> {
+        self.pick(["Name", "Имя", "Name", "Nombre", "Nom", "名称"])
+    }
+    fn table_col_type(&self) -> Cow<'static, str> {
+        self.pick(["Type", "Тип", "Typ", "Tipo", "Type", "类型"])
+    }
+    fn table_col_size(&self) -> Cow<'static, str> {
+        self.pick(["Size", "Размер", "Größe", "Tamaño", "Taille", "大小"])
+    }
+    fn table_col_created(&self) -> Cow<'static, str> {
+        self.pick([
+            "Date Created",
+            "Дата создания",
+            "Erstellt",
+            "Fecha de creación",
+            "Date de création",
+            "创建日期",
+        ])
+    }
+    fn table_col_modified(&self) -> Cow<'static, str> {
+        self.pick([
+            "Date Modified",
+            "Дата изменения",
+            "Geändert",
+            "Fecha de modificación",
+            "Date de modification",
+            "修改日期",
+        ])
+    }
+    fn table_col_owner(&self) -> Cow<'static, str> {
+        self.pick([
+            "Owner",
+            "Владелец",
+            "Eigentümer",
+            "Propietario",
+            "Propriétaire",
+            "所有者",
+        ])
+    }
+    fn table_type_folder(&self) -> Cow<'static, str> {
+        self.pick(["Folder", "Папка", "Ordner", "Carpeta", "Dossier", "文件夹"])
+    }
+    fn table_deeper_levels_hint(&self, count: usize) -> String {
+        match self.language {
+            UiLanguage::En => format!("…  ({count} more inside — click to open)"),
+            UiLanguage::Ru => format!("…  (внутри ещё {count} — нажмите для открытия)"),
+            UiLanguage::De => format!("…  ({count} weitere — zum Öffnen klicken)"),
+            UiLanguage::Es => format!("…  ({count} más dentro — clic para abrir)"),
+            UiLanguage::Fr => format!("…  ({count} éléments — cliquer pour ouvrir)"),
+            UiLanguage::Zh => format!("…  (内部还有 {count} 项 — 点击打开)"),
+        }
+    }
+    fn table_no_matches(&self) -> Cow<'static, str> {
+        self.pick([
+            "No matching files or folders",
+            "Совпадений не найдено",
+            "Keine passenden Dateien oder Ordner",
+            "No hay coincidencias",
+            "Aucun résultat",
+            "没有匹配项",
+        ])
+    }
+    fn table_selected_count(&self, count: usize) -> String {
+        match self.language {
+            UiLanguage::En => format!("{count} selected"),
+            UiLanguage::Ru => format!("Выбрано: {count}"),
+            UiLanguage::De => format!("{count} ausgewählt"),
+            UiLanguage::Es => format!("{count} seleccionados"),
+            UiLanguage::Fr => format!("{count} sélectionnés"),
+            UiLanguage::Zh => format!("已选择 {count} 项"),
+        }
     }
 }
 
